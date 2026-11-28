@@ -135,19 +135,29 @@ export async function checkVikiSubscriptionStatus(params: {
     };
   } catch (err: any) {
     const msg = String(err?.message || 'Erro ao verificar assinatura na Viki');
-    // Mensagem amigável para o erro de Chromium não instalado
+    // Dependências do sistema faltando (libatk, libgtk etc.)
+    const missingLibs =
+      msg.includes('error while loading shared libraries') ||
+      msg.includes('cannot open shared object file') ||
+      msg.includes('libatk') ||
+      msg.includes('libgtk') ||
+      msg.includes('No such file or directory') && msg.includes('.so');
+    // Chromium não instalado
     const chromiumMissing =
-      msg.includes('is not found') ||
-      msg.includes("Executable doesn't exist") ||
-      msg.includes('distribution') ||
-      msg.includes('chromium');
+      !missingLibs && (
+        msg.includes('is not found') ||
+        msg.includes("Executable doesn't exist") ||
+        msg.includes('distribution')
+      );
     return {
       success: false,
       email,
       active: false,
       checkedAt,
-      error: chromiumMissing
-        ? `Chromium não encontrado no servidor. Execute no EC2: npx patchright install chromium\n\nDetalhe: ${msg}`
+      error: missingLibs
+        ? `Dependências do sistema faltando no EC2. Execute: npx patchright install --with-deps chromium\n\nDetalhe: ${msg}`
+        : chromiumMissing
+        ? `Chromium não instalado no EC2. Execute: npx patchright install --with-deps chromium\n\nDetalhe: ${msg}`
         : msg
     };
   } finally {
