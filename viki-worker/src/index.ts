@@ -24,7 +24,7 @@ interface AutomationPayload {
 	credentialPassword?: string;
 	currentPassword?: string;
 	newPassword?: string;
-	type?: 'tv' | 'password';
+	type?: 'tv' | 'password' | 'iqiyi-tv';
 }
 
 interface VikiQueueMessage {
@@ -120,6 +120,20 @@ const createInitialSteps = (): AutomationStep[] => [
 	{ key: STEP.login, label: 'Login automatico na Viki', status: 'pending' },
 	{ key: STEP.code, label: 'Insercao do codigo informado', status: 'pending' },
 	{ key: STEP.logout, label: 'Logout e finalizacao', status: 'pending' },
+];
+
+const createInitialIqiyiSteps = (): AutomationStep[] => [
+	{
+		key: STEP.request,
+		label: 'Solicitacao recebida',
+		status: 'success',
+		details: 'Tarefa recebida e na fila',
+		updatedAt: nowIso(),
+	},
+	{ key: STEP.dispatch, label: 'Automacao em background iniciada', status: 'pending' },
+	{ key: STEP.login, label: 'Login automatico na IQIYI', status: 'pending' },
+	{ key: STEP.code, label: 'Insercao do codigo informado', status: 'pending' },
+	{ key: STEP.logout, label: 'Finalizacao', status: 'pending' },
 ];
 
 const normalizeId = (value: unknown): string | null => {
@@ -424,10 +438,10 @@ const fetchPatchrightMotorStatus = async (
 	env: Env,
 	requestId: string,
 	fallbackSteps: AutomationStep[],
-	kind: 'tv' | 'password' = 'tv',
+	kind: 'tv' | 'password' | 'iqiyi-tv' = 'tv',
 ): Promise<RemoteAutomationResult> => {
 	const motorUrl = resolvePatchrightMotorUrl(env);
-	const statusPath = kind === 'password' ? '/api/viki-password-automation/status' : '/api/viki-tv-automation/status';
+	const statusPath = kind === 'password' ? '/api/viki-password-automation/status' : kind === 'iqiyi-tv' ? '/api/iqiyi-tv-automation/status' : '/api/viki-tv-automation/status';
 	const response = await fetch(`${motorUrl}${statusPath}?requestId=${encodeURIComponent(requestId)}`, {
 		method: 'GET',
 		headers: patchrightMotorHeaders(env),
@@ -452,7 +466,7 @@ const runPatchrightMotorAutomation = async (
 	payload: AutomationPayload,
 	currentSteps: AutomationStep[],
 	onRemoteStatus: (state: ExecutionStatus, steps: AutomationStep[], message?: string) => Promise<void>,
-	kind: 'tv' | 'password' = 'tv',
+	kind: 'tv' | 'password' | 'iqiyi-tv' = 'tv',
 ): Promise<RemoteAutomationResult> => {
 	const motorUrl = resolvePatchrightMotorUrl(env);
 	if (!motorUrl) {
@@ -461,7 +475,7 @@ const runPatchrightMotorAutomation = async (
 
 	await onRemoteStatus('running', updateStep(currentSteps, STEP.dispatch, 'running', 'Encaminhando automacao para motor Patchright.'));
 
-	const automationPath = kind === 'password' ? '/api/viki-password-automation' : '/api/viki-tv-automation';
+	const automationPath = kind === 'password' ? '/api/viki-password-automation' : kind === 'iqiyi-tv' ? '/api/iqiyi-tv-automation' : '/api/viki-tv-automation';
 	const response = await fetch(`${motorUrl}${automationPath}`, {
 		method: 'POST',
 		headers: patchrightMotorHeaders(env),
@@ -1313,7 +1327,58 @@ export default {
 			return withJson({ success: true, requestId, status: 'queued', executionStatus: 'queued', message: 'Solicitacao encaminhada', steps }, 202);
 		}
 
-		if (request.method === 'GET' && (url.pathname === '/api/viki-tv-automation/status' || url.pathname === '/api/viki-password-automation/status')) {
+		if (request.method === 'POST' && url.pathname === '/api/iqiyi-tv-automation') {
+			const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+			const payloadInput = (body.payload && typeof body.payload === 'object' ? body.payload : body) as Record<string, unknown>;
+			const tvCode = String(payloadInput.tvCode || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
+			const credentialEmail = String(payloadInput.credentialEmail || '').trim();
+			const credentialPassword = String(payloadInput.credentialPassword || '');
+
+			if (!/^[a-zA-Z0-9]{4,8}$/.test(tvCode) || !credentialEmail || !credentialPassword) {
+				return withJson(
+					{
+						success: false,
+						message: 'Payload IQIYI TV incompleto ou invalido',
+						executionStatus: 'failed',
+					},
+					400,
+				);
+			}
+
+			const requestId = normalizeId(body?.requestId) || crypto.randomUUID();
+			const steps = createInitialIqiyiSteps();
+
+			await insertQueuedStatus(env, requestId, steps);
+
+			await env.VIKI_QUEUE.send({
+				requestId,
+				payload: {
+					tvCode,
+					credentialEmail,
+					credentialPassword,
+					type: 'iqiyi-tv',
+				},
+			});
+
+			return withJson(
+				{
+					success: true,
+					requestId,
+					status: 'queued',
+					executionStatus: 'queued',
+					message: 'Solicitacao recebida e enviada para fila.',
+					steps,
+				},
+				202,
+			);
+		}
+
+		if (
+			request.method === 'GET' &&
+			(url.pathname === '/api/viki-tv-automation/status' ||
+				url.pathname === '/api/viki-password-automation/status' ||
+				url.pathname === '/api/iqiyi-tv-automation/status')
+		) {
 			const requestId = normalizeId(url.searchParams.get('requestId'));
 			if (!requestId) {
 				return withJson(
@@ -1382,6 +1447,8 @@ export default {
 						{ key: 'changePassword', label: 'Trocar a Senha', status: 'pending' as StepStatus },
 						{ key: 'logout', label: 'Sincronizar banco e concluir', status: 'pending' as StepStatus },
 					];
+				} else if (payload.type === 'iqiyi-tv') {
+					steps = createInitialIqiyiSteps();
 				} else {
 					steps = createInitialSteps();
 				}
@@ -1429,6 +1496,35 @@ export default {
 						await closeAllSessions(env);
 						await runPasswordAutomation(env, payload, setStep);
 						state = 'success';
+					}
+				} else if (payload.type === 'iqiyi-tv') {
+					const patchrightMotorUrl = resolvePatchrightMotorUrl(env);
+					if (!patchrightMotorUrl) {
+						throw new Error('Motor Patchright nao configurado para automacao IQIYI TV.');
+					}
+					const remoteResult = await runPatchrightMotorAutomation(
+						env,
+						requestId,
+						payload,
+						steps,
+						async (remoteState, remoteSteps, remoteMessage) => {
+							steps = remoteSteps;
+							await persistStatus(
+								env,
+								requestId,
+								remoteState,
+								steps,
+								remoteState === 'failed' ? (remoteMessage || 'Falha no motor Patchright') : null,
+							);
+						},
+						'iqiyi-tv',
+					);
+					steps = remoteResult.steps;
+					state = remoteResult.state;
+					if (state === 'failed') {
+						await persistStatus(env, requestId, state, steps, remoteResult.message || 'Falha no motor Patchright');
+						message.ack();
+						continue;
 					}
 				} else {
 					const patchrightMotorUrl = resolvePatchrightMotorUrl(env);
