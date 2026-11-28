@@ -628,6 +628,22 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
       alreadySent: boolean;
     }> = [];
 
+    const regularCandidatesByGroup = new Map<
+      string,
+      Array<{
+        serviceName: string;
+        serviceKey: string;
+        expiry: Date;
+        daysRemaining: number;
+        expiryKey: string;
+        stage: 'reminder' | 'due' | 'followup';
+        stageLabel: string;
+        price: number;
+        lastChargedAt: string | null;
+        alreadySent: boolean;
+      }>
+    >();
+
     for (const sub of subs) {
       const parts = sub.split('|');
       const serviceName = String(parts[0] || '').trim();
@@ -687,32 +703,58 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
       }
 
       const price = getServicePrice(serviceName, duration);
-      const priceFormatted = price > 0 ? formatCurrency(price) : 'Valor Regular';
+      const groupKey = `${expiryKey}::${stage}`;
+      const list = regularCandidatesByGroup.get(groupKey) || [];
+      list.push({
+        serviceName,
+        serviceKey,
+        expiry,
+        daysRemaining,
+        expiryKey,
+        stage,
+        stageLabel,
+        price,
+        lastChargedAt,
+        alreadySent
+      });
+      regularCandidatesByGroup.set(groupKey, list);
+    }
+
+    // Agrupa assinaturas regulares que vencem no mesmo dia e etapa em uma única mensagem somando os valores
+    for (const groupItems of regularCandidatesByGroup.values()) {
+      if (groupItems.length === 0) continue;
+      const first = groupItems[0];
+      const combinedService = groupItems.map((g) => g.serviceName).join(' + ');
+      const combinedKey =
+        groupItems.length === 1 ? first.serviceKey : normalizeServiceKey(combinedService);
+      const totalPrice = Number(groupItems.reduce((acc, g) => acc + g.price, 0).toFixed(2));
+      const priceFormatted = totalPrice > 0 ? formatCurrency(totalPrice) : 'Valor Regular';
+      const alreadySent = groupItems.some((g) => g.alreadySent);
 
       const message = buildChargeMessage(
         client.client_name,
-        serviceName,
-        expiry,
-        daysRemaining,
-        price,
-        stage
+        combinedService,
+        first.expiry,
+        first.daysRemaining,
+        totalPrice,
+        first.stage
       );
 
       queue.push({
-        id: `${client.id}::${serviceKey}::${stage}`,
+        id: `${client.id}::${combinedKey}::${first.stage}`,
         clientId: client.id,
         clientName: client.client_name || 'Dorameira',
         phoneNumber: client.phone_number,
-        service: serviceName,
-        stage,
-        stageLabel,
-        daysRemaining,
-        expiryDateStr: expiry.toLocaleDateString('pt-BR'),
-        price,
+        service: combinedService,
+        stage: first.stage,
+        stageLabel: first.stageLabel,
+        daysRemaining: first.daysRemaining,
+        expiryDateStr: first.expiry.toLocaleDateString('pt-BR'),
+        price: totalPrice,
         priceFormatted,
         message,
         alreadySentToday: alreadySent,
-        lastChargedAt
+        lastChargedAt: first.lastChargedAt
       });
     }
 
@@ -848,13 +890,20 @@ async function markClientAsCharged(
       if (dd && mm && yyyy) expiryKey = `${yyyy}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}`;
     }
 
-    const prevStages =
-      previousEntries[serviceKey]?.expiryKey === expiryKey ? previousEntries[serviceKey]?.stagesSent || [] : [];
-    const nextStages = stage ? Array.from(new Set([...prevStages, stage])) : prevStages;
+    // Se for cobrança agrupada (ex: "Viki Pass + IQIYI + Youku"), marca também cada app individualmente
+    const individualServices = serviceName.includes(' + ') && !serviceName.startsWith('Combo Promo 3 Meses')
+      ? serviceName.split(' + ').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const servicesToMark = Array.from(new Set([serviceName, ...individualServices]));
 
-    if (serviceKey) {
-      previousEntries[serviceKey] = {
-        service: serviceName,
+    for (const svc of servicesToMark) {
+      const sKey = normalizeServiceKey(svc);
+      if (!sKey) continue;
+      const prevStages =
+        previousEntries[sKey]?.expiryKey === expiryKey ? previousEntries[sKey]?.stagesSent || [] : [];
+      const nextStages = stage ? Array.from(new Set([...prevStages, stage])) : prevStages;
+      previousEntries[sKey] = {
+        service: svc,
         chargedAt: nowIso,
         expiryKey: expiryKey || undefined,
         stagesSent: nextStages
@@ -865,7 +914,7 @@ async function markClientAsCharged(
       ...currentProgress,
       _charge_whatsapp_last_at: nowIso,
       _charge_whatsapp_last_service: serviceName,
-      _charge_whatsapp_services: Array.from(new Set([...previousServices, serviceName])),
+      _charge_whatsapp_services: Array.from(new Set([...previousServices, ...servicesToMark])),
       _charge_whatsapp_entries: previousEntries
     };
 

@@ -684,6 +684,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
     const [adminVikiPasswordSummary, setAdminVikiPasswordSummary] = useState<string | null>(null);
     const [adminVikiPasswordJobs, setAdminVikiPasswordJobs] = useState<AdminVikiPasswordCredentialJob[]>([]);
     const [isAdminVikiPasswordProcessing, setIsAdminVikiPasswordProcessing] = useState(false);
+    const [vikiSubCheckById, setVikiSubCheckById] = useState<Record<string, {
+        loading: boolean;
+        active?: boolean;
+        planText?: string;
+        checkedAt?: string;
+        error?: string;
+    }>>({});
 
     const [clientForm, setClientForm] = useState<Partial<ClientDBRow>>({
         phone_number: '', client_name: '', subscriptions: [], duration_months: 1, is_debtor: false, purchase_date: toLocalInput(new Date().toISOString()), client_password: '', observation: ''
@@ -1067,6 +1074,52 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         navigator.clipboard.writeText(text.trim());
         setCopiedId(id);
         setTimeout(() => setCopiedId(null), 2000);
+    };
+
+    const handleCheckVikiSubscription = async (cred: AppCredential) => {
+        setVikiSubCheckById(prev => ({
+            ...prev,
+            [cred.id]: { loading: true }
+        }));
+        try {
+            const base = (localStorage.getItem('whatsapp_motor_base_url') || '').trim().replace(/\/+$/, '');
+            const url = base ? `${base}/api/whatsapp/viki-check-subscription` : '/api/whatsapp/viki-check-subscription';
+            const res = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email: cred.email, password: cred.password })
+            });
+            const data: any = await res.json();
+            if (res.ok && data.success) {
+                setVikiSubCheckById(prev => ({
+                    ...prev,
+                    [cred.id]: {
+                        loading: false,
+                        active: Boolean(data.active),
+                        planText: data.planText,
+                        checkedAt: data.checkedAt
+                    }
+                }));
+            } else {
+                setVikiSubCheckById(prev => ({
+                    ...prev,
+                    [cred.id]: {
+                        loading: false,
+                        active: false,
+                        error: data?.error || 'Falha ao verificar no servidor.'
+                    }
+                }));
+            }
+        } catch (err: any) {
+            setVikiSubCheckById(prev => ({
+                ...prev,
+                [cred.id]: {
+                    loading: false,
+                    active: false,
+                    error: 'Servidor do motor offline ou inacessível.'
+                }
+            }));
+        }
     };
 
     const financeStats = useMemo(() => {
@@ -4122,6 +4175,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                     ) : null}
                                                     <p className="font-bold text-lg text-gray-800 dark:text-white break-all">{c.email}</p>
                                                     <p className="font-mono text-sm text-indigo-400 dark:text-indigo-300 mt-1 bg-indigo-50/50 dark:bg-indigo-900/30 p-2 rounded-lg inline-block">{c.password}</p>
+                                                    {c.service.toLowerCase().includes('viki') && (() => {
+                                                        const subCheck = vikiSubCheckById[c.id];
+                                                        return (
+                                                            <div className="mt-3 flex flex-wrap items-center gap-2">
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={Boolean(subCheck?.loading)}
+                                                                    onClick={() => handleCheckVikiSubscription(c)}
+                                                                    className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-black uppercase flex items-center gap-1.5 border border-indigo-200 dark:border-indigo-800 disabled:opacity-50 transition-all"
+                                                                >
+                                                                    {subCheck?.loading ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
+                                                                    {subCheck?.loading ? 'Verificando...' : 'Verificar Assinatura'}
+                                                                </button>
+                                                                {subCheck && !subCheck.loading && (
+                                                                    subCheck.error ? (
+                                                                        <span className="px-2.5 py-1 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-black">
+                                                                            ⚠️ {subCheck.error}
+                                                                        </span>
+                                                                    ) : subCheck.active ? (
+                                                                        <span className="px-2.5 py-1 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-black">
+                                                                            ✅ Ativo {subCheck.planText ? `(${subCheck.planText})` : ''}
+                                                                        </span>
+                                                                    ) : (
+                                                                        <span className="px-2.5 py-1 rounded-xl bg-red-50 text-red-700 border border-red-200 text-[10px] font-black">
+                                                                            ❌ Inativo (sem plano atual)
+                                                                        </span>
+                                                                    )
+                                                                )}
+                                                            </div>
+                                                        );
+                                                    })()}
                                                     <div className="mt-4 pt-3 border-t border-indigo-50 dark:border-slate-800 space-y-2">
                                                         <div className="flex justify-between items-center text-xs font-bold text-gray-400 dark:text-gray-500">
                                                             <span className="flex items-center gap-1.5" title="Data em que o ciclo da conta iniciou">
