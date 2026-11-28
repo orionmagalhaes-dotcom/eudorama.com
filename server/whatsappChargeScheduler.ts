@@ -703,7 +703,10 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
       }
 
       const price = getServicePrice(serviceName, duration);
-      const groupKey = `${expiryKey}::${stage}`;
+      // Agrupa pelo número de dias restantes (D-5, D0, D+2 etc.) e pelo stage,
+      // NÃO pela data calendário exata — assim apps com datas de início diferentes
+      // mas que vencem no mesmo "dia relativo" ficam na mesma mensagem.
+      const groupKey = `${daysRemaining}::${stage}`;
       const list = regularCandidatesByGroup.get(groupKey) || [];
       list.push({
         serviceName,
