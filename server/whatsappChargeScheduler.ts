@@ -261,39 +261,39 @@ try {
   }
 } catch {}
 
-function saveConfigToFile() {
+const RUNTIME_STATE_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-scheduler-runtime.json');
+
+function writeJsonAtomic(filePath: string, data: unknown) {
   try {
-    const dir = path.dirname(CONFIG_FILE);
+    const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(
-      CONFIG_FILE,
-      JSON.stringify(
-        {
-          enabled: schedulerState.enabled,
-          enableReminder: schedulerState.enableReminder,
-          enableDue: schedulerState.enableDue,
-          enableFollowup: schedulerState.enableFollowup,
-          enableReactivation: schedulerState.enableReactivation,
-          reactivationDailyLimit: schedulerState.reactivationDailyLimit,
-          reactivationTemplate: schedulerState.reactivationTemplate,
-          reactivationTemplate2: schedulerState.reactivationTemplate2,
-          reactivationTemplate3: schedulerState.reactivationTemplate3,
-          reactivationStep2Price: schedulerState.reactivationStep2Price,
-          reactivationStep3Price: schedulerState.reactivationStep3Price,
-          enableClientPromo: schedulerState.enableClientPromo,
-          clientPromoDailyLimit: schedulerState.clientPromoDailyLimit,
-          clientPromoTemplate: schedulerState.clientPromoTemplate,
-          clientPromoDiscountPercent: schedulerState.clientPromoDiscountPercent,
-          clientPromoPrices: schedulerState.clientPromoPrices,
-          targetHour: schedulerState.targetHour,
-          targetMinute: schedulerState.targetMinute
-        },
-        null,
-        2
-      ),
-      'utf-8'
-    );
+    const tmpPath = `${filePath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, filePath);
   } catch {}
+}
+
+function saveConfigToFile() {
+  writeJsonAtomic(CONFIG_FILE, {
+    enabled: schedulerState.enabled,
+    enableReminder: schedulerState.enableReminder,
+    enableDue: schedulerState.enableDue,
+    enableFollowup: schedulerState.enableFollowup,
+    enableReactivation: schedulerState.enableReactivation,
+    reactivationDailyLimit: schedulerState.reactivationDailyLimit,
+    reactivationTemplate: schedulerState.reactivationTemplate,
+    reactivationTemplate2: schedulerState.reactivationTemplate2,
+    reactivationTemplate3: schedulerState.reactivationTemplate3,
+    reactivationStep2Price: schedulerState.reactivationStep2Price,
+    reactivationStep3Price: schedulerState.reactivationStep3Price,
+    enableClientPromo: schedulerState.enableClientPromo,
+    clientPromoDailyLimit: schedulerState.clientPromoDailyLimit,
+    clientPromoTemplate: schedulerState.clientPromoTemplate,
+    clientPromoDiscountPercent: schedulerState.clientPromoDiscountPercent,
+    clientPromoPrices: schedulerState.clientPromoPrices,
+    targetHour: schedulerState.targetHour,
+    targetMinute: schedulerState.targetMinute
+  });
 }
 
 let recentLogs: SchedulerLogEntry[] = [];
@@ -310,11 +310,7 @@ try {
 }
 
 function saveLogsToFile() {
-  try {
-    const dir = path.dirname(LOGS_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(LOGS_FILE, JSON.stringify(recentLogs.slice(0, 300), null, 2), 'utf-8');
-  } catch {}
+  writeJsonAtomic(LOGS_FILE, recentLogs.slice(0, 300));
 }
 
 export function getSchedulerState(): SchedulerState {
@@ -892,6 +888,41 @@ async function markClientAsCharged(
 // Pós-campanha: 7 dias após a Mensagem 3, se não houver compra, apaga a conversa no WhatsApp automaticamente.
 
 let reactivationState = { sentToday: 0, lastRunDate: '', lastRunAt: '' };
+let clientPromoState = { sentToday: 0, lastRunDate: '', lastRunAt: '' };
+
+// Restaura estado diário em caso de reinício do PM2 para não repetir ciclos ou exceder limites
+try {
+  if (fs.existsSync(RUNTIME_STATE_FILE)) {
+    const rt = JSON.parse(fs.readFileSync(RUNTIME_STATE_FILE, 'utf-8'));
+    if (rt && typeof rt === 'object') {
+      if (typeof rt.lastCycleAt === 'string') schedulerState.lastCycleAt = rt.lastCycleAt;
+      if (rt.lastCycleSummary && typeof rt.lastCycleSummary === 'object') schedulerState.lastCycleSummary = rt.lastCycleSummary;
+      if (rt.reactivationState && typeof rt.reactivationState === 'object') {
+        reactivationState = {
+          sentToday: Number(rt.reactivationState.sentToday) || 0,
+          lastRunDate: String(rt.reactivationState.lastRunDate || ''),
+          lastRunAt: String(rt.reactivationState.lastRunAt || '')
+        };
+      }
+      if (rt.clientPromoState && typeof rt.clientPromoState === 'object') {
+        clientPromoState = {
+          sentToday: Number(rt.clientPromoState.sentToday) || 0,
+          lastRunDate: String(rt.clientPromoState.lastRunDate || ''),
+          lastRunAt: String(rt.clientPromoState.lastRunAt || '')
+        };
+      }
+    }
+  }
+} catch {}
+
+function saveRuntimeStateToFile() {
+  writeJsonAtomic(RUNTIME_STATE_FILE, {
+    lastCycleAt: schedulerState.lastCycleAt,
+    lastCycleSummary: schedulerState.lastCycleSummary,
+    reactivationState,
+    clientPromoState
+  });
+}
 
 function getSpDateKey(date: Date = new Date()): string {
   const sp = new Date(date.toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
@@ -1360,6 +1391,7 @@ export async function runReactivationCampaign(manualTrigger: boolean = false): P
   }
 
   reactivationState.lastRunAt = new Date().toISOString();
+  saveRuntimeStateToFile();
   console.log(`[Reativação] Campanha finalizada. Enviados: ${sent}, Falhas: ${failed}, Ignorados: ${skipped}`);
   return { sent, failed, skipped };
 }
@@ -1477,6 +1509,7 @@ export async function runDailyChargeCycle(manualTrigger: boolean = false): Promi
 
     schedulerState.lastCycleAt = new Date().toISOString();
     schedulerState.lastCycleSummary = summary;
+    saveRuntimeStateToFile();
 
     console.log(`[Scheduler] Ciclo finalizado! Enviados: ${sent}, Falhas: ${failed}, Ignorados (já enviados): ${skipped}`);
 
@@ -1541,11 +1574,9 @@ export function startDailyChargeScheduler() {
 
 // --- CAMPANHA PROMOCIONAL PARA CLIENTES ATIVOS ("promo cliente") ---
 // Verifica os apps que o cliente já possui e oferece os demais com valores promocionais
-// + opção de levar todos os que faltam com 50% de desconto do valor original.
+// + opção de levar todos os que faltam com desconto do valor original.
 // Ordem: clientes mais antigos para os mais recentes.
 // Se não comprar em 7 dias após o envio, apaga a conversa do WhatsApp automaticamente.
-
-let clientPromoState = { sentToday: 0, lastRunDate: '', lastRunAt: '' };
 
 function extractOwnedAppKeys(subs: string[]): { ownedKeys: Set<string>; ownedLabels: string[] } {
   const ownedKeys = new Set<string>();
@@ -1948,6 +1979,7 @@ export async function runClientPromoCampaign(manualTrigger: boolean = false): Pr
   }
 
   clientPromoState.lastRunAt = new Date().toISOString();
+  saveRuntimeStateToFile();
   console.log(`[Promo Cliente] Campanha finalizada. Enviados: ${sent}, Falhas: ${failed}, Ignorados: ${skipped}`);
   return { sent, failed, skipped };
 }

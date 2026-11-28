@@ -48,6 +48,16 @@ const MOTOR_TOKEN = String(
 
 const tvJobs = new Map<string, VikiTvAutomationJobStatus>();
 const passwordJobs = new Map<string, VikiPasswordAutomationJobStatus>();
+const MAX_CACHED_JOBS = 200;
+const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
+
+const pruneJobMap = <T>(map: Map<string, T>) => {
+  while (map.size > MAX_CACHED_JOBS) {
+    const oldestKey = map.keys().next().value;
+    if (!oldestKey) break;
+    map.delete(oldestKey);
+  }
+};
 
 const jsonHeaders = {
   'Content-Type': 'application/json; charset=utf-8',
@@ -57,6 +67,7 @@ const jsonHeaders = {
 };
 
 const sendJson = (res: any, statusCode: number, body: unknown) => {
+  if (res.writableEnded) return;
   res.statusCode = statusCode;
   Object.entries(jsonHeaders).forEach(([key, value]) => res.setHeader(key, value));
   res.end(JSON.stringify(body));
@@ -64,13 +75,27 @@ const sendJson = (res: any, statusCode: number, body: unknown) => {
 
 const readJsonBody = async (req: any): Promise<any> => {
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   await new Promise<void>((resolve, reject) => {
-    req.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        reject(new Error('Payload excedeu o limite de 1 MB'));
+        req.destroy();
+        return;
+      }
+      chunks.push(Buffer.from(chunk));
+    });
     req.on('end', resolve);
     req.on('error', reject);
   });
   const raw = Buffer.concat(chunks).toString('utf8');
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error('JSON invalido no corpo da requisicao');
+  }
 };
 
 const isAuthorized = (req: any) => {
@@ -98,6 +123,19 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  if (method === 'GET' && (path === '/health' || path === '/api/health')) {
+    const mem = process.memoryUsage();
+    sendJson(res, 200, {
+      ok: true,
+      uptimeSeconds: Math.round(process.uptime()),
+      rssMb: Math.round(mem.rss / 1024 / 1024),
+      whatsapp: getWhatsAppStatus().state,
+      tvJobsCached: tvJobs.size,
+      passwordJobsCached: passwordJobs.size
+    });
+    return;
+  }
+
   if ((path || '').startsWith('/api/viki-') && !isAuthorized(req)) {
     sendJson(res, 401, { success: false, message: 'Nao autorizado' });
     return;
@@ -121,6 +159,7 @@ const server = createServer(async (req, res) => {
 
       const initial = createInitialJobStatus(requestId);
       tvJobs.set(requestId, initial);
+      pruneJobMap(tvJobs);
 
       void runVikiTvAutomationJob(
         {
@@ -163,6 +202,7 @@ const server = createServer(async (req, res) => {
 
       const initial = createInitialPasswordJobStatus(requestId);
       passwordJobs.set(requestId, initial);
+      pruneJobMap(passwordJobs);
 
       void runVikiPasswordAutomationJob(
         {
@@ -454,3 +494,22 @@ server.listen(PORT, '0.0.0.0', () => {
   // Inicia o agendador de cobranças em segundo plano no servidor
   startDailyChargeScheduler();
 });
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Motor] Unhandled Rejection capturado (servidor mantido ativo):', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Motor] Uncaught Exception capturada:', err);
+});
+
+const shutdownGracefully = (signal: string) => {
+  console.log(`\n[Motor] Recebido ${signal}. Encerrando servidor HTTP com segurança...`);
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 5000).unref();
+};
+
+process.on('SIGINT', () => shutdownGracefully('SIGINT'));
+process.on('SIGTERM', () => shutdownGracefully('SIGTERM'));

@@ -799,17 +799,21 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
     void fetchClientPromoStatus();
     void fetchClientPromoQueue();
 
+    const pollMs = serverStatus.state === 'connecting' || serverStatus.state === 'qr_ready' ? 4000 : 12000;
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void fetchStatus();
-      void fetchReactivationStatus();
-      void fetchClientPromoStatus();
+      if (activeTab === 'promotional') {
+        void fetchReactivationStatus();
+        void fetchClientPromoStatus();
+      }
       if (serverStatus.state === 'connecting' || serverStatus.state === 'qr_ready') {
         void fetchQrCode();
       }
-    }, 6000);
+    }, pollMs);
 
     return () => clearInterval(interval);
-  }, [fetchStatus, fetchQueue, fetchLogs, serverStatus.state, fetchQrCode, fetchReactivationStatus, fetchReactivationQueue, fetchClientPromoStatus, fetchClientPromoQueue]);
+  }, [fetchStatus, fetchQueue, fetchLogs, serverStatus.state, activeTab, fetchQrCode, fetchReactivationStatus, fetchReactivationQueue, fetchClientPromoStatus, fetchClientPromoQueue]);
 
   const handleConnect = async () => {
     try {
@@ -855,6 +859,8 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
       enableFollowup: boolean;
       enableReactivation: boolean;
       reactivationDailyLimit: number;
+      enableClientPromo: boolean;
+      clientPromoDailyLimit: number;
     }>
   ) => {
     setConfigSaving(true);

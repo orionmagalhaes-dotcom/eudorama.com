@@ -410,6 +410,17 @@ export default defineConfig({
     host: '0.0.0.0',
   },
   plugins: [react(), vikiAutomationDevPlugin()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom'],
+          'vendor-supabase': ['@supabase/supabase-js'],
+          'vendor-icons': ['lucide-react']
+        }
+      }
+    }
+  },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, '.'),

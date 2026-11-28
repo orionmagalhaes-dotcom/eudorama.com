@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import Login from './components/Login';
 import Dashboard from './components/Dashboard';
-import DoramaList from './components/DoramaList';
-import CheckoutModal from './components/CheckoutModal';
 import NameModal from './components/NameModal';
 import Toast from './components/Toast';
 import { User, Dorama } from './types';
+
+const DoramaList = lazy(() => import('./components/DoramaList'));
+const CheckoutModal = lazy(() => import('./components/CheckoutModal'));
 import {
   addDoramaToDB,
   updateDoramaInDB,
@@ -643,48 +644,54 @@ const App: React.FC = () => {
         );
       case 'watching':
         return (
-          <DoramaList
-            title="Assistindo Agora"
-            doramas={currentUser.watching}
-            type="watching"
-            onAdd={() => openAddModal('watching')}
-            onUpdate={handleUpdateDorama}
-            onDelete={(id) => {
-              setDoramaToDelete(id);
-              setIsDeleteModalOpen(true);
-            }}
-            onEdit={openEditModal}
-          />
+          <Suspense fallback={null}>
+            <DoramaList
+              title="Assistindo Agora"
+              doramas={currentUser.watching}
+              type="watching"
+              onAdd={() => openAddModal('watching')}
+              onUpdate={handleUpdateDorama}
+              onDelete={(id) => {
+                setDoramaToDelete(id);
+                setIsDeleteModalOpen(true);
+              }}
+              onEdit={openEditModal}
+            />
+          </Suspense>
         );
       case 'favorites':
         return (
-          <DoramaList
-            title="Meus Favoritos"
-            doramas={currentUser.favorites}
-            type="favorites"
-            onAdd={() => openAddModal('favorites')}
-            onUpdate={handleUpdateDorama}
-            onDelete={(id) => {
-              setDoramaToDelete(id);
-              setIsDeleteModalOpen(true);
-            }}
-            onEdit={openEditModal}
-          />
+          <Suspense fallback={null}>
+            <DoramaList
+              title="Meus Favoritos"
+              doramas={currentUser.favorites}
+              type="favorites"
+              onAdd={() => openAddModal('favorites')}
+              onUpdate={handleUpdateDorama}
+              onDelete={(id) => {
+                setDoramaToDelete(id);
+                setIsDeleteModalOpen(true);
+              }}
+              onEdit={openEditModal}
+            />
+          </Suspense>
         );
       case 'completed':
         return (
-          <DoramaList
-            title="Doramas Finalizados"
-            doramas={currentUser.completed}
-            type="completed"
-            onAdd={() => openAddModal('completed')}
-            onUpdate={handleUpdateDorama}
-            onDelete={(id) => {
-              setDoramaToDelete(id);
-              setIsDeleteModalOpen(true);
-            }}
-            onEdit={openEditModal}
-          />
+          <Suspense fallback={null}>
+            <DoramaList
+              title="Doramas Finalizados"
+              doramas={currentUser.completed}
+              type="completed"
+              onAdd={() => openAddModal('completed')}
+              onUpdate={handleUpdateDorama}
+              onDelete={(id) => {
+                setDoramaToDelete(id);
+                setIsDeleteModalOpen(true);
+              }}
+              onEdit={openEditModal}
+            />
+          </Suspense>
         );
       default:
         return null;
@@ -732,12 +739,14 @@ const App: React.FC = () => {
 
       {showNameModal && <NameModal user={currentUser} onNameSaved={handleNameSaved} />}
       {isCheckoutOpen && (
-        <CheckoutModal
-          onClose={() => setIsCheckoutOpen(false)}
-          user={currentUser}
-          type={checkoutType}
-          targetService={checkoutTargetService || undefined}
-        />
+        <Suspense fallback={null}>
+          <CheckoutModal
+            onClose={() => setIsCheckoutOpen(false)}
+            user={currentUser}
+            type={checkoutType}
+            targetService={checkoutTargetService || undefined}
+          />
+        </Suspense>
       )}
 
       {!isCheckoutOpen && !showNameModal && (
