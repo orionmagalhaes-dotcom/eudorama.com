@@ -1,3 +1,4 @@
+import fs from 'fs';
 import { createVikiPatchrightContext } from './vikiPatchrightBrowser.ts';
 
 export type VikiSubscriptionCheckResult = {
@@ -51,9 +52,29 @@ export async function checkVikiSubscriptionStatus(params: {
       session = await createVikiPatchrightContext(chromium, devices, proxy, email);
     } catch (launchErr: any) {
       const msg = String(launchErr?.message || '');
-      if (msg.includes("Executable doesn't exist") && !process.env.VIKI_PATCHRIGHT_CHANNEL) {
+      if (msg.includes("Executable doesn't exist") || msg.includes('is not found')) {
         const device = devices?.['Pixel 7'] || {};
-        const fallbackBrowser = await chromium.launch({ headless: true, channel: 'chrome', ...(proxy ? { proxy } : {}) });
+        const systemBins = [
+          '/usr/bin/chromium',
+          '/usr/bin/chromium-browser',
+          '/usr/bin/google-chrome',
+          '/snap/bin/chromium'
+        ].filter((p) => fs.existsSync(p));
+
+        let fallbackBrowser: any = null;
+        if (systemBins.length > 0) {
+          fallbackBrowser = await chromium.launch({
+            headless: true,
+            executablePath: systemBins[0],
+            ...(proxy ? { proxy } : {})
+          });
+        } else {
+          try {
+            fallbackBrowser = await chromium.launch({ headless: true, ...(proxy ? { proxy } : {}) });
+          } catch {
+            fallbackBrowser = await chromium.launch({ headless: true, channel: 'chrome', ...(proxy ? { proxy } : {}) });
+          }
+        }
         const fallbackCtx = await fallbackBrowser.newContext(device);
         session = { browser: fallbackBrowser, context: fallbackCtx };
       } else {
