@@ -10,6 +10,8 @@ import {
     saveGameProgress,
     submitVikiTvAutomationRequest,
     getVikiTvAutomationStatus,
+    submitIqiyiTvAutomationRequest,
+    getIqiyiTvAutomationStatus,
     type VikiTvAutomationStep,
     type VikiTvAutomationExecutionStatus
 } from '../services/clientService';
@@ -182,6 +184,15 @@ const Dashboard: React.FC<DashboardProps> = ({ user, onOpenCheckout, showPalette
     const [showIqiyiMobileGuideModal, setShowIqiyiMobileGuideModal] = useState(false);
     const [iqiyiMobileGuideVideoSrc, setIqiyiMobileGuideVideoSrc] = useState(IQIYI_MOBILE_HELP_VIDEO_URL);
     const [iqiyiMobileGuideVideoError, setIqiyiMobileGuideVideoError] = useState<string | null>(null);
+    const [showIqiyiTvModal, setShowIqiyiTvModal] = useState(false);
+    const [activeIqiyiService, setActiveIqiyiService] = useState<string>('IQIYI');
+    const [iqiyiTvCode, setIqiyiTvCode] = useState('');
+    const [iqiyiTvError, setIqiyiTvError] = useState<string | null>(null);
+    const [iqiyiTvBackendMessage, setIqiyiTvBackendMessage] = useState<string | null>(null);
+    const [isSubmittingIqiyiTv, setIsSubmittingIqiyiTv] = useState(false);
+    const [iqiyiTvRequestId, setIqiyiTvRequestId] = useState<string | null>(null);
+    const [iqiyiTvExecutionStatus, setIqiyiTvExecutionStatus] = useState<VikiTvUiExecutionStatus>('idle');
+    const [iqiyiTvSteps, setIqiyiTvSteps] = useState<VikiTvAutomationStep[]>([]);
     const [showWetvMobileGuideModal, setShowWetvMobileGuideModal] = useState(false);
     const [wetvMobileGuideVideoSrc, setWetvMobileGuideVideoSrc] = useState(WETV_MOBILE_HELP_VIDEO_URL);
     const [wetvMobileGuideVideoError, setWetvMobileGuideVideoError] = useState<string | null>(null);
@@ -203,6 +214,22 @@ const Dashboard: React.FC<DashboardProps> = ({ user, onOpenCheckout, showPalette
         const item = mergedData.find(data => data.name === activeVikiService);
         return item?.cred || null;
     }, [activeVikiService, mergedData]);
+
+    const activeIqiyiCredential = useMemo(() => {
+        const item = mergedData.find(data => data.name === activeIqiyiService);
+        return item?.cred || null;
+    }, [activeIqiyiService, mergedData]);
+
+    const iqiyiTvCurrentStep = useMemo(() => {
+        if (iqiyiTvSteps.length === 0) return null;
+        return iqiyiTvSteps.find((s) => s.status === 'running')
+            || [...iqiyiTvSteps].reverse().find((s) => s.status === 'failed')
+            || iqiyiTvSteps.find((s) => s.status === 'pending')
+            || [...iqiyiTvSteps].reverse().find((s) => s.status === 'success')
+            || null;
+    }, [iqiyiTvSteps]);
+
+    const isIqiyiTvProcessing = isSubmittingIqiyiTv || iqiyiTvExecutionStatus === 'queued' || iqiyiTvExecutionStatus === 'running';
 
     const vikiTvFinalFeedback = useMemo(
         () => getVikiTvFinalFeedback(vikiTvExecutionStatus, vikiTvBackendMessage, vikiTvSteps),
@@ -444,6 +471,87 @@ const Dashboard: React.FC<DashboardProps> = ({ user, onOpenCheckout, showPalette
         setShowIqiyiMobileGuideModal(true);
     };
 
+    const openIqiyiTvModal = (serviceName: string) => {
+        setActiveIqiyiService(serviceName);
+        setIqiyiTvCode('');
+        setIqiyiTvError(null);
+        setIqiyiTvBackendMessage(null);
+        setIsSubmittingIqiyiTv(false);
+        setIqiyiTvRequestId(null);
+        setIqiyiTvExecutionStatus('idle');
+        setIqiyiTvSteps([]);
+        setShowIqiyiTvModal(true);
+    };
+
+    const closeIqiyiTvModal = () => {
+        setShowIqiyiTvModal(false);
+        setIqiyiTvError(null);
+        setIqiyiTvBackendMessage(null);
+        setIsSubmittingIqiyiTv(false);
+        setIqiyiTvRequestId(null);
+        setIqiyiTvExecutionStatus('idle');
+        setIqiyiTvSteps([]);
+    };
+
+    const handleIqiyiTvCodeChange = (value: string) => {
+        setIqiyiTvCode(String(value || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8));
+        if (iqiyiTvError) setIqiyiTvError(null);
+    };
+
+    const handleStartIqiyiTvFlow = async () => {
+        if (isIqiyiTvProcessing) {
+            setIqiyiTvError('Aguarde esta tentativa terminar antes de tentar novamente.');
+            return;
+        }
+        const cleanedCode = iqiyiTvCode.trim();
+        if (!/^[a-zA-Z0-9]{4,8}$/.test(cleanedCode)) {
+            setIqiyiTvError('Digite o codigo apresentado na TV (ex: 6 caracteres).');
+            return;
+        }
+        if (!activeIqiyiCredential?.email || !activeIqiyiCredential?.password) {
+            setIqiyiTvError('Nao foi possivel iniciar agora. Credencial IQIYI indisponivel.');
+            return;
+        }
+
+        const submittedAt = new Date().toISOString();
+        const initialSteps: VikiTvAutomationStep[] = [
+            { key: 'validation', label: 'Validacao dos dados', status: 'success', updatedAt: submittedAt },
+            { key: 'request', label: 'Envio da solicitacao de automacao', status: 'running', updatedAt: submittedAt },
+            { key: 'login', label: 'Login automatico na IQIYI', status: 'pending' },
+            { key: 'code', label: 'Insercao do codigo informado', status: 'pending' },
+            { key: 'logout', label: 'Finalizacao', status: 'pending' }
+        ];
+
+        try {
+            setIsSubmittingIqiyiTv(true);
+            setIqiyiTvError(null);
+            setIqiyiTvBackendMessage(null);
+            setIqiyiTvExecutionStatus('running');
+            setIqiyiTvSteps(initialSteps);
+            setIqiyiTvRequestId(null);
+
+            const response = await submitIqiyiTvAutomationRequest({
+                phoneNumber: user.phoneNumber,
+                clientName: user.name,
+                serviceName: activeIqiyiService,
+                tvCode: cleanedCode,
+                credentialEmail: activeIqiyiCredential.email,
+                credentialPassword: activeIqiyiCredential.password
+            });
+
+            setIqiyiTvRequestId(response.requestId);
+            setIqiyiTvExecutionStatus(response.executionStatus);
+            setIqiyiTvSteps(response.steps && response.steps.length > 0 ? response.steps : initialSteps);
+            setIqiyiTvBackendMessage(response.message);
+            setIqiyiTvCode('');
+        } catch {
+            setIqiyiTvBackendMessage('Nao foi possivel iniciar a conexao agora.');
+            setIqiyiTvExecutionStatus('failed');
+        } finally {
+            setIsSubmittingIqiyiTv(false);
+        }
+    };
+
     const closeIqiyiMobileGuideModal = () => {
         setShowIqiyiMobileGuideModal(false);
     };
@@ -674,6 +782,43 @@ const Dashboard: React.FC<DashboardProps> = ({ user, onOpenCheckout, showPalette
         };
     }, [showVikiTvModal, vikiTvRequestId, vikiTvExecutionStatus]);
 
+    useEffect(() => {
+        if (!showIqiyiTvModal || !iqiyiTvRequestId) return;
+        if (VIKI_TV_TERMINAL_STATUSES.has(iqiyiTvExecutionStatus) || iqiyiTvExecutionStatus === 'idle') return;
+
+        let isActive = true;
+        let inFlight = false;
+        let timerId: number | undefined;
+
+        const pollStatus = async () => {
+            if (!isActive || inFlight) return;
+            inFlight = true;
+            try {
+                const status = await getIqiyiTvAutomationStatus(iqiyiTvRequestId);
+                if (!isActive || !status) return;
+                setIqiyiTvExecutionStatus(status.executionStatus);
+                if (status.steps?.length > 0) setIqiyiTvSteps(status.steps);
+                setIqiyiTvBackendMessage(status.message);
+                if (VIKI_TV_TERMINAL_STATUSES.has(status.executionStatus) && timerId) {
+                    isActive = false;
+                    window.clearInterval(timerId);
+                }
+            } finally {
+                inFlight = false;
+            }
+        };
+
+        void pollStatus();
+        timerId = window.setInterval(() => {
+            void pollStatus();
+        }, 4000);
+
+        return () => {
+            isActive = false;
+            if (timerId) window.clearInterval(timerId);
+        };
+    }, [showIqiyiTvModal, iqiyiTvRequestId, iqiyiTvExecutionStatus]);
+
     const handleEditName = async () => {
         if (isEditingName && tempName !== user.name && tempName.trim()) {
             await updateClientName(user.phoneNumber, tempName.trim());
@@ -868,6 +1013,76 @@ const Dashboard: React.FC<DashboardProps> = ({ user, onOpenCheckout, showPalette
                             {isVikiTvProcessing 
                                 ? 'Conectando sua TV...' 
                                 : 'Conectar TV agora'}
+                        </button>
+                    </div>
+                </div>
+            )}
+
+            {showIqiyiTvModal && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
+                    <div className="bg-white rounded-[2rem] p-6 max-w-md w-full shadow-2xl space-y-4 animate-scale-up">
+                        <div className="flex items-start justify-between gap-3">
+                            <div>
+                                <h3 className="text-lg font-black text-gray-800 leading-none">Conexao TV IQIYI</h3>
+                                <p className="text-xs text-emerald-600 font-bold uppercase mt-1">{activeIqiyiService}</p>
+                            </div>
+                            <button onClick={closeIqiyiTvModal} className="p-1.5 hover:bg-gray-100 rounded-full transition-colors">
+                                <X size={18} className="text-gray-400" />
+                            </button>
+                        </div>
+
+                        <div className="space-y-2">
+                            <p className="text-[11px] font-black uppercase text-gray-500">Digite o codigo da TV</p>
+                            <input
+                                value={iqiyiTvCode}
+                                onChange={(e) => handleIqiyiTvCodeChange(e.target.value)}
+                                placeholder="ex: 123456"
+                                className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 text-sm font-mono tracking-wider text-gray-900 outline-none focus:border-emerald-500"
+                            />
+                            <div className="bg-emerald-50 rounded-xl p-3 border border-emerald-100 space-y-1.5">
+                                <p className="text-[11px] font-bold text-emerald-900">Abra o app da IQIYI na TV, va em Entrar / Conectar TV e digite aqui o codigo exibido na tela.</p>
+                            </div>
+                        </div>
+
+                        <div className="bg-gray-50 rounded-xl p-3 border border-gray-100 space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                                <p className="text-[10px] font-black uppercase text-gray-600">Status da conexao</p>
+                                <span className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase ${getVikiExecutionBadge(iqiyiTvExecutionStatus).className}`}>
+                                    {getVikiExecutionBadge(iqiyiTvExecutionStatus).label}
+                                </span>
+                            </div>
+                            {iqiyiTvCurrentStep && (
+                                <div className="bg-white border border-gray-100 rounded-lg px-3 py-2 space-y-1">
+                                    <p className="text-[10px] font-black uppercase text-gray-500">Etapa atual</p>
+                                    <div className="flex items-center justify-between gap-2">
+                                        <p className="text-[11px] font-bold text-gray-700">{iqiyiTvCurrentStep.label}</p>
+                                        <span className={`px-2 py-1 rounded-md text-[9px] font-black uppercase ${getVikiStepBadge(iqiyiTvCurrentStep.status).className}`}>
+                                            {getVikiStepBadge(iqiyiTvCurrentStep.status).label}
+                                        </span>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+
+                        {iqiyiTvError && (
+                            <p className="text-xs font-bold text-red-600 bg-red-50 border border-red-100 rounded-xl p-3">{iqiyiTvError}</p>
+                        )}
+                        {iqiyiTvBackendMessage && (
+                            <p className={`text-xs font-bold rounded-xl p-3 border ${iqiyiTvExecutionStatus === 'failed' ? 'text-red-700 bg-red-50 border-red-100' : iqiyiTvExecutionStatus === 'success' ? 'text-emerald-700 bg-emerald-50 border-emerald-100' : 'text-emerald-700 bg-emerald-50 border-emerald-100'}`}>
+                                {iqiyiTvBackendMessage}
+                            </p>
+                        )}
+
+                        <button
+                            onClick={handleStartIqiyiTvFlow}
+                            disabled={isIqiyiTvProcessing}
+                            className={`w-full py-3 rounded-xl text-white font-black text-sm uppercase tracking-wide shadow-lg active:scale-95 transition-all ${
+                                isIqiyiTvProcessing
+                                    ? 'bg-emerald-300 shadow-emerald-100 cursor-not-allowed'
+                                    : 'bg-emerald-600 shadow-emerald-200'
+                            }`}
+                        >
+                            {isIqiyiTvProcessing ? 'Conectando sua TV...' : 'Conectar TV agora'}
                         </button>
                     </div>
                 </div>
@@ -1232,15 +1447,23 @@ const Dashboard: React.FC<DashboardProps> = ({ user, onOpenCheckout, showPalette
                                 {item.name.toLowerCase().includes('iqiyi') && !item.isBlocked && (
                                     <div className="mt-4 bg-emerald-50 p-4 rounded-2xl border border-emerald-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                                         <div>
-                                            <p className="text-[10px] font-black uppercase text-emerald-700">Guia IQIYI no celular</p>
-                                            <p className="text-[10px] font-bold text-emerald-600 mt-1">Abra o passo a passo em video para configurar rapido no seu celular.</p>
+                                            <p className="text-[10px] font-black uppercase text-emerald-700">Conexao IQIYI</p>
+                                            <p className="text-[10px] font-bold text-emerald-600 mt-1">Conecte na TV automaticamente ou veja o guia para celular.</p>
                                         </div>
-                                        <button
-                                            onClick={openIqiyiMobileGuideModal}
-                                            className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-[10px] font-black uppercase whitespace-nowrap shadow-md active:scale-95"
-                                        >
-                                            Como conectar no celular
-                                        </button>
+                                        <div className="flex flex-col sm:flex-row gap-2 w-full sm:w-auto">
+                                            <button
+                                                onClick={() => openIqiyiTvModal(item.name)}
+                                                className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-[10px] font-black uppercase whitespace-nowrap shadow-md shadow-emerald-100 active:scale-95 transition-all"
+                                            >
+                                                Conectar TV
+                                            </button>
+                                            <button
+                                                onClick={openIqiyiMobileGuideModal}
+                                                className="px-4 py-2 rounded-xl bg-white border border-emerald-200 text-emerald-700 text-[10px] font-black uppercase whitespace-nowrap shadow-sm active:scale-95"
+                                            >
+                                                Como conectar no celular
+                                            </button>
+                                        </div>
                                     </div>
                                 )}
 

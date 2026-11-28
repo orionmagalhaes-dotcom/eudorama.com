@@ -21,6 +21,8 @@ import {
     enforceHistoryRetention,
     submitVikiTvAutomationRequest,
     getVikiTvAutomationStatus,
+    submitIqiyiTvAutomationRequest,
+    getIqiyiTvAutomationStatus,
     type VikiTvAutomationStep,
     type VikiTvAutomationExecutionStatus,
     submitVikiPasswordAutomationRequest,
@@ -1984,14 +1986,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         setAdminVikiTvSteps([]);
     };
 
+    const isAdminIqiyiTarget = Boolean(adminVikiTvTarget?.serviceName?.toLowerCase().includes('iqiyi'));
+
     const handleAdminVikiTvCodeChange = (value: string) => {
-        setAdminVikiTvCode(normalizeVikiCodeInput(value));
+        if (isAdminIqiyiTarget) {
+            setAdminVikiTvCode(String(value || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8));
+        } else {
+            setAdminVikiTvCode(normalizeVikiCodeInput(value));
+        }
         if (adminVikiTvError) setAdminVikiTvError(null);
     };
 
     const handleStartAdminVikiTvFlow = async () => {
         if (!adminVikiTvTarget) {
-            setAdminVikiTvError('Selecione um acesso Viki valido antes de continuar.');
+            setAdminVikiTvError('Selecione um acesso valido antes de continuar.');
             return;
         }
 
@@ -2000,18 +2008,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             return;
         }
 
-        if (!selectedAdminVikiTvModel) {
+        if (!isAdminIqiyiTarget && !selectedAdminVikiTvModel) {
             setAdminVikiTvError('Escolha o modelo da TV para continuar.');
             return;
         }
 
-        if (!isValidVikiTvCode(adminVikiTvCode)) {
+        if (isAdminIqiyiTarget) {
+            if (!/^[a-zA-Z0-9]{4,8}$/.test(adminVikiTvCode.trim())) {
+                setAdminVikiTvError('Digite o codigo da TV (ex: 6 caracteres).');
+                return;
+            }
+        } else if (!isValidVikiTvCode(adminVikiTvCode)) {
             setAdminVikiTvError('Digite o codigo da TV com 6 digitos (letras e numeros).');
             return;
         }
 
-        const tvOption = VIKI_TV_OPTIONS.find(option => option.id === selectedAdminVikiTvModel);
-        if (!tvOption) {
+        const tvOption = isAdminIqiyiTarget ? null : VIKI_TV_OPTIONS.find(option => option.id === selectedAdminVikiTvModel);
+        if (!isAdminIqiyiTarget && !tvOption) {
             setAdminVikiTvError('Modelo de TV invalido.');
             return;
         }
@@ -2025,9 +2038,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         const initialSteps: VikiTvAutomationStep[] = [
             { key: 'validation', label: 'Validacao dos dados', status: 'success', updatedAt: submittedAt },
             { key: 'request', label: 'Envio da solicitacao de automacao', status: 'running', updatedAt: submittedAt },
-            { key: 'login', label: 'Login automatico na Viki', status: 'pending' },
+            { key: 'login', label: isAdminIqiyiTarget ? 'Login automatico na IQIYI' : 'Login automatico na Viki', status: 'pending' },
             { key: 'code', label: 'Insercao do codigo informado', status: 'pending' },
-            { key: 'logout', label: 'Logout e finalizacao', status: 'pending' }
+            { key: 'logout', label: isAdminIqiyiTarget ? 'Finalizacao' : 'Logout e finalizacao', status: 'pending' }
         ];
 
         try {
@@ -2038,16 +2051,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             setAdminVikiTvSteps(initialSteps);
             setAdminVikiTvRequestId(null);
 
-            const response = await submitVikiTvAutomationRequest({
-                phoneNumber: adminVikiTvTarget.phoneNumber,
-                clientName: adminVikiTvTarget.clientName,
-                serviceName: adminVikiTvTarget.serviceName,
-                tvModel: selectedAdminVikiTvModel,
-                tvUrl: tvOption.url,
-                tvCode: adminVikiTvCode,
-                credentialEmail: adminVikiTvTarget.credentialEmail,
-                credentialPassword: adminVikiTvTarget.credentialPassword
-            });
+            const response = isAdminIqiyiTarget
+                ? await submitIqiyiTvAutomationRequest({
+                    phoneNumber: adminVikiTvTarget.phoneNumber,
+                    clientName: adminVikiTvTarget.clientName,
+                    serviceName: adminVikiTvTarget.serviceName,
+                    tvCode: adminVikiTvCode.trim(),
+                    credentialEmail: adminVikiTvTarget.credentialEmail,
+                    credentialPassword: adminVikiTvTarget.credentialPassword
+                })
+                : await submitVikiTvAutomationRequest({
+                    phoneNumber: adminVikiTvTarget.phoneNumber,
+                    clientName: adminVikiTvTarget.clientName,
+                    serviceName: adminVikiTvTarget.serviceName,
+                    tvModel: selectedAdminVikiTvModel!,
+                    tvUrl: tvOption!.url,
+                    tvCode: adminVikiTvCode,
+                    credentialEmail: adminVikiTvTarget.credentialEmail,
+                    credentialPassword: adminVikiTvTarget.credentialPassword
+                });
 
             setAdminVikiTvRequestId(response.requestId);
             setAdminVikiTvExecutionStatus(response.executionStatus);
@@ -2055,7 +2077,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             setAdminVikiTvBackendMessage(getAdminVikiTvDisplayMessage(response.executionStatus, response.message, response.steps));
             setAdminVikiTvCode('');
         } catch (error) {
-            console.error('Erro ao iniciar automacao Viki TV no admin:', error);
+            console.error('Erro ao iniciar automacao TV no admin:', error);
             setAdminVikiTvBackendMessage('Nao foi possivel iniciar a conexao agora.');
             setAdminVikiTvExecutionStatus('failed');
             setAdminVikiTvSteps(prev => prev.length > 0
@@ -2082,7 +2104,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             inFlight = true;
 
             try {
-                const status = await getVikiTvAutomationStatus(adminVikiTvRequestId);
+                const status = adminVikiTvRequestId.startsWith('iqiyi-tv-')
+                    ? await getIqiyiTvAutomationStatus(adminVikiTvRequestId)
+                    : await getVikiTvAutomationStatus(adminVikiTvRequestId);
                 if (!isActive || !status) return;
 
                 setAdminVikiTvExecutionStatus(status.executionStatus);
@@ -3858,7 +3882,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                 <tbody>
                                                     {res.accesses.map((acc, idx) => {
                                                         const isVikiAccess = acc.serviceLower.includes('viki');
-                                                        const canStartVikiAutomation = isVikiAccess && acc.hasCredential;
+                                                        const isIqiyiAccess = acc.serviceLower.includes('iqiyi');
+                                                        const isTvSupportedAccess = isVikiAccess || isIqiyiAccess;
+                                                        const canStartTvAutomation = isTvSupportedAccess && acc.hasCredential;
 
                                                         return (
                                                         <tr key={idx} className={`group hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors ${acc.isExpired ? 'opacity-60' : ''}`}>
@@ -3878,7 +3904,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                             </td>
                                                             <td className="px-4 py-4 rounded-r-2xl bg-gray-50 dark:bg-slate-800/50 text-right">
                                                                 <div className="flex items-center justify-end gap-2">
-                                                                    {isVikiAccess && (
+                                                                    {isTvSupportedAccess && (
                                                                         <button
                                                                             onClick={() => openAdminVikiTvModal({
                                                                                 clientId: res.clientId,
@@ -3888,9 +3914,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                                                 credentialEmail: acc.login,
                                                                                 credentialPassword: acc.password
                                                                             })}
-                                                                            disabled={!canStartVikiAutomation}
-                                                                            className={`p-2 rounded-lg transition-all shadow-sm ${canStartVikiAutomation ? 'hover:bg-white text-blue-500 hover:text-blue-700' : 'text-gray-300 cursor-not-allowed'}`}
-                                                                            title={canStartVikiAutomation ? 'Conectar TV Viki com este acesso' : 'Acesso Viki sem credencial vinculada'}
+                                                                            disabled={!canStartTvAutomation}
+                                                                            className={`p-2 rounded-lg transition-all shadow-sm ${canStartTvAutomation ? (isIqiyiAccess ? 'hover:bg-white text-emerald-500 hover:text-emerald-700' : 'hover:bg-white text-blue-500 hover:text-blue-700') : 'text-gray-300 cursor-not-allowed'}`}
+                                                                            title={canStartTvAutomation ? `Conectar TV ${isIqiyiAccess ? 'IQIYI' : 'Viki'} com este acesso` : 'Acesso sem credencial vinculada'}
                                                                         >
                                                                             <Tv2 size={16} />
                                                                         </button>
@@ -4506,7 +4532,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                     <div className="bg-white dark:bg-slate-900 w-full max-w-md rounded-[2rem] p-6 shadow-2xl space-y-4 border border-indigo-100 dark:border-slate-700">
                         <div className="flex items-start justify-between gap-3">
                             <div>
-                                <h3 className="text-lg font-black text-gray-900 dark:text-white leading-none">Conectar Viki na TV</h3>
+                                <h3 className="text-lg font-black text-gray-900 dark:text-white leading-none">{isAdminIqiyiTarget ? 'Conectar IQIYI na TV' : 'Conectar Viki na TV'}</h3>
                                 <p className="text-[11px] font-bold uppercase text-indigo-400 mt-1">{adminVikiTvTarget.clientName} - {adminVikiTvTarget.serviceName}</p>
                                 <p className="text-[11px] font-bold text-gray-500 mt-1">{adminVikiTvTarget.credentialEmail}</p>
                             </div>
@@ -4515,6 +4541,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                             </button>
                         </div>
 
+                        {!isAdminIqiyiTarget && (
                         <div className="space-y-2">
                             <p className="text-[11px] font-black uppercase text-gray-500">1. Modelo da TV</p>
                             <div className="grid grid-cols-1 gap-2">
@@ -4532,16 +4559,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                 ))}
                             </div>
                         </div>
+                        )}
 
                         <div className="space-y-2">
-                            <p className="text-[11px] font-black uppercase text-gray-500">2. Codigo da TV</p>
+                            <p className="text-[11px] font-black uppercase text-gray-500">{isAdminIqiyiTarget ? 'Codigo da TV' : '2. Codigo da TV'}</p>
                             <input
                                 value={adminVikiTvCode}
                                 onChange={(e) => handleAdminVikiTvCodeChange(e.target.value)}
-                                placeholder="ex: aaa000"
-                                className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 text-sm font-mono tracking-wider lowercase text-gray-900 outline-none focus:border-blue-500"
+                                placeholder={isAdminIqiyiTarget ? 'ex: 123456' : 'ex: aaa000'}
+                                className={`w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 text-sm font-mono tracking-wider text-gray-900 outline-none ${isAdminIqiyiTarget ? 'focus:border-emerald-500' : 'lowercase focus:border-blue-500'}`}
                             />
-                            <p className="text-[11px] font-semibold text-gray-500">Use o codigo de 6 digitos que aparece no app da Viki na TV.</p>
+                            <p className="text-[11px] font-semibold text-gray-500">{isAdminIqiyiTarget ? 'Use o codigo de 6 digitos exibido na TV (iq.com/tv).' : 'Use o codigo de 6 digitos que aparece no app da Viki na TV.'}</p>
                         </div>
 
                         <div className="bg-gray-50 rounded-xl p-3 border border-gray-100 space-y-3">

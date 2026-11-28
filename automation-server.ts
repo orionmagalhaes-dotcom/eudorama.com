@@ -13,6 +13,11 @@ import {
 } from './server/vikiPasswordAutomationWorker.ts';
 import { checkVikiSubscriptionStatus } from './server/vikiSubscriptionCheckWorker.ts';
 import {
+  createInitialIqiyiJobStatus,
+  runIqiyiTvAutomationJob,
+  type IqiyiTvAutomationJobStatus
+} from './server/iqiyiTvAutomationWorker.ts';
+import {
   connectWhatsApp,
   disconnectWhatsApp,
   resetWhatsAppSession,
@@ -48,6 +53,7 @@ const MOTOR_TOKEN = String(
 ).trim();
 
 const tvJobs = new Map<string, VikiTvAutomationJobStatus>();
+const iqiyiTvJobs = new Map<string, IqiyiTvAutomationJobStatus>();
 const passwordJobs = new Map<string, VikiPasswordAutomationJobStatus>();
 const MAX_CACHED_JOBS = 200;
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
@@ -137,8 +143,76 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if ((path || '').startsWith('/api/viki-') && !isAuthorized(req)) {
+  if (((path || '').startsWith('/api/viki-') || (path || '').startsWith('/api/iqiyi-')) && !isAuthorized(req)) {
     sendJson(res, 401, { success: false, message: 'Nao autorizado' });
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/iqiyi-tv-automation') {
+    try {
+      const data = await readJsonBody(req);
+      const requestId = String(data.requestId || '').trim();
+      const payload = data.payload || data;
+      const tvCode = String(payload.tvCode || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
+      const credentialEmail = String(payload.credentialEmail || '').trim();
+      const credentialPassword = String(payload.credentialPassword || '');
+
+      if (!requestId || !/^[a-zA-Z0-9]{4,8}$/.test(tvCode) || !credentialEmail || !credentialPassword) {
+        sendJson(res, 400, { success: false, message: 'Payload IQIYI TV incompleto ou invalido', executionStatus: 'failed' });
+        return;
+      }
+
+      const initial = createInitialIqiyiJobStatus(requestId);
+      iqiyiTvJobs.set(requestId, initial);
+      pruneJobMap(iqiyiTvJobs);
+
+      void runIqiyiTvAutomationJob(
+        {
+          requestId,
+          tvCode,
+          credentialEmail,
+          credentialPassword
+        },
+        (updated) => {
+          iqiyiTvJobs.set(requestId, updated);
+        }
+      );
+
+      sendJson(res, 202, {
+        success: true,
+        requestId: initial.requestId,
+        status: initial.status,
+        executionStatus: initial.status,
+        message: initial.message,
+        steps: initial.steps
+      });
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro interno no motor IQIYI TV', executionStatus: 'failed' });
+    }
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/iqiyi-tv-automation/status') {
+    const requestId = String(parsedUrl.query.requestId || '').trim();
+    if (!requestId) {
+      sendJson(res, 400, { success: false, message: 'requestId missing', executionStatus: 'failed' });
+      return;
+    }
+
+    const job = iqiyiTvJobs.get(requestId);
+    if (!job) {
+      sendJson(res, 404, { success: false, requestId, message: 'requestId not found', status: 'failed', executionStatus: 'failed', steps: [] });
+      return;
+    }
+
+    sendJson(res, 200, {
+      success: job.status === 'success',
+      requestId: job.requestId,
+      status: job.status,
+      executionStatus: job.status,
+      message: job.message,
+      steps: job.steps
+    });
     return;
   }
 

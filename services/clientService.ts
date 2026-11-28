@@ -1042,6 +1042,15 @@ export interface VikiTvAutomationRequest {
   credentialPassword: string;
 }
 
+export interface IqiyiTvAutomationRequest {
+  phoneNumber: string;
+  clientName: string;
+  serviceName: string;
+  tvCode: string;
+  credentialEmail: string;
+  credentialPassword: string;
+}
+
 export type VikiTvAutomationExecutionStatus = 'queued' | 'running' | 'success' | 'failed' | 'unknown';
 export type VikiTvAutomationStepStatus = 'pending' | 'running' | 'success' | 'failed';
 
@@ -1286,6 +1295,114 @@ export const getVikiTvAutomationStatus = async (requestId: string): Promise<Viki
     };
   } catch (e) {
     console.error('Falha ao consultar status da automacao Viki TV:', e);
+    return null;
+  }
+};
+
+export const submitIqiyiTvAutomationRequest = async (payload: IqiyiTvAutomationRequest): Promise<VikiTvAutomationResponse> => {
+  const requestId = `iqiyi-tv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const submittedAt = new Date().toISOString();
+
+  const webhookUrl = ((import.meta as any).env?.VITE_IQIYI_TV_AUTOMATION_WEBHOOK as string | undefined)
+    || ((import.meta as any).env?.DEV ? '/api/iqiyi-tv-automation' : `${VIKI_WORKER_BASE}/api/iqiyi-tv-automation`);
+  const webhookToken = (import.meta as any).env?.VITE_VIKI_TV_AUTOMATION_TOKEN as string | undefined;
+
+  try {
+    const response = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(webhookToken ? { Authorization: `Bearer ${webhookToken}` } : {})
+      },
+      body: JSON.stringify({
+        requestId,
+        submittedAt,
+        source: 'eudorama-client-dashboard',
+        payload
+      })
+    });
+
+    if (!response.ok) {
+      const error = await readVikiWebhookError(response);
+      return {
+        success: false,
+        requestId,
+        provider: 'webhook',
+        message: error.message,
+        executionStatus: error.executionStatus,
+        steps: buildWebhookFailureSteps(submittedAt, error.message)
+      };
+    }
+
+    let parsedBody: any = null;
+    try {
+      parsedBody = await response.json();
+    } catch {
+      parsedBody = null;
+    }
+
+    const parsed = parseWebhookResponseBody(parsedBody, requestId);
+    return {
+      success: parsed.executionStatus !== 'failed',
+      requestId: parsed.requestId,
+      provider: 'webhook',
+      message: parsed.message,
+      executionStatus: parsed.executionStatus === 'unknown' ? 'queued' : parsed.executionStatus,
+      steps: parsed.steps
+    };
+  } catch (e: any) {
+    console.error('Falha ao enviar webhook de automacao IQIYI TV:', e?.message || e);
+    const message = `Falha ao contatar automacao IQIYI TV: ${e?.message || 'erro de rede'}`;
+    return {
+      success: false,
+      requestId,
+      provider: 'webhook',
+      message,
+      executionStatus: 'failed',
+      steps: buildWebhookFailureSteps(submittedAt, message)
+    };
+  }
+};
+
+export const getIqiyiTvAutomationStatus = async (requestId: string): Promise<VikiTvAutomationResponse | null> => {
+  const statusWebhook = ((import.meta as any).env?.VITE_IQIYI_TV_AUTOMATION_STATUS_WEBHOOK as string | undefined)
+    || ((import.meta as any).env?.DEV ? '/api/iqiyi-tv-automation/status' : `${VIKI_WORKER_BASE}/api/iqiyi-tv-automation/status`);
+  const webhookToken = (import.meta as any).env?.VITE_VIKI_TV_AUTOMATION_TOKEN as string | undefined;
+  if (!statusWebhook || !statusWebhook.trim()) return null;
+
+  try {
+    const baseOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+    const url = new URL(statusWebhook, baseOrigin);
+    url.searchParams.set('requestId', requestId);
+
+    const response = await fetch(url.toString(), {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(webhookToken ? { Authorization: `Bearer ${webhookToken}` } : {})
+      }
+    });
+
+    if (!response.ok) return null;
+
+    let body: any = null;
+    try {
+      body = await response.json();
+    } catch {
+      return null;
+    }
+
+    const parsed = parseWebhookResponseBody(body, requestId);
+    return {
+      success: parsed.executionStatus === 'success',
+      requestId: parsed.requestId,
+      provider: 'webhook',
+      message: parsed.message,
+      executionStatus: parsed.executionStatus,
+      steps: parsed.steps
+    };
+  } catch (e) {
+    console.error('Falha ao consultar status da automacao IQIYI TV:', e);
     return null;
   }
 };
