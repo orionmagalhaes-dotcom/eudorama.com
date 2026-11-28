@@ -1,4 +1,3 @@
-import fs from 'fs';
 import { createVikiPatchrightContext } from './vikiPatchrightBrowser.ts';
 
 export type VikiSubscriptionCheckResult = {
@@ -47,54 +46,20 @@ export async function checkVikiSubscriptionStatus(params: {
     const { chromium, devices } = patchrightModule as any;
     const proxy = getProxyConfig();
 
-    let session: { browser: any; context: any };
-    try {
-      session = await createVikiPatchrightContext(chromium, devices, proxy, email);
-    } catch (launchErr: any) {
-      const msg = String(launchErr?.message || '');
-      if (msg.includes("Executable doesn't exist") || msg.includes('is not found')) {
-        const device = devices?.['Pixel 7'] || {};
-        const systemBins = [
-          '/usr/bin/chromium',
-          '/usr/bin/chromium-browser',
-          '/usr/bin/google-chrome',
-          '/snap/bin/chromium'
-        ].filter((p) => fs.existsSync(p));
-
-        let fallbackBrowser: any = null;
-        if (systemBins.length > 0) {
-          fallbackBrowser = await chromium.launch({
-            headless: true,
-            executablePath: systemBins[0],
-            ...(proxy ? { proxy } : {})
-          });
-        } else {
-          try {
-            fallbackBrowser = await chromium.launch({ headless: true, ...(proxy ? { proxy } : {}) });
-          } catch (bundledErr: any) {
-            if (process.platform === 'win32') {
-              fallbackBrowser = await chromium.launch({ headless: true, channel: 'chrome', ...(proxy ? { proxy } : {}) });
-            } else {
-              throw bundledErr;
-            }
-          }
-        }
-        const fallbackCtx = await fallbackBrowser.newContext(device);
-        session = { browser: fallbackBrowser, context: fallbackCtx };
-      } else {
-        throw launchErr;
-      }
-    }
-
+    // createVikiPatchrightContext resolve automaticamente o executável correto:
+    // bundled Patchright → binários do sistema → erro claro
+    const session = await createVikiPatchrightContext(chromium, devices, proxy, email);
     browser = session.browser;
     const page = await session.context.newPage();
 
+    // Navega direto para a página de assinatura
     await page.goto('https://www.viki.com/user-account-settings#subscription', {
       waitUntil: 'domcontentloaded',
       timeout: 30000
     });
     await page.waitForTimeout(1800);
 
+    // Verifica se precisa de login
     const needsLogin =
       page.url().includes('sign_in') ||
       page.url().includes('sign-in') ||
@@ -102,6 +67,7 @@ export async function checkVikiSubscriptionStatus(params: {
       (await page.locator('input[placeholder="Email"], input[type="email"]').count()) > 0;
 
     if (needsLogin) {
+      console.log('[VikiCheck] Sessão expirada, fazendo login para:', email);
       if (!page.url().includes('sign_in') && !page.url().includes('sign-in')) {
         await page.goto('https://www.viki.com/sign_in', { waitUntil: 'domcontentloaded', timeout: 30000 });
         await page.waitForTimeout(1200);
@@ -150,7 +116,7 @@ export async function checkVikiSubscriptionStatus(params: {
       };
     }
 
-    // Fallback: verifica se aparece "Plano atual" ou "Current Plan" em qualquer trecho
+    // Fallback: busca no texto completo
     if (/\b(plano atual|current plan)\b/i.test(bodyText)) {
       return {
         success: true,
@@ -168,12 +134,21 @@ export async function checkVikiSubscriptionStatus(params: {
       checkedAt
     };
   } catch (err: any) {
+    const msg = String(err?.message || 'Erro ao verificar assinatura na Viki');
+    // Mensagem amigável para o erro de Chromium não instalado
+    const chromiumMissing =
+      msg.includes('is not found') ||
+      msg.includes("Executable doesn't exist") ||
+      msg.includes('distribution') ||
+      msg.includes('chromium');
     return {
       success: false,
       email,
       active: false,
       checkedAt,
-      error: err?.message || 'Erro ao verificar assinatura na Viki'
+      error: chromiumMissing
+        ? `Chromium não encontrado no servidor. Execute no EC2: npx patchright install chromium\n\nDetalhe: ${msg}`
+        : msg
     };
   } finally {
     if (browser) {
