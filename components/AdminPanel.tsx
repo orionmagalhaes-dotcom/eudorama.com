@@ -4497,14 +4497,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
 
                         {historyLoading ? (
                             <div className="text-center py-20"><Loader2 className="w-10 h-10 text-indigo-600 animate-spin mx-auto" /></div>
-                        ) : historyLogs.length === 0 ? (
-                            <div className="text-center py-20 bg-white/50 rounded-3xl border border-dashed border-indigo-200">
-                                <History className="mx-auto w-16 h-16 text-indigo-200 mb-4" />
-                                <p className="text-indigo-400 font-black uppercase tracking-tighter">Nenhum registro encontrado</p>
-                            </div>
-                        ) : (
-                            <div className="space-y-4">
-                                {historyLogs.map(log => (
+                        ) : (() => {
+                            const visibleHistoryLogs = historyLogs.filter((log) => {
+                                const action = String(log.action || '');
+                                const details = String(log.details || '').toLowerCase();
+                                const isMultiMonth =
+                                    /\b(90|180|360|365)\s*dias\b/.test(details) ||
+                                    details.includes('trimestral') ||
+                                    details.includes('semestral') ||
+                                    details.includes('anual');
+                                if (isMultiMonth && (action.includes('Assinatura') || action.includes('Novo Cliente') || action.includes('Pagamento'))) {
+                                    return false;
+                                }
+                                return true;
+                            });
+                            if (visibleHistoryLogs.length === 0) {
+                                return (
+                                    <div className="text-center py-20 bg-white/50 rounded-3xl border border-dashed border-indigo-200">
+                                        <History className="mx-auto w-16 h-16 text-indigo-200 mb-4" />
+                                        <p className="text-indigo-400 font-black uppercase tracking-tighter">Nenhum registro encontrado</p>
+                                    </div>
+                                );
+                            }
+                            return (
+                                <div className="space-y-4">
+                                    {visibleHistoryLogs.map(log => (
                                     <div key={log.id} className="bg-white dark:bg-slate-900 p-6 rounded-[2rem] border border-gray-100 dark:border-slate-800 shadow-sm flex flex-col md:flex-row justify-between items-start md:items-center gap-4 hover:border-indigo-200 transition-colors">
                                         <div className="flex items-start gap-4">
                                             <div className="p-3 bg-indigo-50 dark:bg-slate-800 rounded-2xl text-indigo-600">
@@ -4524,8 +4541,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                         </div>
                                     </div>
                                 ))}
-                            </div>
-                        )}
+                                </div>
+                            );
+                        })()}
                     </div>
                 )}
 

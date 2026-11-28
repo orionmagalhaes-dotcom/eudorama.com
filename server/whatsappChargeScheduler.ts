@@ -62,7 +62,7 @@ export const DEFAULT_REACTIVATION_TEMPLATE_2 = `Olá, {nome}! Tudo bem? 🌸
 
 Passando para te contar a nossa promoção especial de retorno na *EuDorama*! 🎁
 
-Você pode garantir o combo *Viki Pass + Kocowa Plus + WeTV VIP por {valor_etapa2}*! ✨
+Você pode garantir o combo *Viki Pass + Kocowa Plus + WeTV VIP por {valor_etapa2}/mês*! ✨
 
 Essa promoção é válida durante *3 meses* para você aproveitar os 3 apps pagando bem menos. 💜🍿
 
@@ -72,7 +72,7 @@ export const DEFAULT_REACTIVATION_TEMPLATE_3 = `Olá, {nome}! Tudo bem? 🌸
 
 Como queremos muito te ver maratonando com a gente de novo na *EuDorama*, conseguimos aumentar ainda mais o desconto para você! 🎁✨
 
-O combo *Viki Pass + Kocowa Plus + WeTV VIP* caiu de {valor_etapa2} para apenas *{valor_etapa3}*! 😱💜
+O combo *Viki Pass + Kocowa Plus + WeTV VIP* caiu de {valor_etapa2}/mês para apenas *{valor_etapa3}/mês*! 😱💜
 
 A promoção continua válida por *3 meses* nos 3 apps, e você tem um prazo de até *7 dias* para realizar a compra com esse valor especial. ⏳🍿
 
@@ -565,6 +565,40 @@ export function buildReactivationMessage(
     .replace(/\{valor\}/gi, step === 3 ? v3 : v2);
 }
 
+function getClientPromo3mInfo(
+  progress: Record<string, any>
+): { startedAt: Date; step: 2 | 3; comboPrice: number } | null {
+  const plan = progress?._promo_3m_plan;
+  const startedIso =
+    plan?.startedAt ||
+    progress?._reactivation_step3_sent_at ||
+    progress?._reactivation_step2_sent_at ||
+    progress?._reactivation_campaign_sent_at ||
+    null;
+  if (!startedIso) return null;
+  const startedAt = new Date(startedIso);
+  if (isNaN(startedAt.getTime())) return null;
+
+  const step: 2 | 3 =
+    plan?.step === 3 || Boolean(progress?._reactivation_step3_sent_at) ? 3 : 2;
+  const comboPrice =
+    step === 3
+      ? schedulerState.reactivationStep3Price || 24.9
+      : schedulerState.reactivationStep2Price || 29.9;
+  return { startedAt, step, comboPrice };
+}
+
+function isPromo3mApp(serviceName: string): boolean {
+  const s = String(serviceName || '').toLowerCase();
+  return s.includes('viki') || s.includes('kocowa') || s.includes('wetv');
+}
+
+function isWithinPromo2NextMonths(promoStartedAt: Date, expiry: Date): boolean {
+  const diffDays = Math.round((expiry.getTime() - promoStartedAt.getTime()) / (1000 * 60 * 60 * 24));
+  // Próximos 2 meses após adesão (1ª renovação ~30d e 2ª renovação ~60d); a partir do 3º mês (~90d) volta ao valor normal
+  return diffDays >= 0 && diffDays <= 75;
+}
+
 // Avalia a base do Supabase e retorna a fila completa do dia
 export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
   const { data: clients, error } = await supabase
@@ -585,6 +619,18 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
     const subs = normalizeSubscriptions(client.subscriptions);
     const progress = client.game_progress || {};
     const entryMap = parseChargeWhatsappEntries(progress._charge_whatsapp_entries);
+    const promo3m = getClientPromo3mInfo(progress);
+
+    const promoGroupCandidates: Array<{
+      serviceName: string;
+      expiry: Date;
+      daysRemaining: number;
+      expiryKey: string;
+      stage: 'reminder' | 'due' | 'followup';
+      stageLabel: string;
+      lastChargedAt: string | null;
+      alreadySent: boolean;
+    }> = [];
 
     for (const sub of subs) {
       const parts = sub.split('|');
@@ -599,8 +645,17 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
       const expiryKey = `${expiry.getFullYear()}-${String(expiry.getMonth() + 1).padStart(2, '0')}-${String(expiry.getDate()).padStart(2, '0')}`;
       const serviceKey = normalizeServiceKey(serviceName);
       const lastEntry = entryMap[serviceKey];
+      const isEligiblePromo3m =
+        Boolean(promo3m) &&
+        duration === 1 &&
+        isPromo3mApp(serviceName) &&
+        isWithinPromo2NextMonths(promo3m!.startedAt, expiry);
+
+      const comboServiceName = 'Combo Promo 3 Meses (Viki Pass + Kocowa Plus + WeTV VIP)';
+      const comboEntry = entryMap[normalizeServiceKey(comboServiceName)];
+      const effectiveEntry = isEligiblePromo3m && comboEntry ? comboEntry : lastEntry;
       // Etapas já enviadas neste ciclo de vencimento (se renovou para outro mês, a lista zera)
-      const stagesSentThisCycle = lastEntry?.expiryKey === expiryKey ? lastEntry.stagesSent || [] : [];
+      const stagesSentThisCycle = effectiveEntry?.expiryKey === expiryKey ? effectiveEntry.stagesSent || [] : [];
 
       let stage: 'reminder' | 'due' | 'followup' | null = null;
       let stageLabel = '';
@@ -618,10 +673,25 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
 
       if (!stage) continue;
 
+      const lastChargedAt = effectiveEntry?.chargedAt || progress._charge_whatsapp_last_at || null;
+      const alreadySent = wasChargedToday(lastChargedAt);
+
+      if (isEligiblePromo3m && promo3m) {
+        promoGroupCandidates.push({
+          serviceName,
+          expiry,
+          daysRemaining,
+          expiryKey,
+          stage,
+          stageLabel,
+          lastChargedAt,
+          alreadySent
+        });
+        continue;
+      }
+
       const price = getServicePrice(serviceName, duration);
       const priceFormatted = price > 0 ? formatCurrency(price) : 'Valor Regular';
-      const lastChargedAt = lastEntry?.chargedAt || progress._charge_whatsapp_last_at || null;
-      const alreadySent = wasChargedToday(lastChargedAt);
 
       const message = buildChargeMessage(
         client.client_name,
@@ -647,6 +717,43 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
         message,
         alreadySentToday: alreadySent,
         lastChargedAt
+      });
+    }
+
+    // Agrupa os apps do plano promocional de 3 meses em uma única cobrança com o valor promocional
+    if (promoGroupCandidates.length > 0 && promo3m) {
+      const first = promoGroupCandidates[0];
+      const comboName =
+        promoGroupCandidates.length >= 2
+          ? 'Combo Promo 3 Meses (Viki Pass + Kocowa Plus + WeTV VIP)'
+          : `${first.serviceName} (Promo 3 Meses)`;
+      const comboKey = normalizeServiceKey(comboName);
+      const price = promo3m.comboPrice;
+      const priceFormatted = formatCurrency(price);
+      const message = buildChargeMessage(
+        client.client_name,
+        comboName,
+        first.expiry,
+        first.daysRemaining,
+        price,
+        first.stage
+      );
+
+      queue.push({
+        id: `${client.id}::${comboKey}::${first.stage}`,
+        clientId: client.id,
+        clientName: client.client_name || 'Dorameira',
+        phoneNumber: client.phone_number,
+        service: comboName,
+        stage: first.stage,
+        stageLabel: `${first.stageLabel} · Promo 3 Meses`,
+        daysRemaining: first.daysRemaining,
+        expiryDateStr: first.expiry.toLocaleDateString('pt-BR'),
+        price,
+        priceFormatted,
+        message,
+        alreadySentToday: first.alreadySent,
+        lastChargedAt: first.lastChargedAt
       });
     }
   }
