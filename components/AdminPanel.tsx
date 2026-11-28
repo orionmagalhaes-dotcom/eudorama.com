@@ -1089,7 +1089,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ email: cred.email, password: cred.password })
             });
-            const data: any = await res.json();
+            const data: any = await res.json().catch(() => ({}));
             if (res.ok && data.success) {
                 setVikiSubCheckById(prev => ({
                     ...prev,
@@ -1101,12 +1101,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                     }
                 }));
             } else {
+                const detail =
+                    res.status === 404
+                        ? 'Rota não encontrada no motor (faça git pull && pm2 restart viki-motor na AWS).'
+                        : data?.error || data?.message || `Erro HTTP ${res.status} no servidor.`;
                 setVikiSubCheckById(prev => ({
                     ...prev,
                     [cred.id]: {
                         loading: false,
                         active: false,
-                        error: data?.error || 'Falha ao verificar no servidor.'
+                        error: detail
                     }
                 }));
             }
