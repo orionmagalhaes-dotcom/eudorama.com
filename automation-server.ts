@@ -11,6 +11,7 @@ import {
   runVikiPasswordAutomationJob,
   type VikiPasswordAutomationJobStatus
 } from './server/vikiPasswordAutomationWorker.ts';
+import { checkVikiSubscriptionStatus } from './server/vikiSubscriptionCheckWorker.ts';
 import {
   connectWhatsApp,
   disconnectWhatsApp,
@@ -421,6 +422,23 @@ const server = createServer(async (req, res) => {
       sendJson(res, 200, { success: true, ...result });
     } catch (e: any) {
       sendJson(res, 500, { success: false, message: e?.message || 'Erro ao disparar campanha promo cliente' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/viki-check-subscription') {
+    try {
+      const data = await readJsonBody(req);
+      const email = String(data.email || '').trim();
+      const password = String(data.password || '');
+      if (!email || !password) {
+        sendJson(res, 400, { success: false, active: false, error: 'Email e senha são obrigatórios.' });
+        return;
+      }
+      const result = await checkVikiSubscriptionStatus({ email, password });
+      sendJson(res, 200, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, active: false, error: e?.message || 'Erro ao verificar assinatura Viki' });
     }
     return;
   }
