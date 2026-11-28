@@ -323,6 +323,36 @@ export const saveClientToDB = async (client: Partial<ClientDBRow>): Promise<{ su
         payload.duration_months || oldData?.duration_months || 1
       );
     }
+
+    // Detecta adesão ao plano promocional de 3 meses (reativação: Viki + Kocowa + WeTV)
+    const effectiveProgress = { ...(oldData?.game_progress || {}), ...(payload.game_progress || {}) };
+    const effectiveSubs = Array.isArray(payload.subscriptions)
+      ? (payload.subscriptions as string[])
+      : Array.isArray(oldData?.subscriptions)
+        ? (oldData.subscriptions as string[])
+        : [];
+    const isNowActive = payload.deleted === false || (!payload.deleted && oldData && !oldData.deleted);
+    const hasPromoCampaign = Boolean(
+      effectiveProgress._reactivation_step3_sent_at ||
+      effectiveProgress._reactivation_step2_sent_at ||
+      effectiveProgress._reactivation_campaign_sent_at
+    );
+    if (isNowActive && hasPromoCampaign && !effectiveProgress._promo_3m_plan && effectiveSubs.length > 0) {
+      const subNames = effectiveSubs.map((s) => String(s || '').split('|')[0].toLowerCase());
+      const hasPromoApp = subNames.some((n) => n.includes('viki') || n.includes('kocowa') || n.includes('wetv'));
+      if (hasPromoApp) {
+        const step = effectiveProgress._reactivation_step3_sent_at ? 3 : 2;
+        payload.game_progress = {
+          ...effectiveProgress,
+          _promo_3m_plan: {
+            startedAt: new Date().toISOString(),
+            step,
+            monthsTotal: 3
+          }
+        };
+      }
+    }
+
     const { error } = await supabase.from('clients').upsert(payload);
 
     if (error) throw error;
@@ -331,14 +361,20 @@ export const saveClientToDB = async (client: Partial<ClientDBRow>): Promise<{ su
     const clientName = payload.client_name || oldData?.client_name || payload.phone_number || "Cliente";
 
     if (!oldData) {
-      // NEW CLIENT
-      await logHistory('Novo Cliente', `Cliente ${clientName} (${payload.phone_number}) foi adicionado.`);
+      // NEW CLIENT — não registra no histórico se for apenas venda trimestral, semestral ou anual (duration >= 3)
+      const subsList = Array.isArray(payload.subscriptions) ? (payload.subscriptions as string[]) : [];
+      const hasLongTermSub =
+        Number(payload.duration_months || 1) >= 3 ||
+        (subsList.length > 0 && subsList.every((s) => (parseInt(String(s).split('|')[3] || '1', 10) || 1) >= 3));
+      if (!hasLongTermSub) {
+        await logHistory('Novo Cliente', `Cliente ${clientName} (${payload.phone_number}) foi adicionado.`);
+      }
     } else {
       // UPDATE OR DELETE
       if (payload.deleted && !oldData.deleted) {
         await logHistory('Cliente Removido', `Cliente ${clientName} enviado para lixeira.`);
       } else if (payload.deleted === false && oldData.deleted) {
-        // CLIENT RESTORED - Log individual subscriptions as "Restored" for financial tracking
+        // CLIENT RESTORED - Log individual subscriptions as "Restored" for financial tracking (apenas mensais)
         const subs = (oldData.subscriptions || []) as string[];
 
         // Helper to parse subscription string: Service|Date|Paid|Duration
@@ -357,8 +393,9 @@ export const saveClientToDB = async (client: Partial<ClientDBRow>): Promise<{ su
         subs.forEach(s => {
           const p = parseSub(s);
           if (p) {
-            // Log specially so it counts as "Revenue" or "New Subscription" in reports if needed
-            logHistory('Assinatura Restaurada', `Cliente ${clientName} restaurado: ${p.service} (${p.duration * 30} dias) reativado.`).catch(console.error);
+            if (p.duration < 3) {
+              logHistory('Assinatura Restaurada', `Cliente ${clientName} restaurado: ${p.service} (${p.duration * 30} dias) reativado.`).catch(console.error);
+            }
             restoredCount++;
           }
         });
@@ -398,19 +435,25 @@ export const saveClientToDB = async (client: Partial<ClientDBRow>): Promise<{ su
             const oldDetails = oldMap.get(service);
 
             if (!oldDetails) {
-              // Added
-              await logHistory('Assinatura Adicionada', `Cliente ${clientName} adquiriu ${service} (${newDetails.duration * 30} dias).`);
+              // Added — não registra no histórico se for trimestral/semestral/anual (duration >= 3)
+              if (newDetails.duration < 3) {
+                await logHistory('Assinatura Adicionada', `Cliente ${clientName} adquiriu ${service} (${newDetails.duration * 30} dias).`);
+              }
               changesLogged = true;
             } else {
               // Existing - Check for changes
               if (newDetails.duration !== oldDetails.duration || newDetails.date !== oldDetails.date) {
-                // Renewal / Change Duration
-                await logHistory('Assinatura Renovada', `Cliente ${clientName} renovou ${service} por ${newDetails.duration * 30} dias.`);
+                // Renewal / Change Duration — não registra no histórico se for trimestral/semestral/anual (duration >= 3)
+                if (newDetails.duration < 3) {
+                  await logHistory('Assinatura Renovada', `Cliente ${clientName} renovou ${service} por ${newDetails.duration * 30} dias.`);
+                }
                 changesLogged = true;
               } else if (newDetails.paid !== oldDetails.paid) {
                 // Payment Status Change
-                const status = newDetails.paid ? 'PAGO' : 'PENDENTE';
-                await logHistory('Pagamento Atualizado', `Status de pagamento de ${service} para ${clientName} alterado para ${status}.`);
+                if (newDetails.duration < 3) {
+                  const status = newDetails.paid ? 'PAGO' : 'PENDENTE';
+                  await logHistory('Pagamento Atualizado', `Status de pagamento de ${service} para ${clientName} alterado para ${status}.`);
+                }
                 changesLogged = true;
               }
             }

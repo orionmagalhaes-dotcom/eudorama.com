@@ -112,7 +112,7 @@ const DEFAULT_REACTIVATION_TEMPLATE_2 = `Olá, {nome}! Tudo bem? 🌸
 
 Passando para te apresentar a nossa promoção especial de retorno na *EuDorama*! 🎁
 
-Você pode garantir o combo *Viki Pass + Kocowa Plus + WeTV VIP por {valor_etapa2}*! ✨
+Você pode garantir o combo *Viki Pass + Kocowa Plus + WeTV VIP por {valor_etapa2}/mês*! ✨
 
 Essa promoção é válida durante *3 meses* para você aproveitar os 3 apps pagando bem menos. 💜🍿
 
@@ -122,7 +122,7 @@ const DEFAULT_REACTIVATION_TEMPLATE_3 = `Olá, {nome}! Tudo bem? 🌸
 
 Como queremos muito te ver maratonando com a gente de novo na *EuDorama*, conseguimos aumentar ainda mais o desconto para você! 🎁✨
 
-O combo *Viki Pass + Kocowa Plus + WeTV VIP* caiu de {valor_etapa2} para apenas *{valor_etapa3}*! 😱💜
+O combo *Viki Pass + Kocowa Plus + WeTV VIP* caiu de {valor_etapa2}/mês para apenas *{valor_etapa3}/mês*! 😱💜
 
 A promoção continua válida por *3 meses* nos 3 apps, e você tem um prazo de até *7 dias* para realizar a compra com esse valor especial. ⏳🍿
 
