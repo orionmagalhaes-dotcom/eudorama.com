@@ -71,8 +71,12 @@ export async function checkVikiSubscriptionStatus(params: {
         } else {
           try {
             fallbackBrowser = await chromium.launch({ headless: true, ...(proxy ? { proxy } : {}) });
-          } catch {
-            fallbackBrowser = await chromium.launch({ headless: true, channel: 'chrome', ...(proxy ? { proxy } : {}) });
+          } catch (bundledErr: any) {
+            if (process.platform === 'win32') {
+              fallbackBrowser = await chromium.launch({ headless: true, channel: 'chrome', ...(proxy ? { proxy } : {}) });
+            } else {
+              throw bundledErr;
+            }
           }
         }
         const fallbackCtx = await fallbackBrowser.newContext(device);
