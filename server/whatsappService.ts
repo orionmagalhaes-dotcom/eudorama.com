@@ -62,7 +62,9 @@ function saveLabelsToFile() {
   try {
     const dir = path.dirname(LABELS_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(LABELS_FILE, JSON.stringify(Array.from(labelsById.values()), null, 2), 'utf-8');
+    const tmp = `${LABELS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(Array.from(labelsById.values()), null, 2), 'utf-8');
+    fs.renameSync(tmp, LABELS_FILE);
   } catch {}
 }
 
@@ -74,7 +76,9 @@ function saveChatLabelsToFile() {
     chatLabelAssociations.forEach((targets, key) => {
       if (targets.size > 0) obj[key] = Array.from(targets);
     });
-    fs.writeFileSync(CHAT_LABELS_FILE, JSON.stringify(obj, null, 2), 'utf-8');
+    const tmp = `${CHAT_LABELS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf-8');
+    fs.renameSync(tmp, CHAT_LABELS_FILE);
   } catch {}
 }
 
@@ -246,6 +250,8 @@ export function getQrCodeDataUrl(): string | null {
   return currentQrCodeDataUrl;
 }
 
+let connectInFlight: Promise<WhatsAppStatus> | null = null;
+
 export async function connectWhatsApp(): Promise<WhatsAppStatus> {
   if (sock && currentStatus === 'connected') {
     return getWhatsAppStatus();
@@ -255,12 +261,17 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
     return getWhatsAppStatus();
   }
 
-  if (!fs.existsSync(AUTH_DIR)) {
-    fs.mkdirSync(AUTH_DIR, { recursive: true });
+  if (connectInFlight) {
+    return connectInFlight;
   }
 
-  currentStatus = 'connecting';
-  lastDisconnectReason = undefined;
+  connectInFlight = (async () => {
+    if (!fs.existsSync(AUTH_DIR)) {
+      fs.mkdirSync(AUTH_DIR, { recursive: true });
+    }
+
+    currentStatus = 'connecting';
+    lastDisconnectReason = undefined;
 
   try {
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
@@ -381,7 +392,12 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
     lastDisconnectReason = err?.message || 'Falha ao iniciar Baileys';
     console.error('[WhatsApp Server] Erro ao conectar:', err);
     return getWhatsAppStatus();
+  } finally {
+    connectInFlight = null;
   }
+  })();
+
+  return connectInFlight;
 }
 
 export async function disconnectWhatsApp(): Promise<{ success: boolean; message: string }> {
