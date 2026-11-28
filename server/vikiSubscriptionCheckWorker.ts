@@ -57,7 +57,8 @@ export async function checkVikiSubscriptionStatus(params: {
       waitUntil: 'domcontentloaded',
       timeout: 30000
     });
-    await page.waitForTimeout(1800);
+    // Aguarda JS renderizar o conteúdo da assinatura (React SPA)
+    await page.waitForTimeout(3500);
 
     // Verifica se precisa de login
     const needsLogin =
@@ -95,15 +96,39 @@ export async function checkVikiSubscriptionStatus(params: {
         waitUntil: 'domcontentloaded',
         timeout: 30000
       });
-      await page.waitForTimeout(2500);
+      // Aguarda JS renderizar após login
+      await page.waitForTimeout(5000);
+    }
+
+    // Aguarda elemento de assinatura aparecer (React SPA pode demorar)
+    try {
+      await page.waitForSelector(
+        '[data-testid*="subscription"], [class*="subscription"], [class*="plan"], [class*="Subscription"], [class*="Plan"]',
+        { timeout: 8000 }
+      );
+    } catch {
+      // Ignora se não encontrar o seletor — continua com o texto disponível
     }
 
     const bodyText = String((await page.locator('body').innerText().catch(() => '')) || '');
+
+    // Salva log de debug para análise (apenas primeiros 4000 chars)
+    try {
+      const { mkdirSync, writeFileSync } = await import('fs');
+      mkdirSync('artifacts/viki-debug', { recursive: true });
+      const sanitizedEmail = email.replace(/[^a-z0-9]/gi, '_');
+      writeFileSync(
+        `artifacts/viki-debug/page-text-${sanitizedEmail}-${Date.now()}.txt`,
+        `URL: ${page.url()}\nTimestamp: ${new Date().toISOString()}\n\n--- BODY TEXT ---\n${bodyText.slice(0, 4000)}`
+      );
+    } catch { /* debug opcional */ }
+
     const lines = bodyText
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
 
+    // Detecção primária: linha exata "Plano atual" ou "Current Plan"
     const planHeaderIdx = lines.findIndex((l) => /^(plano atual|current plan)$/i.test(l));
     if (planHeaderIdx !== -1) {
       const nextLines = lines.slice(planHeaderIdx + 1, planHeaderIdx + 3).join(' ');
@@ -116,14 +141,44 @@ export async function checkVikiSubscriptionStatus(params: {
       };
     }
 
-    // Fallback: busca no texto completo
-    if (/\b(plano atual|current plan)\b/i.test(bodyText)) {
+    // Detecção ampliada: qualquer indicador de plano ativo na página
+    const activePlanPatterns = [
+      /\b(plano atual|current plan)\b/i,
+      /\bviki pass\b/i,
+      /\bviki\s+pass\s+(standard|plus|lite)\b/i,
+      /\bactive\s+(subscription|plan|pass)\b/i,
+      /\b(subscription|assinatura)\s+ativ/i,
+      /\brenew(al|s)?\b.*\b(viki|pass)\b/i,
+      /\bmanage\s+(subscription|plan)\b/i,
+      /\bcancel\s+(subscription|plan|anytime)\b/i,  // botão "cancelar assinatura" = ativo
+      /\bnext\s+(billing|charge|renewal)\b/i,        // "próxima cobrança" = ativo
+      /\bpróxim[ao]\s+(cobran|renova|vencimento)\b/i
+    ];
+
+    for (const pattern of activePlanPatterns) {
+      if (pattern.test(bodyText)) {
+        // Extrai trecho relevante próximo ao match para mostrar ao usuário
+        const match = bodyText.match(pattern);
+        const idx = match?.index ?? 0;
+        const snippet = bodyText.slice(Math.max(0, idx - 30), idx + 80).replace(/\s+/g, ' ').trim();
+        return {
+          success: true,
+          email,
+          active: true,
+          planText: snippet || 'Plano ativo detectado',
+          checkedAt
+        };
+      }
+    }
+
+    // Se a página não carregou nada significativo, retorna inconclusivo em vez de "inativo"
+    if (bodyText.length < 200) {
       return {
-        success: true,
+        success: false,
         email,
-        active: true,
-        planText: 'Plano atual ativo',
-        checkedAt
+        active: false,
+        checkedAt,
+        error: 'Página carregou com conteúdo insuficiente. O JS pode não ter terminado de renderizar. Tente novamente.'
       };
     }
 
