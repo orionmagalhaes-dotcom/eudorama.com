@@ -157,6 +157,30 @@ const clickEmailLoginCta = async (page: any): Promise<boolean> => {
   return false;
 };
 
+const submitVikiEmailLogin = async (page: any, passwordInput: any): Promise<boolean> => {
+  const passwordForm = passwordInput.first().locator('xpath=ancestor::form[1]');
+  const formSubmit = passwordForm.locator('button[type="submit"], input[type="submit"], button').first();
+  try {
+    if (await formSubmit.isVisible()) {
+      await formSubmit.click({ timeout: 3000 });
+      return true;
+    }
+  } catch {}
+
+  return clickExactText(page, [
+    'Continue',
+    'Continuar',
+    'Prosseguir',
+    'Entrar',
+    'Log in',
+    'Log in with email',
+    'Fazer login',
+    'Fazer login com e-mail',
+    'Iniciar sessão com e-mail',
+    'Sign in'
+  ]);
+};
+
 const getVisibleVikiControls = async (page: any): Promise<string> => {
   const controls = await page.locator('a, button, [role="button"]').evaluateAll((elements: any[]) =>
     elements
@@ -410,18 +434,7 @@ export const runVikiTvAutomationJob = async (
       await emailInput.first().fill(payload.credentialEmail);
       await passwordInput.first().fill(payload.credentialPassword);
 
-      const continueClicked = await clickExactText(page, [
-        'Continue',
-        'Continuar',
-        'Prosseguir',
-        'Entrar',
-        'Log in',
-        'Log in with email',
-        'Fazer login',
-        'Fazer login com e-mail',
-        'Iniciar sessão com e-mail',
-        'Sign in'
-      ]);
+      const continueClicked = await submitVikiEmailLogin(page, passwordInput);
       if (!continueClicked) throw new Error('Botao Continue nao encontrado');
 
       for (let i = 0; i < 40; i++) {
