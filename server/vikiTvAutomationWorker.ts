@@ -421,7 +421,7 @@ export const runVikiTvAutomationJob = async (
     await page.goto(payload.tvUrl, { waitUntil: 'domcontentloaded', timeout: 120000 });
     await page.waitForTimeout(1200);
 
-    const tvCodeInputSelector = 'input[placeholder*="Enter code" i], input[name="code"], input[name="linkingCode"], input[id="linkingCode"], input[placeholder*="código" i], input[placeholder*="codigo" i]';
+    const tvCodeInputSelector = 'input[aria-label^="Character" i], input[autocomplete="one-time-code"], input[placeholder*="Enter code" i], input[name="code"], input[name="linkingCode"], input[id="linkingCode"], input[placeholder*="código" i], input[placeholder*="codigo" i]';
     let codeInput = page.locator(tvCodeInputSelector);
     const emailAlreadyVisible = (await page.locator('input[placeholder="Email"], input[type="email"]').count()) > 0;
     const codeAlreadyVisible = (await codeInput.count()) > 0;
@@ -490,24 +490,37 @@ export const runVikiTvAutomationJob = async (
     codeInput = page.locator(tvCodeInputSelector);
     if (!(await codeInput.count())) {
       await page.goto(payload.tvUrl, { waitUntil: 'domcontentloaded', timeout: 120000 });
-      await page.waitForTimeout(500);
+      await page.waitForTimeout(1200);
       codeInput = page.locator(tvCodeInputSelector);
     }
     const cleanTvCode = String(payload.tvCode || '').toLowerCase().trim();
-    // Preenchimento do código com disparo de eventos React
-    await codeInput.first().focus().catch(() => {});
-    await codeInput.first().click({ clickCount: 3 }).catch(() => {});
-    await page.keyboard.press('Control+A').catch(() => {});
-    await page.keyboard.press('Backspace').catch(() => {});
-    await codeInput.first().fill(cleanTvCode);
-    await page.evaluate(`(() => {
-      const input = document.querySelector('input[name="linkingCode"], input[id="linkingCode"], input[placeholder*="código" i], input[placeholder*="codigo" i], input[placeholder*="code" i]');
-      if (input) {
-        input.value = "${cleanTvCode}";
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.dispatchEvent(new Event('change', { bubbles: true }));
+    if (!(await codeInput.count()) || !(await codeInput.first().isVisible().catch(() => false))) {
+      const visibleControls = await getVisibleVikiControls(page);
+      const bodyText = String(await page.locator('body').innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+      await page.screenshot({ path: 'artifacts/viki_tv_code_input_missing.png', fullPage: true }).catch(() => undefined);
+      throw new Error(`Campo do codigo da TV nao encontrado na Viki. Tela: ${bodyText || visibleControls || 'sem conteudo'}`);
+    }
+
+    const characterInputs = page.locator('input[aria-label^="Character" i]');
+    if ((await characterInputs.count()) >= cleanTvCode.length) {
+      for (let index = 0; index < cleanTvCode.length; index++) {
+        await characterInputs.nth(index).fill(cleanTvCode[index]);
       }
-    })()`);
+    } else {
+      await codeInput.first().focus().catch(() => {});
+      await codeInput.first().click({ clickCount: 3 }).catch(() => {});
+      await page.keyboard.press('Control+A').catch(() => {});
+      await page.keyboard.press('Backspace').catch(() => {});
+      await codeInput.first().fill(cleanTvCode);
+      await page.evaluate(`(() => {
+        const input = document.querySelector('input[autocomplete="one-time-code"], input[name="linkingCode"], input[id="linkingCode"], input[placeholder*="código" i], input[placeholder*="codigo" i], input[placeholder*="code" i]');
+        if (input) {
+          input.value = "${cleanTvCode}";
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      })()`);
+    }
     await page.waitForTimeout(300);
 
     let linkClicked = false;
