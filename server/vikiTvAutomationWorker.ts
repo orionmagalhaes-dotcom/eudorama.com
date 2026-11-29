@@ -118,26 +118,57 @@ const clickExactText = async (page: any, texts: string[]): Promise<boolean> => {
 };
 
 const clickLoginCta = async (page: any): Promise<boolean> => {
-  // Textos EXATOS (EN/PT) para evitar match parcial em "entrar\u00e3o em vigor"
-  const LOGIN_LABELS = ['Log in', 'Entrar', 'Iniciar sess\u00e3o', 'Iniciar sessao', 'Fazer login', 'Sign in'];
-  for (const label of LOGIN_LABELS) {
-    const loc = page.getByRole('link', { name: label, exact: true })
-      .or(page.getByRole('button', { name: label, exact: true }));
-    const count = await loc.count();
-    for (let i = 0; i < count; i++) {
-      const el = loc.nth(i);
-      let box: { y: number } | null = null;
-      try { box = await el.boundingBox(); } catch { box = null; }
-      if (!box) continue;
-      try { await el.click({ timeout: 2000 }); return true; } catch { /* next */ }
+  const locators = [
+    page.locator('button[aria-label="Log in" i], button[aria-label="Sign in" i], button[aria-label="Fazer login" i], button[aria-label="Iniciar sessão" i], button[aria-label="Iniciar sessao" i]'),
+    page.getByRole('button', { name: /^(log\s*in|sign\s*in|fazer\s+login|iniciar\s+sess[aã]o|entrar)$/i }),
+    page.getByRole('link', { name: /^(log\s*in|sign\s*in|fazer\s+login|iniciar\s+sess[aã]o|entrar)$/i }),
+    page.locator('a[href*="/sign-in"]:not([href*="/legal"]), a[href*="/web-sign-in"]:not([href*="/legal"])')
+  ];
+  for (const locator of locators) {
+    const count = await locator.count();
+    for (let index = 0; index < count; index++) {
+      const element = locator.nth(index);
+      try {
+        if (!(await element.isVisible())) continue;
+        await element.click({ timeout: 3000 });
+        return true;
+      } catch {}
     }
   }
-  // Fallback: link href de sign-in, excluindo /legal
-  const hrefLoc = page.locator('a[href*="/sign-in"]:not([href*="/legal"]), a[href*="/web-sign-in"]:not([href*="/legal"])');
-  if (await hrefLoc.count()) {
-    try { await hrefLoc.first().click({ timeout: 2000 }); return true; } catch { /* ignore */ }
+  return false;
+};
+
+const clickEmailLoginCta = async (page: any): Promise<boolean> => {
+  const locators = [
+    page.locator('button[aria-label="Email Sign In Button" i]'),
+    page.getByRole('button', { name: /^continue with e-?mail$|^continuar com e-?mail$/i })
+  ];
+  for (const locator of locators) {
+    const count = await locator.count();
+    for (let index = 0; index < count; index++) {
+      const element = locator.nth(index);
+      try {
+        if (!(await element.isVisible())) continue;
+        await element.click({ timeout: 3000 });
+        return true;
+      } catch {}
+    }
   }
   return false;
+};
+
+const getVisibleVikiControls = async (page: any): Promise<string> => {
+  const controls = await page.locator('a, button, [role="button"]').evaluateAll((elements: any[]) =>
+    elements
+      .filter((element) => {
+        const style = globalThis.getComputedStyle(element);
+        return style.display !== 'none' && style.visibility !== 'hidden' && element.getClientRects().length > 0;
+      })
+      .map((element) => String(element.innerText || element.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .slice(0, 20)
+  ).catch(() => []);
+  return controls.join(' | ');
 };
 
 const parseProxyConfig = (rawValue: string): { server: string; username?: string; password?: string } | null => {
@@ -345,25 +376,27 @@ export const runVikiTvAutomationJob = async (
     push(updateStep(status, STEP_KEYS.login, 'running', 'Abrindo pagina de conexao.'));
 
     await page.goto(payload.tvUrl, { waitUntil: 'domcontentloaded', timeout: 120000 });
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(1200);
 
     const tvCodeInputSelector = 'input[placeholder*="Enter code" i], input[name="code"], input[name="linkingCode"], input[id="linkingCode"], input[placeholder*="código" i], input[placeholder*="codigo" i]';
     let codeInput = page.locator(tvCodeInputSelector);
     const emailAlreadyVisible = (await page.locator('input[placeholder="Email"], input[type="email"]').count()) > 0;
     const codeAlreadyVisible = (await codeInput.count()) > 0;
     if (!emailAlreadyVisible && !codeAlreadyVisible) {
-      const loginCtaClicked = await clickLoginCta(page);
-      if (!loginCtaClicked) {
-        throw new Error('Botao Log in nao encontrado');
+      let emailLoginCtaClicked = await clickEmailLoginCta(page);
+      if (!emailLoginCtaClicked) {
+        const loginCtaClicked = await clickLoginCta(page);
+        if (loginCtaClicked) {
+          await page.waitForTimeout(500);
+          emailLoginCtaClicked = await clickEmailLoginCta(page);
+        }
       }
-      try {
-        await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 10000 });
-      } catch {
-        // SPA ou já navegou
+      if (!emailLoginCtaClicked) {
+        const visibleControls = await getVisibleVikiControls(page);
+        await page.screenshot({ path: 'artifacts/viki_tv_login_cta_missing.png', fullPage: true }).catch(() => undefined);
+        throw new Error(`Botao de login por e-mail nao encontrado. Controles visiveis: ${visibleControls || 'nenhum'}`);
       }
-      await page.waitForTimeout(300);
-      await clickFirstText(page, ['Continue with Email', 'Continuar com Email', 'Continuar com e-mail']).catch(() => false);
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(500);
     }
 
     if (!codeAlreadyVisible) {
@@ -377,7 +410,18 @@ export const runVikiTvAutomationJob = async (
       await emailInput.first().fill(payload.credentialEmail);
       await passwordInput.first().fill(payload.credentialPassword);
 
-      const continueClicked = await clickExactText(page, ['Continue', 'Continuar', 'Prosseguir', 'Entrar', 'Log in', 'Fazer login', 'Sign in']);
+      const continueClicked = await clickExactText(page, [
+        'Continue',
+        'Continuar',
+        'Prosseguir',
+        'Entrar',
+        'Log in',
+        'Log in with email',
+        'Fazer login',
+        'Fazer login com e-mail',
+        'Iniciar sessão com e-mail',
+        'Sign in'
+      ]);
       if (!continueClicked) throw new Error('Botao Continue nao encontrado');
 
       // Polling inteligente para aguardar conclusão do login
