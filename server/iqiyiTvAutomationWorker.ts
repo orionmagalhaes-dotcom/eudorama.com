@@ -218,16 +218,23 @@ export const runIqiyiTvAutomationJob = async (
 
     if (hasLoginLanding) {
       await loginLandingBtn.first().click({ force: true, timeout: 5000 });
-      await page.waitForTimeout(1800);
+      await page.waitForTimeout(500);
 
       const loginModal = page.locator('#login-sdk-container');
 
-      const passOptionBtn = page
-        .locator('#login-sdk-container .passport-btn', { hasText: /Palavra-passe|palavra passe|Password/i })
-        .or(loginModal.getByText(/Iniciar sessão com Palavra-passe|Log in with Password/i));
+      const passOptionBtn = loginModal
+        .locator('.passport-btn-login:has(.passport-icon_password), .passport-btn:has(.passport-icon_password)')
+        .or(loginModal.locator('.passport-btn', { hasText: /password|palavra-passe|palavra passe|senha/i }))
+        .or(loginModal.getByText(/log in with password|sign in with password|iniciar sess[aã]o com palavra-passe|entrar com senha/i));
 
-      if (!(await passOptionBtn.count())) {
-        throw new Error('Opcao "Iniciar sessao com Palavra-passe" nao encontrada na IQIYI.');
+      try {
+        await passOptionBtn.first().waitFor({ state: 'visible', timeout: 10000 });
+      } catch {
+        const visibleLoginText = String(await loginModal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+        const fs = await import('fs');
+        if (!fs.existsSync('artifacts')) fs.mkdirSync('artifacts', { recursive: true });
+        await page.screenshot({ path: 'artifacts/iqiyi_tv_password_option_missing.png', fullPage: true }).catch(() => undefined);
+        throw new Error(`Opcao de login por palavra-passe nao encontrada na IQIYI. Tela: ${visibleLoginText || 'sem conteudo'}`);
       }
 
       await passOptionBtn.first().click({ force: true });
