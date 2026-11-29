@@ -159,7 +159,7 @@ const clickEmailLoginCta = async (page: any): Promise<boolean> => {
 
 const submitVikiEmailLogin = async (page: any, passwordInput: any): Promise<boolean> => {
   const passwordForm = passwordInput.first().locator('xpath=ancestor::form[1]');
-  const formSubmit = passwordForm.locator('button[type="submit"], input[type="submit"], button').first();
+  const formSubmit = passwordForm.getByRole('button', { name: /^(continue|continuar|prosseguir|entrar|log in|fazer login|sign in)$/i });
   try {
     if (await formSubmit.isVisible()) {
       await formSubmit.click({ timeout: 3000 });
@@ -179,6 +179,25 @@ const submitVikiEmailLogin = async (page: any, passwordInput: any): Promise<bool
     'Iniciar sessão com e-mail',
     'Sign in'
   ]);
+};
+
+const openVikiEmailLoginForm = async (page: any): Promise<boolean> => {
+  const loginFormAlreadyVisible = (await page.getByText(/forgot password|esqueceu a senha/i, { exact: false }).count().catch(() => 0)) > 0;
+  if (loginFormAlreadyVisible) return true;
+
+  const switchToLogin = page.getByRole('button', { name: /^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i })
+    .or(page.getByText(/^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i));
+  const count = await switchToLogin.count();
+  for (let index = 0; index < count; index++) {
+    const element = switchToLogin.nth(index);
+    try {
+      if (!(await element.isVisible())) continue;
+      await element.click({ timeout: 3000 });
+      await page.waitForTimeout(400);
+      return true;
+    } catch {}
+  }
+  return false;
 };
 
 const getVisibleVikiControls = async (page: any): Promise<string> => {
@@ -421,6 +440,11 @@ export const runVikiTvAutomationJob = async (
         throw new Error(`Botao de login por e-mail nao encontrado. Controles visiveis: ${visibleControls || 'nenhum'}`);
       }
       await page.waitForTimeout(500);
+      if (!(await openVikiEmailLoginForm(page))) {
+        const visibleControls = await getVisibleVikiControls(page);
+        await page.screenshot({ path: 'artifacts/viki_tv_login_form_missing.png', fullPage: true }).catch(() => undefined);
+        throw new Error(`Formulario de login por e-mail nao encontrado. Controles visiveis: ${visibleControls || 'nenhum'}`);
+      }
     }
 
     if (!codeAlreadyVisible) {
