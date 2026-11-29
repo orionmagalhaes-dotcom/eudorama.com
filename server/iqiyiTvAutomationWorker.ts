@@ -208,17 +208,23 @@ export const runIqiyiTvAutomationJob = async (
     await page.waitForTimeout(2500);
     await dismissCookieBanner(page);
 
-    // Verifica se ja esta logado (redirecionou para iq.com/ ou nao mostra botao Iniciar sessao)
-    const loginLandingBtn = page.getByText('Iniciar sessão', { exact: false });
-    const hasLoginLanding = (await loginLandingBtn.count()) > 0 && page.url().includes('brLogin');
+    const loginLandingBtn = page
+      .getByRole('button', { name: /^(sign in|log in|iniciar sess[aã]o)$/i })
+      .or(page.getByText(/^(sign in|log in|iniciar sess[aã]o)$/i));
+    const hasLoginLanding =
+      page.url().includes('brLogin') &&
+      (await loginLandingBtn.count()) > 0 &&
+      (await loginLandingBtn.first().isVisible().catch(() => false));
 
     if (hasLoginLanding) {
-      await loginLandingBtn.first().click({ timeout: 5000 });
+      await loginLandingBtn.first().click({ force: true, timeout: 5000 });
       await page.waitForTimeout(1800);
 
+      const loginModal = page.locator('#login-sdk-container');
+
       const passOptionBtn = page
-        .locator('.passport-btn', { hasText: /Palavra-passe|palavra passe|Password/i })
-        .or(page.getByText(/Iniciar sessão com Palavra-passe/i));
+        .locator('#login-sdk-container .passport-btn', { hasText: /Palavra-passe|palavra passe|Password/i })
+        .or(loginModal.getByText(/Iniciar sessão com Palavra-passe|Log in with Password/i));
 
       if (!(await passOptionBtn.count())) {
         throw new Error('Opcao "Iniciar sessao com Palavra-passe" nao encontrada na IQIYI.');
@@ -227,7 +233,7 @@ export const runIqiyiTvAutomationJob = async (
       await passOptionBtn.first().click({ force: true });
       await page.waitForTimeout(1800);
 
-      const inputs = page.locator('input.passport-input__input');
+      const inputs = loginModal.locator('input.passport-input__input');
       if ((await inputs.count()) < 2) {
         throw new Error('Campos de e-mail e palavra-passe nao encontrados na IQIYI.');
       }
@@ -236,9 +242,9 @@ export const runIqiyiTvAutomationJob = async (
       await inputs.nth(1).fill(payload.credentialPassword);
       await page.waitForTimeout(300);
 
-      const submitBtn = page
-        .locator('.passport-btn', { hasText: /Iniciar sessão|Sign in|Log in/i })
-        .or(page.locator('button', { hasText: /^Iniciar sessão$/i }));
+      const submitBtn = loginModal
+        .locator('.passport-btn.passport-btn-primary')
+        .or(loginModal.locator('input[type="submit"], input[type="button"][value*="login" i], input[type="button"][value*="sign in" i]'));
 
       if (!(await submitBtn.count())) {
         throw new Error('Botao "Iniciar sessao" do formulario nao encontrado na IQIYI.');
@@ -250,9 +256,9 @@ export const runIqiyiTvAutomationJob = async (
       let loggedIn = false;
       for (let i = 0; i < 25; i++) {
         await page.waitForTimeout(400);
-        const stillHasInputs = (await page.locator('input.passport-input__input').count().catch(() => 0)) > 0;
+        const stillHasVisibleInputs = (await inputs.count().catch(() => 0)) > 0 && await inputs.first().isVisible().catch(() => false);
         const leftBrLogin = !page.url().includes('brLogin');
-        if (leftBrLogin || !stillHasInputs) {
+        if (leftBrLogin || !stillHasVisibleInputs) {
           loggedIn = true;
           break;
         }
@@ -308,12 +314,26 @@ export const runIqiyiTvAutomationJob = async (
     await continueBtn.first().click({ force: true });
     await page.waitForTimeout(3500);
 
+    const pageTextAfterCode = String(await page.locator('body').innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+    const requiresSignInAfterCode =
+      /successfully connected to tv,? sign in to watch on your tv/i.test(pageTextAfterCode) ||
+      /\/login\?/i.test(page.url());
+    if (requiresSignInAfterCode) {
+      throw new Error('O codigo da TV foi aceito, mas a conta IQIYI nao ficou autenticada para concluir o login na TV.');
+    }
+
     const tvError = await extractVisibleIqiyiTvError(page).catch(() => '');
     if (tvError) {
       throw new Error(tvError);
     }
 
-    push(updateStep(status, STEP_KEYS.code, 'success', 'Codigo enviado para a TV na IQIYI.'));
+    const tvSuccess =
+      /login successfully,? now you can watch on your tv|login successful,? you can watch on your tv now|login bem-sucedido,? agora voc[eê] pode assistir na sua tv/i.test(pageTextAfterCode);
+    if (!tvSuccess) {
+      throw new Error('O iQIYI nao confirmou o login bem-sucedido na TV.');
+    }
+
+    push(updateStep(status, STEP_KEYS.code, 'success', 'Login na TV confirmado pela IQIYI.'));
     push(updateStep(status, STEP_KEYS.logout, 'success', 'Conexao concluida com sucesso.'));
     push(updateJob(status, 'success', 'Conexao da TV na IQIYI concluida com sucesso!'));
   } catch (err: any) {
