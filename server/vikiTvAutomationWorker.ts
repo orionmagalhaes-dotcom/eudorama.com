@@ -455,8 +455,8 @@ export const runVikiTvAutomationJob = async (
     // Polling dinâmico aguardando resposta da vinculação do código da TV
     let bodyAfterCode = '';
     let invalidCode = false;
-    let isInputStillThere = true;
-    let isSuccessText = false;
+    let isTvLoginConfirmed = false;
+    let isCodeAcceptedAwaitingTvConfirmation = false;
     let realTvErrorText = '';
 
     for (let i = 0; i < 30; i++) {
@@ -467,22 +467,30 @@ export const runVikiTvAutomationJob = async (
       realTvErrorText = await extractVisibleVikiTvError(page).catch(() => '');
       invalidCode = Boolean(realTvErrorText) || /Code is not valid|valid (?:Samsung|LG|Android)?\s*TV Code|código.*não é válido|código inválido/i.test(bodyAfterCode);
 
-      try {
-        isInputStillThere = (await page.locator(tvCodeInputSelector).count()) > 0;
-      } catch {
-        isInputStillThere = false;
-      }
+      isTvLoginConfirmed = /tv log ?in successful|in[ií]cio de sess[aã]o na televis[aã]o bem sucedido/i.test(bodyAfterCode);
+      isCodeAcceptedAwaitingTvConfirmation = /linking to your .+ device is successful|a conex[aã]o ao seu dispositivo .+ foi bem-sucedida|correct code entered|c[oó]digo correto digitado/i.test(bodyAfterCode);
 
-      isSuccessText = /bem-sucedida|conectada|sucesso|success|linked my device|device linked|tvLoginSuccessful/i.test(bodyAfterCode);
-
-      // Conclui imediatamente se houve erro real, ou se o input sumiu (sucesso), ou se texto de sucesso apareceu
-      if (invalidCode || !isInputStillThere || isSuccessText) {
+      // O Viki distingue o aceite do código da confirmação final na TV. Só a
+      // mensagem explícita de login na televisão confirma a conexão.
+      if (invalidCode || isTvLoginConfirmed) {
         break;
       }
     }
 
-    if (invalidCode || (isInputStillThere && !isSuccessText)) {
+    if (invalidCode) {
       throw new Error(realTvErrorText || 'O codigo inserido e invalido ou ja expirou. Verifique o codigo exibido na TV e tente novamente.');
+    }
+
+    if (!isTvLoginConfirmed) {
+      const fs = await import('fs');
+      if (!fs.existsSync('artifacts')) fs.mkdirSync('artifacts', { recursive: true });
+      fs.writeFileSync('artifacts/viki_tv_unconfirmed_body.txt', bodyAfterCode);
+      await page.screenshot({ path: 'artifacts/viki_tv_unconfirmed.png', fullPage: true }).catch(() => undefined);
+      throw new Error(
+        isCodeAcceptedAwaitingTvConfirmation
+          ? 'O codigo foi aceito, mas a TV ainda nao confirmou o login. Conclua a confirmacao exibida na TV e tente novamente com um novo codigo.'
+          : 'A Viki nao confirmou o login bem-sucedido na TV.'
+      );
     }
 
     push(
