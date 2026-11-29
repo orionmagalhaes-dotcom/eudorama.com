@@ -424,9 +424,8 @@ export const runVikiTvAutomationJob = async (
       ]);
       if (!continueClicked) throw new Error('Botao Continue nao encontrado');
 
-      // Polling inteligente para aguardar conclusão do login
-      for (let i = 0; i < 20; i++) {
-        await page.waitForTimeout(200);
+      for (let i = 0; i < 40; i++) {
+        await page.waitForTimeout(300);
         const codeVisibleNow = (await page.locator(tvCodeInputSelector).count().catch(() => 0)) > 0;
         const loginVisibleNow = (await page.locator('input[placeholder="Email"], input[type="email"]').count().catch(() => 0)) > 0;
         if (codeVisibleNow || !loginVisibleNow) break;
@@ -437,9 +436,13 @@ export const runVikiTvAutomationJob = async (
         const bodyText = await page.locator('body').innerText();
         const vikiLoginErrorText = await extractVisibleVikiLoginError(page);
         const fs = await import('fs');
-        if (!fs.existsSync('artifacts')) fs.mkdirSync('artifacts');
-        fs.writeFileSync('artifacts/tv_error_body.txt', bodyText);
-        await page.screenshot({ path: 'artifacts/tv_error_login.png', fullPage: true }).catch(() => undefined);
+        const safeRequestId = String(payload.requestId || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const artifactDir = `artifacts/viki-tv-${safeRequestId}`;
+        if (!fs.existsSync(artifactDir)) fs.mkdirSync(artifactDir, { recursive: true });
+        fs.writeFileSync(`${artifactDir}/login_error_body.txt`, bodyText);
+        fs.writeFileSync(`${artifactDir}/login_error_url.txt`, page.url());
+        await page.screenshot({ path: `${artifactDir}/login_error_page.png`, fullPage: true }).catch(() => undefined);
+        console.error(`[Viki TV] Login não concluído. requestId=${payload.requestId} url=${page.url()} erro=${vikiLoginErrorText || 'nenhum erro textual detectado'}`);
         throw new Error(vikiLoginErrorText || 'Login nao concluido na Viki');
       }
     }
