@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { createVikiPatchrightContext } from './vikiPatchrightBrowser.ts';
+import { acquireTvSession, type TvSessionLease } from './tvSessionPool.ts';
 
 export type IqiyiTvAutomationExecutionStatus = 'queued' | 'running' | 'success' | 'failed';
 export type IqiyiTvAutomationStepStatus = 'pending' | 'running' | 'success' | 'failed';
@@ -37,14 +37,7 @@ const STEP_KEYS = {
   logout: 'logout'
 } as const;
 
-const activeCredentialJobs = new Map<string, Promise<void>>();
-
-const getIqiyiProfileKey = (credentialEmail: string): string =>
-  `iqiyi_${String(credentialEmail || '').trim().toLowerCase()}`;
-
 const getSessionMarkerPath = (profileDir: string): string => path.join(profileDir, 'iqiyi-tv-session.json');
-
-const hasConfirmedSession = (profileDir: string): boolean => fs.existsSync(getSessionMarkerPath(profileDir));
 
 const saveConfirmedSession = (profileDir: string, credentialEmail: string): void => {
   fs.mkdirSync(profileDir, { recursive: true });
@@ -56,21 +49,6 @@ const saveConfirmedSession = (profileDir: string, credentialEmail: string): void
 
 const clearConfirmedSession = (profileDir: string): void => {
   fs.rmSync(getSessionMarkerPath(profileDir), { force: true });
-};
-
-const runExclusivelyForCredential = async (credentialEmail: string, job: () => Promise<void>): Promise<void> => {
-  const profileKey = getIqiyiProfileKey(credentialEmail);
-  const previousJob = activeCredentialJobs.get(profileKey);
-  const currentJob = (previousJob || Promise.resolve()).catch(() => undefined).then(job);
-  activeCredentialJobs.set(profileKey, currentJob);
-
-  try {
-    await currentJob;
-  } finally {
-    if (activeCredentialJobs.get(profileKey) === currentJob) {
-      activeCredentialJobs.delete(profileKey);
-    }
-  }
 };
 
 const nowIso = () => new Date().toISOString();
@@ -206,7 +184,6 @@ export const runIqiyiTvAutomationJob = async (
   payload: IqiyiTvAutomationPayload,
   onUpdate: (nextStatus: IqiyiTvAutomationJobStatus) => void
 ): Promise<void> => {
-  await runExclusivelyForCredential(payload.credentialEmail, async () => {
   let status = createInitialIqiyiJobStatus(payload.requestId);
 
   const push = (next: IqiyiTvAutomationJobStatus) => {
@@ -217,22 +194,22 @@ export const runIqiyiTvAutomationJob = async (
   push(updateJob(status, 'running', 'Automacao IQIYI iniciada.'));
   push(updateStep(status, STEP_KEYS.dispatch, 'running', 'Inicializando navegador em modo smartphone.'));
 
-  let browser: any = null;
+  let sessionLease: TvSessionLease | null = null;
+  let page: any = null;
   try {
     const patchrightModule = await import('patchright');
     const { chromium, devices } = patchrightModule as any;
 
     const proxy = getPatchrightProxyConfig();
-    const browserSession = await createVikiPatchrightContext(
+    sessionLease = await acquireTvSession(
+      'iqiyi',
+      payload.credentialEmail,
       chromium,
       devices,
-      proxy,
-      getIqiyiProfileKey(payload.credentialEmail),
-      { forcePersistentProfile: true }
+      proxy
     );
-    browser = browserSession.browser;
-    const context = browserSession.context;
-    const page = await context.newPage();
+    const context = sessionLease.context;
+    page = await context.newPage();
 
     push(
       updateStep(
@@ -366,7 +343,7 @@ export const runIqiyiTvAutomationJob = async (
       /successfully connected to tv,? sign in to watch on your tv/i.test(pageTextAfterCode) ||
       /\/login\?/i.test(page.url());
     if (requiresSignInAfterCode) {
-      clearConfirmedSession(browserSession.profileDir);
+      clearConfirmedSession(sessionLease.profileDir);
       throw new Error('O codigo da TV foi aceito, mas a conta IQIYI nao ficou autenticada para concluir o login na TV.');
     }
 
@@ -381,7 +358,7 @@ export const runIqiyiTvAutomationJob = async (
       throw new Error('O iQIYI nao confirmou o login bem-sucedido na TV.');
     }
 
-    saveConfirmedSession(browserSession.profileDir, payload.credentialEmail);
+    saveConfirmedSession(sessionLease.profileDir, payload.credentialEmail);
     push(updateStep(status, STEP_KEYS.code, 'success', 'Login na TV confirmado pela IQIYI.'));
     push(updateStep(status, STEP_KEYS.logout, 'success', 'Conexao concluida com sucesso.'));
     push(updateJob(status, 'success', 'Conexao da TV na IQIYI concluida com sucesso!'));
@@ -395,13 +372,7 @@ export const runIqiyiTvAutomationJob = async (
     }
     push(updateJob(status, 'failed', errorMessage));
   } finally {
-    if (browser) {
-      try {
-        await browser.close();
-      } catch {
-        // ignore close errors
-      }
-    }
+    await page?.close().catch(() => undefined);
+    sessionLease?.release();
   }
-  });
 };

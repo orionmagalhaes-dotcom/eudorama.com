@@ -1,4 +1,4 @@
-import { createVikiPatchrightContext } from './vikiPatchrightBrowser.ts';
+import { acquireTvSession, type TvSessionLease } from './tvSessionPool.ts';
 
 export type VikiTvModel = 'samsung' | 'lg' | 'android';
 export type VikiTvAutomationExecutionStatus = 'queued' | 'running' | 'success' | 'failed';
@@ -404,16 +404,16 @@ export const runVikiTvAutomationJob = async (
   push(updateJob(status, 'running', 'Automacao iniciada.'));
   push(updateStep(status, STEP_KEYS.dispatch, 'running', 'Inicializando navegador em modo smartphone.'));
 
-  let browser: any = null;
+  let sessionLease: TvSessionLease | null = null;
+  let page: any = null;
   try {
     const patchrightModule = await import('patchright');
     const { chromium, devices } = patchrightModule as any;
 
     const proxy = getPatchrightProxyConfig();
-    const browserSession = await createVikiPatchrightContext(chromium, devices, proxy, payload.credentialEmail);
-    browser = browserSession.browser;
-    const context = browserSession.context;
-    const page = await context.newPage();
+    sessionLease = await acquireTvSession('viki', payload.credentialEmail, chromium, devices, proxy);
+    const context = sessionLease.context;
+    page = await context.newPage();
 
     push(updateStep(status, STEP_KEYS.dispatch, 'success', `${proxy ? 'Navegador iniciado com proxy configurado' : 'Navegador iniciado'} usando perfil isolado da credencial.`));
     push(updateStep(status, STEP_KEYS.login, 'running', 'Abrindo pagina de conexao.'));
@@ -601,12 +601,7 @@ export const runVikiTvAutomationJob = async (
     push(updateStep(status, stepToFail, 'failed', message));
     push(updateJob(status, 'failed', `Falha na automacao: ${message}`));
   } finally {
-    if (browser) {
-      try {
-        await browser.close();
-      } catch {
-        // ignore
-      }
-    }
+    await page?.close().catch(() => undefined);
+    sessionLease?.release();
   }
 };
