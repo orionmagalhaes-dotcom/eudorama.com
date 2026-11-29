@@ -2,6 +2,9 @@ import path from 'path';
 import fs from 'fs';
 
 type ProxyConfig = { server: string; username?: string; password?: string } | null;
+type PatchrightContextOptions = {
+  forcePersistentProfile?: boolean;
+};
 
 const envFlag = (value: string | undefined): boolean => /^(1|true|yes|sim)$/i.test(String(value || '').trim());
 
@@ -64,12 +67,13 @@ export const createVikiPatchrightContext = async (
   chromium: any,
   devices: any,
   proxy: ProxyConfig,
-  email?: string
+  email?: string,
+  options: PatchrightContextOptions = {}
 ): Promise<{ browser: any; context: any; profileDir: string; headless: boolean }> => {
   const baseProfilesDir = process.env.VIKI_PATCHRIGHT_PROFILES_DIR || path.join('artifacts', 'viki-profiles');
   const profileSubdir = sanitizeEmailForPath(email);
   const profileDir = path.resolve(path.join(baseProfilesDir, profileSubdir));
-  const usePersistentProfile = envFlag(process.env.VIKI_PATCHRIGHT_PERSISTENT_PROFILE ?? 'true');
+  const usePersistentProfile = options.forcePersistentProfile || envFlag(process.env.VIKI_PATCHRIGHT_PERSISTENT_PROFILE ?? 'true');
   const headless = !envFlag(process.env.VIKI_PATCHRIGHT_HEADFUL || process.env.VIKI_PATCHRIGHT_HEADED);
   const device = devices?.['Pixel 7'] || {};
 

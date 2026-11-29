@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { createVikiPatchrightContext } from './vikiPatchrightBrowser.ts';
 
 export type IqiyiTvAutomationExecutionStatus = 'queued' | 'running' | 'success' | 'failed';
@@ -34,6 +36,42 @@ const STEP_KEYS = {
   code: 'code',
   logout: 'logout'
 } as const;
+
+const activeCredentialJobs = new Map<string, Promise<void>>();
+
+const getIqiyiProfileKey = (credentialEmail: string): string =>
+  `iqiyi_${String(credentialEmail || '').trim().toLowerCase()}`;
+
+const getSessionMarkerPath = (profileDir: string): string => path.join(profileDir, 'iqiyi-tv-session.json');
+
+const hasConfirmedSession = (profileDir: string): boolean => fs.existsSync(getSessionMarkerPath(profileDir));
+
+const saveConfirmedSession = (profileDir: string, credentialEmail: string): void => {
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.writeFileSync(
+    getSessionMarkerPath(profileDir),
+    JSON.stringify({ credentialEmail: String(credentialEmail || '').trim().toLowerCase(), confirmedAt: nowIso() })
+  );
+};
+
+const clearConfirmedSession = (profileDir: string): void => {
+  fs.rmSync(getSessionMarkerPath(profileDir), { force: true });
+};
+
+const runExclusivelyForCredential = async (credentialEmail: string, job: () => Promise<void>): Promise<void> => {
+  const profileKey = getIqiyiProfileKey(credentialEmail);
+  const previousJob = activeCredentialJobs.get(profileKey);
+  const currentJob = (previousJob || Promise.resolve()).catch(() => undefined).then(job);
+  activeCredentialJobs.set(profileKey, currentJob);
+
+  try {
+    await currentJob;
+  } finally {
+    if (activeCredentialJobs.get(profileKey) === currentJob) {
+      activeCredentialJobs.delete(profileKey);
+    }
+  }
+};
 
 const nowIso = () => new Date().toISOString();
 
@@ -168,6 +206,7 @@ export const runIqiyiTvAutomationJob = async (
   payload: IqiyiTvAutomationPayload,
   onUpdate: (nextStatus: IqiyiTvAutomationJobStatus) => void
 ): Promise<void> => {
+  await runExclusivelyForCredential(payload.credentialEmail, async () => {
   let status = createInitialIqiyiJobStatus(payload.requestId);
 
   const push = (next: IqiyiTvAutomationJobStatus) => {
@@ -188,7 +227,8 @@ export const runIqiyiTvAutomationJob = async (
       chromium,
       devices,
       proxy,
-      `iqiyi_${payload.credentialEmail}`
+      getIqiyiProfileKey(payload.credentialEmail),
+      { forcePersistentProfile: true }
     );
     browser = browserSession.browser;
     const context = browserSession.context;
@@ -202,21 +242,27 @@ export const runIqiyiTvAutomationJob = async (
         `${proxy ? 'Navegador iniciado com proxy configurado' : 'Navegador iniciado'} usando perfil isolado da credencial.`
       )
     );
-    push(updateStep(status, STEP_KEYS.login, 'running', 'Acessando https://www.iq.com/brLogin...'));
+    const sessionWasConfirmed = hasConfirmedSession(browserSession.profileDir);
+    if (sessionWasConfirmed) {
+      push(updateStep(status, STEP_KEYS.login, 'success', 'Sessao persistente da credencial reutilizada.'));
+    } else {
+      push(updateStep(status, STEP_KEYS.login, 'running', 'Autenticando a credencial IQIYI e salvando a sessao persistente...'));
+      await page.goto('https://www.iq.com/brLogin', { waitUntil: 'domcontentloaded', timeout: 120000 });
+      await page.waitForTimeout(2500);
+      await dismissCookieBanner(page);
 
-    await page.goto('https://www.iq.com/brLogin', { waitUntil: 'domcontentloaded', timeout: 120000 });
-    await page.waitForTimeout(2500);
-    await dismissCookieBanner(page);
+      const loginLandingBtn = page
+        .getByRole('button', { name: /^(sign in|log in|iniciar sess[aã]o)$/i })
+        .or(page.getByText(/^(sign in|log in|iniciar sess[aã]o)$/i));
+      const hasLoginLanding =
+        page.url().includes('brLogin') &&
+        (await loginLandingBtn.count()) > 0 &&
+        (await loginLandingBtn.first().isVisible().catch(() => false));
 
-    const loginLandingBtn = page
-      .getByRole('button', { name: /^(sign in|log in|iniciar sess[aã]o)$/i })
-      .or(page.getByText(/^(sign in|log in|iniciar sess[aã]o)$/i));
-    const hasLoginLanding =
-      page.url().includes('brLogin') &&
-      (await loginLandingBtn.count()) > 0 &&
-      (await loginLandingBtn.first().isVisible().catch(() => false));
+      if (!hasLoginLanding) {
+        throw new Error('Tela inicial de login da IQIYI nao encontrada para criar a sessao da credencial.');
+      }
 
-    if (hasLoginLanding) {
       await loginLandingBtn.first().click({ force: true, timeout: 5000 });
       await page.waitForTimeout(500);
 
@@ -282,9 +328,9 @@ export const runIqiyiTvAutomationJob = async (
         await page.screenshot({ path: 'artifacts/iqiyi_tv_error_login.png', fullPage: true }).catch(() => undefined);
         throw new Error(loginErr || 'Login nao concluido na IQIYI.');
       }
-    }
 
-    push(updateStep(status, STEP_KEYS.login, 'success', 'Login na IQIYI concluido.'));
+      push(updateStep(status, STEP_KEYS.login, 'success', 'Login na IQIYI concluido; sessao persistente sera confirmada na TV.'));
+    }
     push(updateStep(status, STEP_KEYS.code, 'running', 'Acessando iq.com/tv e enviando o codigo da TV...'));
 
     await page.goto('https://www.iq.com/tv', { waitUntil: 'domcontentloaded', timeout: 60000 });
@@ -326,6 +372,7 @@ export const runIqiyiTvAutomationJob = async (
       /successfully connected to tv,? sign in to watch on your tv/i.test(pageTextAfterCode) ||
       /\/login\?/i.test(page.url());
     if (requiresSignInAfterCode) {
+      clearConfirmedSession(browserSession.profileDir);
       throw new Error('O codigo da TV foi aceito, mas a conta IQIYI nao ficou autenticada para concluir o login na TV.');
     }
 
@@ -340,6 +387,7 @@ export const runIqiyiTvAutomationJob = async (
       throw new Error('O iQIYI nao confirmou o login bem-sucedido na TV.');
     }
 
+    saveConfirmedSession(browserSession.profileDir, payload.credentialEmail);
     push(updateStep(status, STEP_KEYS.code, 'success', 'Login na TV confirmado pela IQIYI.'));
     push(updateStep(status, STEP_KEYS.logout, 'success', 'Conexao concluida com sucesso.'));
     push(updateJob(status, 'success', 'Conexao da TV na IQIYI concluida com sucesso!'));
@@ -361,4 +409,5 @@ export const runIqiyiTvAutomationJob = async (
       }
     }
   }
+  });
 };
