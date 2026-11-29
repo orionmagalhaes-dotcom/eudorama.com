@@ -39,6 +39,8 @@ const STEP_KEYS = {
 
 const getSessionMarkerPath = (profileDir: string): string => path.join(profileDir, 'iqiyi-tv-session.json');
 
+const hasConfirmedSession = (profileDir: string): boolean => fs.existsSync(getSessionMarkerPath(profileDir));
+
 const saveConfirmedSession = (profileDir: string, credentialEmail: string): void => {
   fs.mkdirSync(profileDir, { recursive: true });
   fs.writeFileSync(
@@ -219,20 +221,24 @@ export const runIqiyiTvAutomationJob = async (
         `${proxy ? 'Navegador iniciado com proxy configurado' : 'Navegador iniciado'} usando perfil isolado da credencial.`
       )
     );
-    push(updateStep(status, STEP_KEYS.login, 'running', 'Verificando a sessao persistente da credencial IQIYI...'));
-    await page.goto('https://www.iq.com/brLogin', { waitUntil: 'domcontentloaded', timeout: 120000 });
-    await page.waitForTimeout(2500);
-    await dismissCookieBanner(page);
+    const sessionWasConfirmed = hasConfirmedSession(sessionLease.profileDir);
+    let hasLoginLanding = false;
 
-    const loginLandingBtn = page
-      .getByRole('button', { name: /^(sign in|log in|iniciar sess[aã]o)$/i })
-      .or(page.getByText(/^(sign in|log in|iniciar sess[aã]o)$/i));
-    const hasLoginLanding =
-      page.url().includes('brLogin') &&
-      (await loginLandingBtn.count()) > 0 &&
-      (await loginLandingBtn.first().isVisible().catch(() => false));
+    if (!sessionWasConfirmed) {
+      push(updateStep(status, STEP_KEYS.login, 'running', 'Autenticando a credencial IQIYI...'));
+      await page.goto('https://www.iq.com/brLogin', { waitUntil: 'domcontentloaded', timeout: 120000 });
+      await page.waitForTimeout(2500);
+      await dismissCookieBanner(page);
 
-    if (hasLoginLanding) {
+      const loginLandingBtn = page
+        .getByRole('button', { name: /^(sign in|log in|iniciar sess[aã]o)$/i })
+        .or(page.getByText(/^(sign in|log in|iniciar sess[aã]o)$/i));
+      hasLoginLanding =
+        page.url().includes('brLogin') &&
+        (await loginLandingBtn.count()) > 0 &&
+        (await loginLandingBtn.first().isVisible().catch(() => false));
+
+      if (hasLoginLanding) {
 
       await loginLandingBtn.first().click({ force: true, timeout: 5000 });
       await page.waitForTimeout(500);
@@ -300,8 +306,15 @@ export const runIqiyiTvAutomationJob = async (
         throw new Error(loginErr || 'Login nao concluido na IQIYI.');
       }
 
+      saveConfirmedSession(sessionLease.profileDir, payload.credentialEmail);
+      }
     }
-    push(updateStep(status, STEP_KEYS.login, 'success', hasLoginLanding ? 'Login na IQIYI concluido.' : 'Sessao persistente da credencial reutilizada.'));
+    push(updateStep(
+      status,
+      STEP_KEYS.login,
+      'success',
+      sessionWasConfirmed || !hasLoginLanding ? 'Sessao persistente da credencial reutilizada.' : 'Login na IQIYI concluido.'
+    ));
     push(updateStep(status, STEP_KEYS.code, 'running', 'Acessando iq.com/tv e enviando o codigo da TV...'));
 
     await page.goto('https://www.iq.com/tv', { waitUntil: 'domcontentloaded', timeout: 60000 });
