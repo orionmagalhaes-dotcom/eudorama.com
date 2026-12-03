@@ -201,30 +201,36 @@ const getClientServiceExpiryMs = (client: Pick<DistributionClientRow, 'subscript
     return fallback;
 };
 
+export interface CredentialOccupancyStats {
+    activeCount: number;
+    formerCount: number;
+}
+
 /**
- * Counts how many unique people currently hold access to each credential's current password:
- * - Active linked clients
- * - Inactive/expired linked clients whose subscription expired AFTER the last password change
- * - Exited clients recorded in credential_exit_history_v2 for the credential's current password version
+ * Counts per credential:
+ * - activeCount: active linked clients
+ * - formerCount: inactive/expired linked clients (expired after last password change) + exited clients in history for current password
  */
 export const buildServiceCredentialOccupancy = (
     serviceCreds: AppCredential[],
     clients: DistributionClientRow[],
     cleanServiceName: string,
     exitHistory: Record<string, CredentialExitRecord[]>
-): Map<string, number> => {
-    const occupantsByCred = new Map<string, Set<string>>();
+): Map<string, CredentialOccupancyStats> => {
+    const activeByCred = new Map<string, Set<string>>();
+    const formerByCred = new Map<string, Set<string>>();
     const credById = new Map<string, AppCredential>();
 
     serviceCreds.forEach(c => {
-        occupantsByCred.set(c.id, new Set<string>());
+        activeByCred.set(c.id, new Set<string>());
+        formerByCred.set(c.id, new Set<string>());
         credById.set(c.id, c);
 
         const versionKey = getCredentialVersionKey(c);
         const exits = Array.isArray(exitHistory[versionKey]) ? exitHistory[versionKey] : [];
         exits.forEach(ex => {
             const occupantKey = ex.clientId || normalizePhoneKey(ex.phoneNumber) || ex.eventKey;
-            if (occupantKey) occupantsByCred.get(c.id)?.add(occupantKey);
+            if (occupantKey) formerByCred.get(c.id)?.add(occupantKey);
         });
     });
 
@@ -238,27 +244,96 @@ export const buildServiceCredentialOccupancy = (
         const subInfo = getClientServiceExpiryMs(client, cleanServiceName);
         if (!subInfo.hasService) return;
 
-        const credPublishedMs = safeDateMs(cred.publishedAt);
-        // If expired before the credential's current password was set, they do not know the current password
-        if (!subInfo.isActive && subInfo.expiryMs < credPublishedMs) return;
+        const clientKey = client.id || normalizePhoneKey(client.phone_number);
+        if (subInfo.isActive) {
+            activeByCred.get(cred.id)?.add(clientKey);
+            formerByCred.get(cred.id)?.delete(clientKey);
+            return;
+        }
 
-        occupantsByCred.get(cred.id)?.add(client.id || normalizePhoneKey(client.phone_number));
+        const credPublishedMs = safeDateMs(cred.publishedAt);
+        // If expired after the credential's current password was set, they still know the current password
+        if (subInfo.expiryMs >= credPublishedMs) {
+            formerByCred.get(cred.id)?.add(clientKey);
+        }
     });
 
-    const countsMap = new Map<string, number>();
-    occupantsByCred.forEach((set, credId) => countsMap.set(credId, set.size));
-    return countsMap;
+    const statsMap = new Map<string, CredentialOccupancyStats>();
+    serviceCreds.forEach(c => {
+        statsMap.set(c.id, {
+            activeCount: activeByCred.get(c.id)?.size || 0,
+            formerCount: formerByCred.get(c.id)?.size || 0
+        });
+    });
+    return statsMap;
 };
 
-const pickLeastOccupiedCredential = (serviceCreds: AppCredential[], countsMap: Map<string, number>): AppCredential => {
-    let minCount = Infinity;
+const pickLeastActiveCredential = (
+    serviceCreds: AppCredential[],
+    statsMap: Map<string, CredentialOccupancyStats>
+): AppCredential => {
+    let minActive = Infinity;
+    let minFormer = Infinity;
+
     serviceCreds.forEach(c => {
-        const count = countsMap.get(c.id) || 0;
-        if (count < minCount) minCount = count;
+        const stats = statsMap.get(c.id) || { activeCount: 0, formerCount: 0 };
+        if (stats.activeCount < minActive) {
+            minActive = stats.activeCount;
+            minFormer = stats.formerCount;
+        } else if (stats.activeCount === minActive && stats.formerCount < minFormer) {
+            minFormer = stats.formerCount;
+        }
     });
 
-    const candidates = serviceCreds.filter(c => (countsMap.get(c.id) || 0) === minCount);
+    const candidates = serviceCreds.filter(c => {
+        const stats = statsMap.get(c.id) || { activeCount: 0, formerCount: 0 };
+        return stats.activeCount === minActive && stats.formerCount === minFormer;
+    });
     return candidates[Math.floor(Math.random() * candidates.length)];
+};
+
+/**
+ * Automatically assigns the least-active credential for any active subscription in `subscriptions`
+ * that does not yet have a valid credential in `manualCredentials`.
+ */
+export const autoAssignClientCredentials = async (
+    subscriptions: string[],
+    manualCredentials: Record<string, string> | null | undefined,
+    clientsList?: DistributionClientRow[]
+): Promise<Record<string, string>> => {
+    const nextManual: Record<string, string> = { ...(manualCredentials || {}) };
+    if (!subscriptions || subscriptions.length === 0) return nextManual;
+
+    const allCreds = await fetchCredentials();
+    const clients = clientsList || (await fetchDistributionClients());
+    const exitHistory = await fetchCredentialExitHistory();
+
+    for (const sub of subscriptions) {
+        const parts = sub.split('|');
+        const rawService = (parts[0] || '').trim();
+        if (!rawService) continue;
+
+        const cleanServiceName = rawService.toLowerCase();
+        const canonicalKey = getCanonicalServiceKey(cleanServiceName);
+        const startDate = parts[1] || '1970-01-01T00:00:00.000Z';
+        const duration = parseInt(parts[3] || '1');
+        const toleranceUntil = parts[4] || '';
+        if (!isSubscriptionActiveNow(startDate, duration, toleranceUntil)) continue;
+
+        const serviceCreds = getServiceCredentials(allCreds, cleanServiceName);
+        if (serviceCreds.length === 0) continue;
+
+        const existingCredId = getAssignedCredentialId(nextManual, cleanServiceName);
+        if (existingCredId && serviceCreds.some(c => c.id === existingCredId)) continue;
+
+        const statsMap = buildServiceCredentialOccupancy(serviceCreds, clients, cleanServiceName, exitHistory);
+        const chosen = pickLeastActiveCredential(serviceCreds, statsMap);
+        nextManual[canonicalKey] = chosen.id;
+        nextManual[rawService] = chosen.id;
+        nextManual[cleanServiceName] = chosen.id;
+    }
+
+    return nextManual;
 };
 
 export const fetchDistributionClients = async (retries = 2): Promise<DistributionClientRow[]> => {
@@ -449,10 +524,10 @@ export const getAssignedCredential = async (user: User, serviceName: string): Pr
         }
     }
 
-    // 3. Not assigned yet! Distribute to the credential with fewest total people (active + exited since last password change):
+    // 3. Not assigned yet! Always pick the credential with fewest active clients (tie-break by fewest former clients):
     const exitHistory = await fetchCredentialExitHistory();
-    const countsMap = buildServiceCredentialOccupancy(serviceCreds, distributionClients, cleanServiceName, exitHistory);
-    const chosenCred = pickLeastOccupiedCredential(serviceCreds, countsMap);
+    const statsMap = buildServiceCredentialOccupancy(serviceCreds, distributionClients, cleanServiceName, exitHistory);
+    const chosenCred = pickLeastActiveCredential(serviceCreds, statsMap);
 
     // Persist assignment to DB and user object immediately!
     const targetClientId = user.id || dbClient?.id;
@@ -551,8 +626,8 @@ export const distributeUnassignedClients = async (
         return getClientServiceExpiryMs(c, cleanServiceName).isActive;
     });
 
-    // Build base occupancy map (active + recent expired + exited since last password change)
-    const countsMap = buildServiceCredentialOccupancy(serviceCreds, clients, cleanServiceName, exitHistory);
+    // Build occupancy stats (activeCount + formerCount per credential)
+    const statsMap = buildServiceCredentialOccupancy(serviceCreds, clients, cleanServiceName, exitHistory);
     const credById = new Map<string, AppCredential>();
     serviceCreds.forEach(c => credById.set(c.id, c));
 
@@ -563,8 +638,8 @@ export const distributeUnassignedClients = async (
         const validCred = existingCredId ? credById.get(existingCredId) : null;
         if (!validCred || forceRebalance) {
             if (forceRebalance && validCred) {
-                // Temporarily remove this active client from current count so they can be re-placed on least occupied
-                countsMap.set(validCred.id, Math.max(0, (countsMap.get(validCred.id) || 0) - 1));
+                const cur = statsMap.get(validCred.id) || { activeCount: 0, formerCount: 0 };
+                statsMap.set(validCred.id, { ...cur, activeCount: Math.max(0, cur.activeCount - 1) });
             }
             toAssign.push(c);
         }
@@ -580,8 +655,9 @@ export const distributeUnassignedClients = async (
 
     for (const client of shuffled) {
         const previousCredId = getAssignedCredentialId(client.manual_credentials, cleanServiceName);
-        const chosen = pickLeastOccupiedCredential(serviceCreds, countsMap);
-        countsMap.set(chosen.id, (countsMap.get(chosen.id) || 0) + 1);
+        const chosen = pickLeastActiveCredential(serviceCreds, statsMap);
+        const chosenStats = statsMap.get(chosen.id) || { activeCount: 0, formerCount: 0 };
+        statsMap.set(chosen.id, { ...chosenStats, activeCount: chosenStats.activeCount + 1 });
 
         // If forceRebalance moved an active client off another valid credential, record the exit on the old credential
         if (previousCredId && previousCredId !== chosen.id) {
@@ -607,8 +683,8 @@ export const distributeUnassignedClients = async (
                         ...existingExits
                     ];
                     exitHistoryChanged = true;
-                    // Old credential still has this exited person until password changes
-                    countsMap.set(prevCred.id, (countsMap.get(prevCred.id) || 0) + 1);
+                    const prevStats = statsMap.get(prevCred.id) || { activeCount: 0, formerCount: 0 };
+                    statsMap.set(prevCred.id, { ...prevStats, formerCount: prevStats.formerCount + 1 });
                 }
             }
         }
