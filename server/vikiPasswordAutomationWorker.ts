@@ -462,10 +462,24 @@ export const runVikiPasswordAutomationJob = async (
                 await passwordChange.first().click();
                 clicked = true;
             } else {
+                const passwordBlockBtn = page
+                    .locator('div', { has: page.locator('p, h2, h3, label, span', { hasText: /^(Password|Senha)$/i }) })
+                    .last()
+                    .locator('button, a, [role="button"]', { hasText: /^(Change|Mudar|Alterar)$/i });
+                if ((await passwordBlockBtn.count()) > 0) {
+                    await passwordBlockBtn.first().click();
+                    clicked = true;
+                }
+            }
+
+            if (!clicked) {
                 clicked = await page.evaluate(() => {
-                const blocks = Array.from(document.querySelectorAll('section, article, div, li')) as HTMLElement[];
+                // Reverse order: check innermost elements first so we never match an outer container that also holds Email Change
+                const blocks = Array.from(document.querySelectorAll('section, article, div, li')).reverse() as HTMLElement[];
                 for (const block of blocks) {
                     const text = (block.innerText || '').replace(/\s+/g, ' ').trim();
+                    if (!text || text.length > 180) continue;
+                    if (/\b(email|e-mail)\b/i.test(text)) continue;
                     if (!/\b(password|senha)\b/i.test(text)) continue;
                     if (!/\b(change|mudar|alterar)\b/i.test(text)) continue;
 

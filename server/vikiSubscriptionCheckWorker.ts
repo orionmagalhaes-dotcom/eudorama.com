@@ -1,4 +1,4 @@
-import { createVikiPatchrightContext } from './vikiPatchrightBrowser.ts';
+import { acquireTvSession, type TvSessionLease } from './tvSessionPool.ts';
 
 export type VikiSubscriptionCheckResult = {
   success: boolean;
@@ -40,17 +40,15 @@ export async function checkVikiSubscriptionStatus(params: {
     return { success: false, email, active: false, checkedAt, error: 'Email ou senha ausentes.' };
   }
 
-  let browser: any = null;
+  let sessionLease: TvSessionLease | null = null;
+  let page: any = null;
   try {
     const patchrightModule = await import('patchright');
     const { chromium, devices } = patchrightModule as any;
     const proxy = getProxyConfig();
 
-    // createVikiPatchrightContext resolve automaticamente o executável correto:
-    // bundled Patchright → binários do sistema → erro claro
-    const session = await createVikiPatchrightContext(chromium, devices, proxy, email);
-    browser = session.browser;
-    const page = await session.context.newPage();
+    sessionLease = await acquireTvSession('viki', email, chromium, devices, proxy);
+    page = await sessionLease.context.newPage();
 
     // Navega direto para a página de assinatura
     await page.goto('https://www.viki.com/user-account-settings#subscription', {
@@ -74,10 +72,17 @@ export async function checkVikiSubscriptionStatus(params: {
         await page.waitForTimeout(1200);
       }
 
-      const emailBtn = page.locator('button:has-text("Continue with Email"), button:has-text("Continuar com")');
+      const emailBtn = page.locator('button[aria-label="Email Sign In Button" i], button:has-text("Continue with Email"), button:has-text("Continuar com")');
       if (await emailBtn.count()) {
         await emailBtn.first().click();
         await page.waitForTimeout(800);
+      }
+
+      const switchToLogin = page.getByRole('button', { name: /^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i })
+        .or(page.getByText(/^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i));
+      if (await switchToLogin.count()) {
+        await switchToLogin.first().click().catch(() => {});
+        await page.waitForTimeout(600);
       }
 
       const emailInput = page.locator('input[placeholder="Email"], input[type="email"]');
@@ -85,7 +90,8 @@ export async function checkVikiSubscriptionStatus(params: {
       if ((await emailInput.count()) && (await passInput.count())) {
         await emailInput.first().fill(email);
         await passInput.first().fill(password);
-        const submitBtn = page.locator('button:has-text("Continue"), button:has-text("Continuar"), button[type="submit"]');
+        const submitBtn = passInput.first().locator('xpath=ancestor::form[1]').locator('button[type="submit"], button:has-text("Continue"), button:has-text("Continuar")')
+          .or(page.locator('button:has-text("Continue"), button:has-text("Continuar"), button[type="submit"]'));
         if (await submitBtn.count()) {
           await submitBtn.first().click();
           await page.waitForTimeout(4500);
@@ -216,10 +222,13 @@ export async function checkVikiSubscriptionStatus(params: {
         : msg
     };
   } finally {
-    if (browser) {
+    if (page) {
       try {
-        await browser.close();
+        await page.close();
       } catch {}
+    }
+    if (sessionLease) {
+      sessionLease.release();
     }
   }
 }
