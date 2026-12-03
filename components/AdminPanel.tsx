@@ -8,6 +8,7 @@ import {
     getAssignedCredentialId,
     getCanonicalServiceKey,
     distributeUnassignedClients,
+    autoAssignClientCredentials,
     CREDENTIAL_EXIT_HISTORY_KEY,
     getCredentialVersionKey,
     safeDateMs
@@ -2386,9 +2387,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             )
             : {};
 
+        const autoAssignedManual = await autoAssignClientCredentials(
+            normalizedFormSubs,
+            clientForm.manual_credentials,
+            clients
+        );
+
         const payloadToSave: Partial<ClientDBRow> = {
             ...clientForm,
             subscriptions: normalizedFormSubs,
+            manual_credentials: autoAssignedManual,
             ...chargeTrackingPatch
         };
 
@@ -4215,6 +4223,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                             <span>Cliente vencido nesta credencial: {expiredClient.name} - plano vencido ha {currentExpiredDays} dias</span>
                                                         </div>
                                                     ) : null}
+                                                    {formerCount > 0 && (
+                                                        <div className="mb-4 bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 rounded-2xl p-3 text-[10px] font-black uppercase flex items-center justify-between gap-2 border border-amber-200 dark:border-amber-800/50">
+                                                            <span className="flex items-center gap-2">
+                                                                <AlertTriangle size={14} />
+                                                                <span>{formerCount} {formerCount === 1 ? 'cliente já saiu' : 'clientes já saíram'} desta conta (ainda com a senha)</span>
+                                                            </span>
+                                                            <span className="text-[9px] bg-amber-200/70 dark:bg-amber-800/60 px-2 py-0.5 rounded-lg">Trocar senha</span>
+                                                        </div>
+                                                    )}
                                                     <p className="font-bold text-lg text-gray-800 dark:text-white break-all">{c.email}</p>
                                                     <p className="font-mono text-sm text-indigo-400 dark:text-indigo-300 mt-1 bg-indigo-50/50 dark:bg-indigo-900/30 p-2 rounded-lg inline-block">{c.password}</p>
                                                     {c.service.toLowerCase().includes('viki') && (() => {
