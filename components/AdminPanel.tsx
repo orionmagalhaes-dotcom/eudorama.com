@@ -7,7 +7,10 @@ import {
     deleteCredential,
     getAssignedCredentialId,
     getCanonicalServiceKey,
-    distributeUnassignedClients
+    distributeUnassignedClients,
+    CREDENTIAL_EXIT_HISTORY_KEY,
+    getCredentialVersionKey,
+    safeDateMs
 } from '../services/credentialService';
 import {
     getAllClients,
@@ -495,7 +498,6 @@ const getCredentialHealth = (service: string, publishedAt: string, currentUsers:
 };
 
 const CREDENTIAL_ASSIGNMENT_SNAPSHOT_KEY = 'credential_assignment_snapshot_v2';
-const CREDENTIAL_EXIT_HISTORY_KEY = 'credential_exit_history_v2';
 
 type CredentialClientEntry = {
     clientId: string;
@@ -559,10 +561,6 @@ type AdminVikiPasswordCredentialJob = {
 };
 
 const waitMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-const getCredentialVersionKey = (credential: Pick<AppCredential, 'id' | 'publishedAt'>) => {
-    return `${credential.id}::${safeDateMs(credential.publishedAt)}`;
-};
 
 const matchesCredentialService = (credentialService: string, serviceLower: string) => {
     const dbService = (credentialService || '').toLowerCase().trim();
@@ -1573,13 +1571,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
 
         Object.entries(previousSnapshot).forEach(([associationKey, previousEntryRaw]) => {
             const previousEntry = previousEntryRaw as CredentialAssignmentSnapshotEntry;
-            if (currentAssignments[associationKey]) return;
+            const currentEntry = currentAssignments[associationKey];
+            const movedCredential = Boolean(currentEntry && currentEntry.credentialId !== previousEntry.credentialId);
+            if (currentEntry && !movedCredential) return;
 
             const eventKey = `${associationKey}::${previousEntry.credentialVersion}::${previousEntry.assignedAt}`;
             const existing = Array.isArray(nextExitHistory[previousEntry.credentialVersion]) ? nextExitHistory[previousEntry.credentialVersion] : [];
             if (existing.some(item => item.eventKey === eventKey)) return;
 
-            const exitInfo = getExitInfo(previousEntry);
+            const exitInfo = movedCredential
+                ? { reason: 'Movido para outra credencial', expiredAt: previousEntry.expiryDateIso }
+                : getExitInfo(previousEntry);
             const event: CredentialExitEntry = {
                 eventKey,
                 clientId: previousEntry.clientId,
@@ -4163,12 +4165,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                         {(creds as AppCredential[]).map(c => {
                                             const details = credentialClientDetails[c.id];
                                             const entries = details?.entries || [];
-                                            const count = entries.filter(entry => entry.isActive).length;
+                                            const exitedEntries = details?.exitedEntries || [];
+                                            const credPublishedMs = safeDateMs(c.publishedAt);
+                                            const activeCount = entries.filter(entry => entry.isActive).length;
+                                            const expiredStillWithPasswordCount = entries.filter(entry => !entry.isActive && entry.expiryDate.getTime() >= credPublishedMs).length;
+                                            const linkedWithAccessIds = new Set(
+                                                entries
+                                                    .filter(entry => entry.isActive || entry.expiryDate.getTime() >= credPublishedMs)
+                                                    .map(entry => entry.clientId)
+                                            );
+                                            const exitedNotReturnedCount = exitedEntries.filter(entry => !linkedWithAccessIds.has(entry.clientId)).length;
+                                            const formerCount = expiredStillWithPasswordCount + exitedNotReturnedCount;
+                                            const count = activeCount + formerCount;
                                             const health = getCredentialHealth(c.service, c.publishedAt, count);
                                             const isExpanded = !!expandedCreds[c.id];
                                             const hasExpired = details?.hasExpired;
                                             const expiredClient = details?.expiredClient;
-                                            const exitedEntries = details?.exitedEntries || [];
                                             const exitedExpiredAlert = exitedEntries.find(entry => {
                                                 if (!entry.expiredAt) return false;
                                                 return getDaysRemaining(new Date(entry.expiredAt)) < 0;
@@ -4241,7 +4253,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                             <span className="flex items-center gap-1.5" title="Data em que o ciclo da conta iniciou">
                                                                 <Calendar size={13} /> Início: {new Date(c.publishedAt).toLocaleDateString()}
                                                             </span>
-                                                            <span className="flex items-center gap-1.5"><Users size={13} /> {count} ativos</span>
+                                                            <span className="flex items-center gap-1.5" title={formerCount > 0 ? `${activeCount} ativos + ${formerCount} que saíram (troque a senha para liberar vagas)` : `${activeCount} ativos`}>
+                                                                <Users size={13} /> {count} {count === 1 ? 'pessoa' : 'pessoas'}{formerCount > 0 ? ` (${activeCount} ativos + ${formerCount} saíram)` : ''}
+                                                            </span>
                                                         </div>
                                                         <div className="flex justify-between items-center text-xs font-bold">
                                                             <span className={`flex items-center gap-1.5 ${health.daysRemaining < 0 ? 'text-red-500' : health.daysRemaining <= 5 ? 'text-amber-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
