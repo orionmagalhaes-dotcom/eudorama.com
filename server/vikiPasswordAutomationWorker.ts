@@ -545,7 +545,7 @@ export const runVikiPasswordAutomationJob = async (
             } else {
                console.log(`[DEBUG] Apenas ${count} campos de senha encontrados. Preenchimento Playwright puro falhou.`);
                // Fallback: Disparar eventos nativos de input via Javascript
-               await page.evaluate((curr, next) => {
+               await page.evaluate(({ curr, next }: { curr: string; next: string }) => {
                    const inputs = Array.from(document.querySelectorAll('input'));
                    const p1 = inputs.find(i => /current/i.test(i.name) || i.placeholder.includes('atual') || i.placeholder.includes('Current'));
                    const p2 = inputs.find(i => /newPassword/i.test(i.name) || i.placeholder.includes('nova') || i.placeholder.includes('New'));
@@ -554,20 +554,17 @@ export const runVikiPasswordAutomationJob = async (
                    if (p1) { p1.value = curr; p1.dispatchEvent(new Event('input', { bubbles: true })); }
                    if (p2) { p2.value = next; p2.dispatchEvent(new Event('input', { bubbles: true })); }
                    if (p3) { p3.value = next; p3.dispatchEvent(new Event('input', { bubbles: true })); }
-               }, payload.currentPassword, payload.newPassword);
+               }, { curr: payload.currentPassword, next: payload.newPassword });
             }
 
             await sleep(1000);
 
             const submitClicked = await page.evaluate(() => {
-                const isEnabled = (el: Element) => !(el as HTMLButtonElement).disabled && el.getAttribute('aria-disabled') !== 'true';
-                const click = (el: Element, reason: string) => {
-                    (el as HTMLElement).click();
-                    return reason;
-                };
-
-                const direct = document.querySelector('button[data-what="change_password_confirmation_button"], [role="button"][data-what="change_password_confirmation_button"]');
-                if (direct && isEnabled(direct)) return click(direct, 'data-what:change_password_confirmation_button');
+                const direct = document.querySelector('button[data-what="change_password_confirmation_button"], [role="button"][data-what="change_password_confirmation_button"]') as HTMLElement | null;
+                if (direct && !(direct as HTMLButtonElement).disabled && direct.getAttribute('aria-disabled') !== 'true') {
+                    direct.click();
+                    return 'data-what:change_password_confirmation_button';
+                }
 
                 const submitTexts = [
                     'change password',
@@ -588,9 +585,11 @@ export const runVikiPasswordAutomationJob = async (
                     const controls = Array.from(root.querySelectorAll('button, input[type="submit"], [role="button"]'));
                     for (const control of controls) {
                         const text = String(control.textContent || (control as HTMLInputElement).value || '').trim().toLowerCase();
-                        if (!text || !isEnabled(control)) continue;
+                        const enabled = !(control as HTMLButtonElement).disabled && control.getAttribute('aria-disabled') !== 'true';
+                        if (!text || !enabled) continue;
                         if (submitTexts.some((candidate) => text === candidate || text.includes(candidate))) {
-                            return click(control, `text:${text}`);
+                            (control as HTMLElement).click();
+                            return `text:${text}`;
                         }
                     }
                 }
