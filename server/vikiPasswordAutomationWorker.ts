@@ -626,7 +626,15 @@ export const runVikiPasswordAutomationJob = async (
             if (codeMatch) {
                 throw new Error(`Viki recusou a troca de senha (${codeMatch[1]}): bloqueio temporário / IP do servidor. Tente novamente mais tarde ou configure um proxy residencial (VIKI_PROXY_URL).`);
             }
-            if (!/change-password-success/i.test(successState.url) && !/password changed|account has been updated|senha alterada|senha atualizada/i.test(successState.text)) {
+            if (/wrong password|incorrect|invalid|senha incorreta/i.test(successState.text)) {
+                throw new Error('Senha atual incorreta ou recusada pela Viki.');
+            }
+            const confirmedSuccess =
+                /change-password-success/i.test(successState.url) ||
+                /password changed|account has been updated|senha alterada|senha atualizada/i.test(successState.text) ||
+                (!/Change your password|Current password/i.test(successState.text) &&
+                    /Create a Viki account for free|Continue with email|Continuar com e-?mail|Return to Viki/i.test(successState.text));
+            if (!confirmedSuccess) {
                 throw new Error(`Viki nao confirmou a troca de senha. URL: ${successState.url}. Texto: ${successState.text}`);
             }
 
