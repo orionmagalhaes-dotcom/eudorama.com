@@ -1,4 +1,4 @@
-import { createVikiPatchrightContext } from './vikiPatchrightBrowser.ts';
+import { acquireTvSession, type TvSessionLease } from './tvSessionPool.ts';
 
 export type VikiPasswordAutomationExecutionStatus = 'queued' | 'running' | 'success' | 'failed';
 export type VikiPasswordAutomationStepStatus = 'pending' | 'running' | 'success' | 'failed';
@@ -81,35 +81,100 @@ const clickExactText = async (page: any, texts: string[]): Promise<boolean> => {
 };
 
 const clickLoginCta = async (page: any): Promise<boolean> => {
-  const labels = ['Log in', 'Entrar', 'Iniciar sessão', 'Iniciar sessao', 'Fazer login', 'Sign in'];
-  for (const label of labels) {
-    const loc = page.getByRole('link', { name: label, exact: true })
-      .or(page.getByRole('button', { name: label, exact: true }));
-    const count = await loc.count();
-    for (let i = 0; i < count; i += 1) {
-      const el = loc.nth(i);
-      let box: { y: number } | null = null;
-      try { box = await el.boundingBox(); } catch { box = null; }
-      if (!box) continue;
+  const locators = [
+    page.locator('button[aria-label="Log in" i], button[aria-label="Sign in" i], button[aria-label="Fazer login" i], button[aria-label="Iniciar sessão" i], button[aria-label="Iniciar sessao" i]'),
+    page.getByRole('button', { name: /^(log\s*in|sign\s*in|fazer\s+login|iniciar\s+sess[aã]o|entrar)$/i }),
+    page.getByRole('link', { name: /^(log\s*in|sign\s*in|fazer\s+login|iniciar\s+sess[aã]o|entrar)$/i }),
+    page.locator('a[href*="/sign-in"]:not([href*="/legal"]), a[href*="/web-sign-in"]:not([href*="/legal"])')
+  ];
+  for (const locator of locators) {
+    const count = await locator.count();
+    for (let index = 0; index < count; index++) {
+      const element = locator.nth(index);
       try {
-        await el.click({ timeout: 2000 });
+        if (!(await element.isVisible())) continue;
+        await element.click({ timeout: 3000 });
         return true;
-      } catch {
-        // try next match
-      }
-    }
-  }
-
-  const hrefLoc = page.locator('a[href*="/sign-in"]:not([href*="/legal"]), a[href*="/web-sign-in"]:not([href*="/legal"])');
-  if (await hrefLoc.count()) {
-    try {
-      await hrefLoc.first().click({ timeout: 2000 });
-      return true;
-    } catch {
-      // ignore
+      } catch {}
     }
   }
   return false;
+};
+
+const clickEmailLoginCta = async (page: any): Promise<boolean> => {
+  const locators = [
+    page.locator('button[aria-label="Email Sign In Button" i]'),
+    page.getByRole('button', { name: /^continue with e-?mail$|^continuar com e-?mail$/i })
+  ];
+  for (const locator of locators) {
+    const count = await locator.count();
+    for (let index = 0; index < count; index++) {
+      const element = locator.nth(index);
+      try {
+        if (!(await element.isVisible())) continue;
+        await element.click({ timeout: 3000 });
+        return true;
+      } catch {}
+    }
+  }
+  return false;
+};
+
+const openVikiEmailLoginForm = async (page: any): Promise<boolean> => {
+  const loginFormAlreadyVisible = (await page.getByText(/forgot password|esqueceu a senha/i, { exact: false }).count().catch(() => 0)) > 0;
+  if (loginFormAlreadyVisible) return true;
+
+  const switchToLogin = page.getByRole('button', { name: /^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i })
+    .or(page.getByText(/^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i));
+  const count = await switchToLogin.count();
+  for (let index = 0; index < count; index++) {
+    const element = switchToLogin.nth(index);
+    try {
+      if (!(await element.isVisible())) continue;
+      await element.click({ timeout: 3000 });
+      await page.waitForTimeout(400);
+      return true;
+    } catch {}
+  }
+  return false;
+};
+
+const submitVikiEmailLogin = async (page: any, passwordInput: any): Promise<boolean> => {
+  const passwordForm = passwordInput.first().locator('xpath=ancestor::form[1]');
+  const formSubmit = passwordForm.getByRole('button', { name: /^(continue|continuar|prosseguir|entrar|log in|fazer login|sign in)$/i });
+  try {
+    if (await formSubmit.isVisible()) {
+      await formSubmit.click({ timeout: 3000 });
+      return true;
+    }
+  } catch {}
+
+  return clickExactText(page, [
+    'Continue',
+    'Continuar',
+    'Prosseguir',
+    'Entrar',
+    'Log in',
+    'Log in with email',
+    'Fazer login',
+    'Fazer login com e-mail',
+    'Iniciar sessão com e-mail',
+    'Sign in'
+  ]);
+};
+
+const getVisibleVikiControls = async (page: any): Promise<string> => {
+  const controls = await page.locator('a, button, [role="button"]').evaluateAll((elements: any[]) =>
+    elements
+      .filter((element) => {
+        const style = globalThis.getComputedStyle(element);
+        return style.display !== 'none' && style.visibility !== 'hidden' && element.getClientRects().length > 0;
+      })
+      .map((element) => String(element.innerText || element.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .slice(0, 20)
+  ).catch(() => []);
+  return controls.join(' | ');
 };
 
 const parseProxyConfig = (rawValue: string): { server: string; username?: string; password?: string } | null => {
@@ -286,15 +351,14 @@ export const runVikiPasswordAutomationJob = async (
 
         // 2. FALLBACK NAVEGADOR
         push(updateStep(status, STEP_KEYS.dispatch, 'running', `${info}: Usando navegador invisível...`));
-        let browser: any = null;
+        let sessionLease: TvSessionLease | null = null;
         let page: any = null;
         try {
             const patchrightModule = await import('patchright');
             const { chromium, devices } = patchrightModule as any;
             const proxy = getPatchrightProxyConfig();
-            const browserSession = await createVikiPatchrightContext(chromium, devices, proxy);
-            browser = browserSession.browser;
-            const context = browserSession.context;
+            sessionLease = await acquireTvSession('viki', payload.credentialEmail, chromium, devices, proxy);
+            const context = sessionLease.context;
             page = await context.newPage();
             page.setDefaultTimeout(60000);
             let signInApiError = '';
@@ -310,120 +374,82 @@ export const runVikiPasswordAutomationJob = async (
                 }
             });
 
-            await page.goto('https://www.viki.com/samsungtv', { waitUntil: 'domcontentloaded' });
-            await page.waitForTimeout(1200);
+            push(updateStep(status, STEP_KEYS.dispatch, 'success', 'Navegador iniciado com perfil isolado da credencial.'));
+            push(updateStep(status, STEP_KEYS.login, 'running', 'Verificando sessao e fazendo login na Viki...'));
 
-            const tvCodeInputSelector = 'input[placeholder*="Enter code" i], input[name="code"], input[name="linkingCode"], input[id="linkingCode"], input[placeholder*="código" i], input[placeholder*="codigo" i]';
-            const emailAlreadyVisible = (await page.locator('input[placeholder="Email"], input[type="email"]').count()) > 0;
-            const codeAlreadyVisible = (await page.locator(tvCodeInputSelector).count()) > 0;
-            if (!emailAlreadyVisible && !codeAlreadyVisible) {
-                const loginCtaClicked = await clickLoginCta(page);
-                if (!loginCtaClicked) throw new Error('Botao Log in nao encontrado');
+            await page.goto('https://www.viki.com/user-account-settings#account', { waitUntil: 'domcontentloaded' });
+            await page.waitForTimeout(2500);
 
-                try {
-                    await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 });
-                } catch {
-                    // Pode ser SPA/modal, igual ao fluxo de TV.
-                }
-                await page.waitForTimeout(1500);
-                await clickFirstText(page, ['Continue with Email', 'Continuar com Email', 'Continuar com e-mail']).catch(() => false);
-                await page.waitForTimeout(800);
-            }
+            const initialBodyText = String(await page.locator('body').innerText().catch(() => '')).toLowerCase();
+            const alreadyLoggedInTarget = initialBodyText.includes(payload.credentialEmail.toLowerCase());
 
-            if (!codeAlreadyVisible) {
-            const emailInput = page.locator('input[placeholder="Email"], input[type="email"], input[name*="email" i]');
-            const passwordInput = page.locator('input[placeholder="Password"], input[placeholder="Senha"], input[type="password"], input[name*="password" i], input[name*="senha" i]');
-
-            if (!(await emailInput.count()) || !(await passwordInput.count())) {
-                throw new Error('Formulario de login nao encontrado');
-            }
-
-            await emailInput.first().fill(payload.credentialEmail);
-            await passwordInput.first().fill(payload.currentPassword);
-
-            const continueClicked = await clickExactText(page, ['Continue', 'Continuar', 'Prosseguir', 'Entrar', 'Log in', 'Fazer login', 'Sign in']);
-            if (!continueClicked) throw new Error('Botao Continue nao encontrado');
-
-            await page.waitForTimeout(3500);
-            const stillOnLoginForm = (await page.locator('input[placeholder="Email"], input[type="email"]').count()) > 0;
-            if (stillOnLoginForm) {
-                const bodyText = String(await page.locator('body').innerText()).replace(/\s+/g, ' ');
-                if (/recaptcha_error/i.test(signInApiError)) {
-                    throw new Error('Login bloqueado pela Viki: recaptcha_error. A tela mostra "There has been an unexpected issue. Please try again in a few minutes."');
-                }
-                if (/there has been an unexpected issue|try again in a few minutes|oh no, something went wrong/i.test(bodyText)) {
-                    throw new Error(`Login bloqueado pela Viki. ${signInApiError || 'A tela pediu para tentar novamente em alguns minutos.'}`);
-                }
-                if (/wrong password|incorrect|invalid|senha incorreta|credenciais/i.test(bodyText)) {
-                    throw new Error('E-mail ou senha atuais incorretos na Viki.');
-                }
-                throw new Error(`Login nao concluido na Viki. ${signInApiError || ''}`.trim());
-            }
-            }
-
-            // Verifica se já está logado
-            const isLogado = await page.evaluate(() => {
-                const doc = document;
-                return !!doc.querySelector('button[aria-label*="Account" i], button[aria-label*="Profile" i], .sc-avatar, a[href*="/sign-out"]');
-            });
-
-            if (false && !isLogado) {
-                // Tenta clicar no Login
-                const clickedLogin = await page.evaluate(() => {
-                    const btns = Array.from(document.querySelectorAll('a, button'));
-                    const target = btns.find(b => /log in|entrar/i.test(b.textContent || ''));
-                    if (target) { (target as any).click(); return true; }
-                    return false;
-                });
-
-                if (clickedLogin) {
-                    await sleep(2000);
-                    const clickedEmailLogin = await page.evaluate(() => {
-                        const btns = Array.from(document.querySelectorAll('button, a, [role="button"]'));
-                        const target = btns.find((b) => /continue with email|continuar com email|email/i.test(b.textContent || ''));
-                        if (target) { (target as any).click(); return true; }
-                        return false;
-                    });
-                    if (clickedEmailLogin) await sleep(2000);
-                    await page.locator('input[type="email"], input[placeholder="Email"]').first().fill(payload.credentialEmail);
-                    await page.locator('input[type="password"], input[placeholder="Password"]').first().fill(payload.currentPassword);
-                    const clickedContinue = await page.evaluate(() => {
-                        const buttons = Array.from(document.querySelectorAll('button')) as HTMLButtonElement[];
-                        const target = buttons.find((button) =>
-                            /^continue$/i.test((button.textContent || '').trim()) &&
-                            !button.disabled
-                        );
-                        if (target) { target.click(); return true; }
-                        return false;
-                    });
-                    if (!clickedContinue) {
-                        throw new Error('Botao Continue de login nao ficou habilitado apos preencher email e senha.');
+            if (!alreadyLoggedInTarget) {
+                const emailAlreadyVisible = (await page.locator('input[placeholder="Email"], input[type="email"]').count()) > 0;
+                if (!emailAlreadyVisible) {
+                    let emailLoginCtaClicked = await clickEmailLoginCta(page);
+                    if (!emailLoginCtaClicked) {
+                        const loginCtaClicked = await clickLoginCta(page);
+                        if (loginCtaClicked) {
+                            await page.waitForTimeout(600);
+                            emailLoginCtaClicked = await clickEmailLoginCta(page);
+                        }
                     }
-                    await sleep(5000);
+                    if (!emailLoginCtaClicked) {
+                        const visibleControls = await getVisibleVikiControls(page);
+                        throw new Error(`Botao de login por e-mail nao encontrado. Controles visiveis: ${visibleControls || 'nenhum'}`);
+                    }
+                    await page.waitForTimeout(600);
+                    if (!(await openVikiEmailLoginForm(page))) {
+                        const visibleControls = await getVisibleVikiControls(page);
+                        throw new Error(`Formulario de login por e-mail nao encontrado. Controles visiveis: ${visibleControls || 'nenhum'}`);
+                    }
+                }
 
-                    const urlAposLogin = page.url();
-                    const loginState = await page.evaluate(() => ({
-                        text: (document.body.innerText || '').replace(/\s+/g, ' '),
-                        logged: !!document.querySelector('button[aria-label*="Account" i], button[aria-label*="Profile" i], .sc-avatar, a[href*="/sign-out"]')
-                    }));
+                const emailInput = page.locator('input[placeholder="Email"], input[type="email"], input[name*="email" i]');
+                const passwordInput = page.locator('input[placeholder="Password"], input[placeholder="Senha"], input[type="password"], input[name*="password" i], input[name*="senha" i]');
 
+                if (!(await emailInput.count()) || !(await passwordInput.count())) {
+                    throw new Error('Formulario de login nao encontrado');
+                }
+
+                await emailInput.first().fill(payload.credentialEmail);
+                await passwordInput.first().fill(payload.currentPassword);
+
+                const continueClicked = await submitVikiEmailLogin(page, passwordInput);
+                if (!continueClicked) throw new Error('Botao Continue nao encontrado');
+
+                for (let waitIdx = 0; waitIdx < 40; waitIdx++) {
+                    await page.waitForTimeout(300);
+                    const loginVisibleNow = (await page.locator('input[placeholder="Email"], input[type="email"]').count().catch(() => 0)) > 0;
+                    if (!loginVisibleNow) break;
+                }
+
+                const stillOnLoginForm = (await page.locator('input[placeholder="Email"], input[type="email"]').count()) > 0;
+                if (stillOnLoginForm) {
+                    const bodyText = String(await page.locator('body').innerText()).replace(/\s+/g, ' ');
                     if (/recaptcha_error/i.test(signInApiError)) {
                         throw new Error('Login bloqueado pela Viki: recaptcha_error. A tela mostra "There has been an unexpected issue. Please try again in a few minutes."');
                     }
-                    if (/there has been an unexpected issue|try again in a few minutes|oh no, something went wrong/i.test(loginState.text)) {
+                    if (/there has been an unexpected issue|try again in a few minutes|oh no, something went wrong/i.test(bodyText)) {
                         throw new Error(`Login bloqueado pela Viki. ${signInApiError || 'A tela pediu para tentar novamente em alguns minutos.'}`);
                     }
-                    if (/wrong password|incorrect|invalid|senha incorreta|credenciais/i.test(loginState.text)) {
+                    if (/wrong password|incorrect|invalid|senha incorreta|credenciais/i.test(bodyText)) {
                         throw new Error('E-mail ou senha atuais incorretos na Viki.');
                     }
-                    if (/sign-in|login|web-sign-in/i.test(urlAposLogin) || !loginState.logged) {
-                        throw new Error(`Login nao foi concluido antes de abrir as configuracoes. ${signInApiError || ''}`.trim());
-                    }
+                    throw new Error(`Login nao concluido na Viki. ${signInApiError || ''}`.trim());
                 }
+
+                await page.goto('https://www.viki.com/user-account-settings#account', { waitUntil: 'domcontentloaded' });
+                await sleep(5000);
+            } else {
+                push(updateStep(status, STEP_KEYS.openSettings, 'success', 'Formulario de troca de senha aberto.'));
+            push(updateStep(status, STEP_KEYS.changePassword, 'running', 'Preenchendo nova senha e enviando...'));
+
+            await sleep(2000);
             }
 
-            await page.goto('https://www.viki.com/user-account-settings#account', { waitUntil: 'domcontentloaded' });
-            await sleep(6000);
+            push(updateStep(status, STEP_KEYS.login, 'success', 'Autenticado na Viki.'));
+            push(updateStep(status, STEP_KEYS.openSettings, 'running', 'Abrindo opcoes de senha da conta...'));
 
             const settingsTextBeforeChange = String(await page.locator('body').innerText().catch(() => '')).toLowerCase();
             if (!settingsTextBeforeChange.includes(payload.credentialEmail.toLowerCase())) {
@@ -483,6 +509,9 @@ export const runVikiPasswordAutomationJob = async (
                 }));
                 throw new Error(`Botao "Mudar Senha" nao encontrado apos abrir configuracoes da conta. URL: ${pageState.url}. Texto: ${pageState.text}. Botoes: ${JSON.stringify(pageState.buttons)}`);
             }
+
+            push(updateStep(status, STEP_KEYS.openSettings, 'success', 'Formulario de troca de senha aberto.'));
+            push(updateStep(status, STEP_KEYS.changePassword, 'running', 'Preenchendo nova senha e enviando...'));
 
             await sleep(2000);
             
@@ -588,38 +617,6 @@ export const runVikiPasswordAutomationJob = async (
             push(updateJob(status, 'success', 'Troca concluida via navegador invisivel.'));
             finalSuccess = true;
             break;
-            
-            // Tenta clicar usando native Playwright primeiro (mais forte)
-            try {
-                const saveBtn = page.locator('button:has-text("Alterar"), button:has-text("Salvar"), button:has-text("Save"), button:has-text("Mudar"), button:has-text("Confirm")').first();
-                if (await saveBtn.count() > 0) {
-                    await saveBtn.click();
-                    console.log('[DEBUG] Botão final clicado via Locator Playwright!');
-                } else {
-                    // Fallback Javascript manual
-                    const saved = await page.evaluate(() => {
-                        const btns = Array.from(document.querySelectorAll('button'));
-                        const save = btns.find(b => /save|salvar|mudar|confirm|pronto|alterar/i.test(b.textContent || ''));
-                        if (save) { save.click(); return true; }
-                        return false;
-                    });
-                    
-                    if (!saved) {
-                        throw new Error('Botão de SAIR / SALVAR / ALTERAR não encontrado no código HTML.');
-                    } else {
-                        console.log('[DEBUG] Botão final clicado via JS Evaluate!');
-                    }
-                }
-            } catch (e: any) {
-                console.log('[DEBUG] Erro ao tentar clicar no botão:', e.message);
-                throw e;
-            }
-
-            await sleep(5000);
-            push(updateJob(status, 'success', 'Troca concluida via navegador invisivel.'));
-            
-            finalSuccess = true;
-            break;
         } catch (err: any) {
             console.error('[Browser Error]', err.message);
             if (page) {
@@ -641,7 +638,12 @@ export const runVikiPasswordAutomationJob = async (
             }
             push(updateStep(status, STEP_KEYS.dispatch, 'failed', `${info}: ${err?.message || 'Erro no navegador invisivel'}`));
         } finally {
-            if (browser) await browser.close();
+            if (page) {
+                await page.close().catch(() => undefined);
+            }
+            if (sessionLease) {
+                await sessionLease.release();
+            }
         }
     }
 
