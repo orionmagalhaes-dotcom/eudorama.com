@@ -273,14 +273,17 @@ export type IncomingWhatsAppMessageEvent = {
   pushName: string;
   text: string;
   timestampMs: number;
+  imageBase64?: string;
+  imageMimeType?: string;
+  rawMessage?: proto.IWebMessageInfo;
 };
 
-let incomingMessageHandler: ((event: IncomingWhatsAppMessageEvent) => void | Promise<void>) | null = null;
+const incomingMessageHandlers = new Set<(event: IncomingWhatsAppMessageEvent) => void | Promise<void>>();
 
 export function registerIncomingMessageHandler(
   handler: (event: IncomingWhatsAppMessageEvent) => void | Promise<void>
 ) {
-  incomingMessageHandler = handler;
+  incomingMessageHandlers.add(handler);
 }
 
 export type IncomingGroupMentionEvent = {
@@ -557,7 +560,7 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
             continue;
           }
 
-          if (!incomingMessageHandler) continue;
+          if (incomingMessageHandlers.size === 0) continue;
 
           const remoteJidAlt = String((msg?.key as any)?.remoteJidAlt || '').trim();
           let phoneDigits = '';
@@ -589,17 +592,34 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
               ''
           ).trim();
 
+          let imageBase64: string | undefined;
+          let imageMimeType: string | undefined;
+          if (!msg?.key?.fromMe && msgContent?.imageMessage) {
+            const buf = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
+            if (buf && Buffer.isBuffer(buf)) {
+              imageBase64 = buf.toString('base64');
+              imageMimeType = msgContent.imageMessage.mimetype || 'image/jpeg';
+            }
+          }
+
           const tsSec = Number(msg?.messageTimestamp || 0);
           const timestampMs = tsSec > 0 ? tsSec * 1000 : Date.now();
 
-          await incomingMessageHandler({
+          const eventPayload: IncomingWhatsAppMessageEvent = {
             jid: remoteJidAlt.endsWith('@s.whatsapp.net') ? remoteJidAlt : remoteJid,
             phoneDigits,
             fromMe: Boolean(msg?.key?.fromMe),
             pushName: String(msg?.pushName || '').trim(),
             text,
-            timestampMs
-          });
+            timestampMs,
+            imageBase64,
+            imageMimeType,
+            rawMessage: msg
+          };
+
+          for (const handler of incomingMessageHandlers) {
+            await handler(eventPayload);
+          }
         } catch (err: any) {
           console.warn('[WhatsApp Server] Erro ao processar mensagem recebida para leads:', err?.message || err);
         }
