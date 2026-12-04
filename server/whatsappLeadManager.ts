@@ -232,11 +232,6 @@ async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent):
   if (event.text) {
     existingLead.lastMessageText = event.text.slice(0, 160);
   }
-  if (existingLead.stage === 'lead-1') {
-    existingLead.step1DueAt = addBusinessDaysBrasilia(now, 2).toISOString();
-  } else if (existingLead.stage === 'lead-2' || existingLead.stage === 'waiting_delete') {
-    existingLead.repliedAfterFollowup = true;
-  }
   existingLead.updatedAt = nowIso;
   leadsMap.set(existingLead.id, existingLead);
   saveLeadsToFile();
@@ -291,8 +286,6 @@ export async function runLeadAutomationCycle(): Promise<{
         hasChatOrMessageLabel(lead.jid, 'ACOMPANHAR') ||
         hasChatOrMessageLabel(lead.phoneNumber, 'ACOMPANHAR');
       if (isProtected) continue;
-
-      if (lead.repliedAfterFollowup) continue;
 
       if (lead.stage === 'lead-1' && nowMs >= new Date(lead.step1DueAt).getTime()) {
         const target = /^\d{10,15}$/.test(lead.phoneNumber) ? lead.phoneNumber : lead.jid;
