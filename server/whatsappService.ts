@@ -4,6 +4,7 @@ import makeWASocket, {
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   fetchLatestBaileysVersion,
+  downloadMediaMessage,
   type WASocket,
   type ConnectionState,
   type proto,
@@ -282,6 +283,45 @@ export function registerIncomingMessageHandler(
   incomingMessageHandler = handler;
 }
 
+export type IncomingGroupMentionEvent = {
+  groupJid: string;
+  senderJid: string;
+  senderName: string;
+  text: string;
+  imageBase64?: string;
+  imageMimeType?: string;
+  rawMessage: proto.IWebMessageInfo;
+};
+
+let groupMentionHandler: ((event: IncomingGroupMentionEvent) => void | Promise<void>) | null = null;
+
+export function registerGroupMentionHandler(
+  handler: (event: IncomingGroupMentionEvent) => void | Promise<void>
+) {
+  groupMentionHandler = handler;
+}
+
+export async function replyToGroupMessage(
+  groupJid: string,
+  text: string,
+  quotedMessage?: proto.IWebMessageInfo
+): Promise<{ success: boolean; error?: string }> {
+  if (!sock || currentStatus !== 'connected') {
+    return { success: false, error: 'WhatsApp não conectado.' };
+  }
+  try {
+    const sent = await sock.sendMessage(
+      groupJid,
+      { text },
+      quotedMessage ? { quoted: quotedMessage } : undefined
+    );
+    storeSentMessage(sent?.key?.id, sent?.message);
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Falha ao responder no grupo.' };
+  }
+}
+
 let sock: WASocket | null = null;
 let currentStatus: WhatsAppState = 'disconnected';
 let currentQrCodeDataUrl: string | null = null;
@@ -424,19 +464,100 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
     });
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify' || !incomingMessageHandler || !Array.isArray(messages)) return;
+      if (type !== 'notify' || !Array.isArray(messages)) return;
       for (const msg of messages) {
         try {
           const remoteJid = String(msg?.key?.remoteJid || '').trim();
           if (!remoteJid) continue;
           if (
             remoteJid === 'status@broadcast' ||
-            remoteJid.endsWith('@g.us') ||
             remoteJid.endsWith('@broadcast') ||
             remoteJid.endsWith('@newsletter')
           ) {
             continue;
           }
+
+          if (remoteJid.endsWith('@g.us')) {
+            if (!groupMentionHandler || msg?.key?.fromMe) continue;
+            const msgContent = msg?.message;
+            const contextInfo =
+              msgContent?.extendedTextMessage?.contextInfo ||
+              msgContent?.imageMessage?.contextInfo ||
+              msgContent?.videoMessage?.contextInfo;
+
+            const myPhoneDigits = String(connectedUserPhone || '').replace(/\D/g, '');
+            const myLidRaw = String((sock?.user as any)?.lid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+            const myMappedLid = myPhoneDigits ? resolvePhoneToLidDigits(myPhoneDigits) : null;
+            const myIds = new Set<string>(
+              [
+                ...getPhoneDigitsVariants(myPhoneDigits),
+                ...(myLidRaw ? [myLidRaw] : []),
+                ...(myMappedLid ? [myMappedLid] : [])
+              ].filter(Boolean)
+            );
+
+            const mentionedJids: string[] = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
+            const isMentioned = mentionedJids.some((m) => {
+              const d = String(m || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+              return d && myIds.has(d);
+            });
+
+            const quotedParticipant = String(contextInfo?.participant || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+            const isReplyToMe = Boolean(quotedParticipant && myIds.has(quotedParticipant));
+
+            if (!isMentioned && !isReplyToMe) continue;
+
+            const rawText = String(
+              msgContent?.conversation ||
+                msgContent?.extendedTextMessage?.text ||
+                msgContent?.imageMessage?.caption ||
+                msgContent?.videoMessage?.caption ||
+                ''
+            ).trim();
+            const cleanText = rawText.replace(/@\d{8,20}/g, '').trim();
+
+            let imageBase64: string | undefined;
+            let imageMimeType: string | undefined;
+
+            const directImg = msgContent?.imageMessage;
+            const quotedImg = contextInfo?.quotedMessage?.imageMessage;
+            if (directImg) {
+              const buf = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
+              if (buf && Buffer.isBuffer(buf)) {
+                imageBase64 = buf.toString('base64');
+                imageMimeType = directImg.mimetype || 'image/jpeg';
+              }
+            } else if (quotedImg && contextInfo?.stanzaId) {
+              const quotedFakeMsg: proto.IWebMessageInfo = {
+                key: {
+                  remoteJid,
+                  id: contextInfo.stanzaId,
+                  participant: contextInfo.participant
+                },
+                message: contextInfo.quotedMessage
+              };
+              const buf = await downloadMediaMessage(quotedFakeMsg, 'buffer', {}).catch(() => null);
+              if (buf && Buffer.isBuffer(buf)) {
+                imageBase64 = buf.toString('base64');
+                imageMimeType = quotedImg.mimetype || 'image/jpeg';
+              }
+            }
+
+            if (!cleanText && !imageBase64) continue;
+
+            await groupMentionHandler({
+              groupJid: remoteJid,
+              senderJid: String(msg?.key?.participant || remoteJid),
+              senderName: String(msg?.pushName || 'Dorameira').trim(),
+              text: cleanText || 'Qual dorama é esse da imagem?',
+              imageBase64,
+              imageMimeType,
+              rawMessage: msg
+            });
+            continue;
+          }
+
+          if (!incomingMessageHandler) continue;
 
           const remoteJidAlt = String((msg?.key as any)?.remoteJidAlt || '').trim();
           let phoneDigits = '';
