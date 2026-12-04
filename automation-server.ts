@@ -43,6 +43,11 @@ import {
   getClientPromoQueue,
   sendSingleClientPromo
 } from './server/whatsappChargeScheduler.ts';
+import {
+  initWhatsAppLeadListener,
+  runLeadAutomationCycle,
+  getLeadsNotPurchasedList
+} from './server/whatsappLeadManager.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const MOTOR_TOKEN = String(
@@ -500,6 +505,26 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  if (method === 'GET' && path === '/api/whatsapp/leads') {
+    try {
+      const leads = await getLeadsNotPurchasedList();
+      sendJson(res, 200, { success: true, leads });
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao carregar leads' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/leads/trigger') {
+    try {
+      const result = await runLeadAutomationCycle();
+      sendJson(res, 200, { success: true, ...result });
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao executar ciclo de leads' });
+    }
+    return;
+  }
+
   if (method === 'POST' && path === '/api/whatsapp/viki-check-subscription') {
     try {
       const data = await readJsonBody(req);
@@ -580,11 +605,15 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log('Endpoints: /api/viki-tv-automation, /api/viki-password-automation e /api/whatsapp/*');
   console.log(MOTOR_TOKEN ? 'Auth: Bearer token ativo.' : 'Auth: sem token local configurado.');
 
-  // Tenta restaurar sessão prévia do WhatsApp se existir credenciais salvas
+  // Registra listener de leads recebidos e inicia ciclos em segundo plano
+  initWhatsAppLeadListener();
   void connectWhatsApp();
 
-  // Inicia o agendador de cobranças em segundo plano no servidor
+  // Inicia o agendador de cobranças e o ciclo periódico de leads (a cada 15 min)
   startDailyChargeScheduler();
+  setInterval(() => {
+    void runLeadAutomationCycle();
+  }, 15 * 60 * 1000);
 });
 
 process.on('unhandledRejection', (reason) => {

@@ -281,7 +281,7 @@ const colorMap: Record<string, Record<string, string>> = {
 };
 
 export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clients, onClientUpdated }) => {
-  const [activeTab, setActiveTab] = useState<'queue' | 'promotional' | 'connection' | 'rules' | 'test' | 'logs' | 'config'>('queue');
+  const [activeTab, setActiveTab] = useState<'queue' | 'promotional' | 'leads' | 'connection' | 'rules' | 'test' | 'logs' | 'config'>('queue');
   const [stageFilter, setStageFilter] = useState<'all' | 'due' | 'reminder' | 'followup'>('all');
   const [onlyPending, setOnlyPending] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -313,6 +313,60 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
 
   // Estado da campanha de reativação / promocionais
   const [reactivationStatus, setReactivationStatus] = useState<{ sentToday: number; dailyLimit?: number; lastRunAt?: string } | null>(null);
+
+  // Leads - Não Compraram
+  const [leadsList, setLeadsList] = useState<Array<{
+    id: string;
+    phoneNumber: string;
+    jid: string;
+    name: string;
+    stage: 'lead-1' | 'lead-2' | 'waiting_delete' | 'chat_deleted' | 'converted';
+    firstMessageAt: string;
+    lastIncomingAt: string;
+    lastMessageText?: string;
+    step1DueAt: string;
+    step1SentAt?: string | null;
+    step2DueAt?: string | null;
+    step2SentAt?: string | null;
+    deleteDueAt?: string | null;
+    chatDeletedAt?: string | null;
+    repliedAfterFollowup?: boolean;
+    isProtectedAcompanhar?: boolean;
+  }>>([]);
+  const [leadsLoading, setLeadsLoading] = useState(false);
+  const [leadStageFilter, setLeadStageFilter] = useState<'all' | 'lead-1' | 'lead-2' | 'waiting_delete' | 'chat_deleted' | 'acompanhar'>('all');
+  const [leadSearch, setLeadSearch] = useState('');
+
+  const fetchLeadsList = useCallback(async () => {
+    setLeadsLoading(true);
+    try {
+      const res = await fetch(getApiUrl('/api/whatsapp/leads'));
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.leads)) {
+        setLeadsList(data.leads);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLeadsLoading(false);
+    }
+  }, []);
+
+  const handleTriggerLeadsCycle = async () => {
+    setLeadsLoading(true);
+    try {
+      const res = await fetch(getApiUrl('/api/whatsapp/leads/trigger'), { method: 'POST' });
+      const data = await res.json();
+      if (data?.success) {
+        alert(`✅ Verificação de leads concluída! Msg 1 (lead-1→2): ${data.step1Sent || 0} | Msg 2: ${data.step2Sent || 0} | Apagadas: ${data.deleted || 0}`);
+      }
+      await fetchLeadsList();
+    } catch (e: any) {
+      alert('Erro ao executar ciclo de leads: ' + e?.message);
+    } finally {
+      setLeadsLoading(false);
+    }
+  };
   const [reactivationLoading, setReactivationLoading] = useState(false);
   const [reactivationResult, setReactivationResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [reactivationQueue, setReactivationQueue] = useState<ReactivationQueueItem[]>([]);
@@ -798,6 +852,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
     void fetchReactivationQueue();
     void fetchClientPromoStatus();
     void fetchClientPromoQueue();
+    void fetchLeadsList();
 
     const pollMs = serverStatus.state === 'connecting' || serverStatus.state === 'qr_ready' ? 4000 : 12000;
     const interval = setInterval(() => {
@@ -807,13 +862,16 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
         void fetchReactivationStatus();
         void fetchClientPromoStatus();
       }
+      if (activeTab === 'leads') {
+        void fetchLeadsList();
+      }
       if (serverStatus.state === 'connecting' || serverStatus.state === 'qr_ready') {
         void fetchQrCode();
       }
     }, pollMs);
 
     return () => clearInterval(interval);
-  }, [fetchStatus, fetchQueue, fetchLogs, serverStatus.state, activeTab, fetchQrCode, fetchReactivationStatus, fetchReactivationQueue, fetchClientPromoStatus, fetchClientPromoQueue]);
+  }, [fetchStatus, fetchQueue, fetchLogs, serverStatus.state, activeTab, fetchQrCode, fetchReactivationStatus, fetchReactivationQueue, fetchClientPromoStatus, fetchClientPromoQueue, fetchLeadsList]);
 
   const handleConnect = async () => {
     try {
@@ -1315,6 +1373,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
           {[
             { id: 'queue', label: `📋 Fila (${summary.pending})` },
             { id: 'promotional', label: `🎁 Promocionais (${reactivationSummary.pending})` },
+            { id: 'leads', label: `🎯 Leads - Não Compraram (${leadsList.length})` },
             { id: 'connection', label: serverStatus.state === 'connected' ? '✅ WhatsApp' : '📱 Conectar' },
             { id: 'rules', label: '📏 Regras' },
             { id: 'test', label: '🧪 Testar' },
@@ -1345,6 +1404,205 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
           </button>
         </div>
       </div>
+
+      {/* ══════════════════════════════════════════
+          ABA: LEADS - NÃO COMPRARAM
+      ══════════════════════════════════════════ */}
+      {activeTab === 'leads' && (() => {
+        const filteredLeads = leadsList.filter((l) => {
+          if (leadStageFilter === 'acompanhar' && !l.isProtectedAcompanhar) return false;
+          if (leadStageFilter !== 'all' && leadStageFilter !== 'acompanhar' && l.stage !== leadStageFilter) return false;
+          if (leadSearch.trim()) {
+            const q = leadSearch.trim().toLowerCase();
+            return (l.name || '').toLowerCase().includes(q) || (l.phoneNumber || '').toLowerCase().includes(q);
+          }
+          return true;
+        });
+
+        const countLead1 = leadsList.filter((l) => l.stage === 'lead-1').length;
+        const countLead2 = leadsList.filter((l) => l.stage === 'lead-2').length;
+        const countWaitingDelete = leadsList.filter((l) => l.stage === 'waiting_delete').length;
+        const countDeleted = leadsList.filter((l) => l.stage === 'chat_deleted').length;
+        const countProtected = leadsList.filter((l) => l.isProtectedAcompanhar).length;
+
+        return (
+          <div className="space-y-6">
+            <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-indigo-100 dark:border-slate-800 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-base font-black text-gray-800 dark:text-white flex items-center gap-2">
+                    🎯 Leads - Não Compraram
+                  </h3>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Números que enviaram mensagem e não estão cadastrados (nem ativos nem excluídos). Etiqueta <b>lead-1</b> → 2 dias úteis → Msg 1 + <b>lead-2</b> → 2 dias úteis → Msg 2 → 2 dias → exclusão (respeitando <b>Acompanhar</b>).
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={fetchLeadsList}
+                    disabled={leadsLoading}
+                    className="px-3 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 text-xs font-black uppercase text-gray-700 dark:text-gray-200 flex items-center gap-1.5"
+                  >
+                    <RefreshCw size={14} className={leadsLoading ? 'animate-spin' : ''} /> Atualizar
+                  </button>
+                  <button
+                    onClick={handleTriggerLeadsCycle}
+                    disabled={leadsLoading || serverStatus.state !== 'connected'}
+                    className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-black uppercase flex items-center gap-1.5"
+                  >
+                    <Send size={14} /> Executar Verificação Agora
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div className="p-3 rounded-2xl bg-indigo-50/70 dark:bg-slate-800 border border-indigo-100 dark:border-slate-700">
+                  <div className="text-[10px] font-black uppercase text-indigo-500">lead-1</div>
+                  <div className="text-xl font-black text-indigo-700 dark:text-indigo-300">{countLead1}</div>
+                </div>
+                <div className="p-3 rounded-2xl bg-purple-50/70 dark:bg-slate-800 border border-purple-100 dark:border-slate-700">
+                  <div className="text-[10px] font-black uppercase text-purple-500">lead-2</div>
+                  <div className="text-xl font-black text-purple-700 dark:text-purple-300">{countLead2}</div>
+                </div>
+                <div className="p-3 rounded-2xl bg-amber-50/70 dark:bg-slate-800 border border-amber-100 dark:border-slate-700">
+                  <div className="text-[10px] font-black uppercase text-amber-600">Aguardando Exclusão</div>
+                  <div className="text-xl font-black text-amber-700 dark:text-amber-300">{countWaitingDelete}</div>
+                </div>
+                <div className="p-3 rounded-2xl bg-emerald-50/70 dark:bg-slate-800 border border-emerald-100 dark:border-slate-700">
+                  <div className="text-[10px] font-black uppercase text-emerald-600">Protegidos (Acompanhar)</div>
+                  <div className="text-xl font-black text-emerald-700 dark:text-emerald-300">{countProtected}</div>
+                </div>
+                <div className="p-3 rounded-2xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700">
+                  <div className="text-[10px] font-black uppercase text-gray-500">Conversas Apagadas</div>
+                  <div className="text-xl font-black text-gray-700 dark:text-gray-300">{countDeleted}</div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { id: 'all', label: `Todos (${leadsList.length})` },
+                    { id: 'lead-1', label: `lead-1 (${countLead1})` },
+                    { id: 'lead-2', label: `lead-2 (${countLead2})` },
+                    { id: 'waiting_delete', label: `Aguardando exclusão (${countWaitingDelete})` },
+                    { id: 'acompanhar', label: `Acompanhar (${countProtected})` },
+                    { id: 'chat_deleted', label: `Apagadas (${countDeleted})` }
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      onClick={() => setLeadStageFilter(f.id as any)}
+                      className={`px-3 py-1.5 rounded-xl text-[11px] font-black uppercase transition-all ${
+                        leadStageFilter === f.id
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-gray-300'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={leadSearch}
+                  onChange={(e) => setLeadSearch(e.target.value)}
+                  placeholder="Buscar nome ou telefone..."
+                  className="px-3 py-1.5 rounded-xl border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold outline-none w-full sm:w-64"
+                />
+              </div>
+
+              <div className="space-y-2.5 pt-2">
+                {filteredLeads.length === 0 ? (
+                  <div className="text-center py-10 text-xs font-bold text-gray-400">
+                    Nenhum lead encontrado neste filtro.
+                  </div>
+                ) : (
+                  filteredLeads.map((lead) => {
+                    const nextActionIso =
+                      lead.stage === 'lead-1'
+                        ? lead.step1DueAt
+                        : lead.stage === 'lead-2'
+                          ? lead.step2DueAt
+                          : lead.stage === 'waiting_delete'
+                            ? lead.deleteDueAt
+                            : null;
+                    const nextActionLabel =
+                      lead.stage === 'lead-1'
+                        ? 'Envio Msg 1 (lead-1 → lead-2)'
+                        : lead.stage === 'lead-2'
+                          ? 'Envio Msg 2 (despedida)'
+                          : lead.stage === 'waiting_delete'
+                            ? 'Exclusão automática'
+                            : null;
+
+                    return (
+                      <div
+                        key={lead.id}
+                        className="p-4 rounded-2xl bg-gray-50/80 dark:bg-slate-800/70 border border-gray-200 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-black text-sm text-gray-800 dark:text-white">{lead.name}</span>
+                            <span className="text-xs font-bold text-indigo-600 dark:text-indigo-300">+{lead.phoneNumber}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-lg text-[10px] font-black uppercase ${
+                                lead.stage === 'lead-1'
+                                  ? 'bg-indigo-100 text-indigo-700'
+                                  : lead.stage === 'lead-2'
+                                    ? 'bg-purple-100 text-purple-700'
+                                    : lead.stage === 'waiting_delete'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-gray-200 text-gray-700'
+                              }`}
+                            >
+                              {lead.stage === 'waiting_delete'
+                                ? 'Aguardando exclusão'
+                                : lead.stage === 'chat_deleted'
+                                  ? 'Conversa apagada'
+                                  : lead.stage}
+                            </span>
+                            {lead.isProtectedAcompanhar && (
+                              <span className="px-2 py-0.5 rounded-lg text-[10px] font-black uppercase bg-emerald-100 text-emerald-800">
+                                🛡️ Acompanhar (Protegido)
+                              </span>
+                            )}
+                            {lead.repliedAfterFollowup && (
+                              <span className="px-2 py-0.5 rounded-lg text-[10px] font-black uppercase bg-blue-100 text-blue-800">
+                                💬 Respondeu ao follow-up
+                              </span>
+                            )}
+                          </div>
+                          {lead.lastMessageText && (
+                            <p className="text-xs text-gray-500 italic line-clamp-1">“{lead.lastMessageText}”</p>
+                          )}
+                          <div className="flex flex-wrap gap-3 text-[11px] text-gray-500 font-semibold">
+                            <span>1ª msg: {new Date(lead.firstMessageAt).toLocaleString('pt-BR')}</span>
+                            {nextActionIso && nextActionLabel && !lead.isProtectedAcompanhar && !lead.repliedAfterFollowup && (
+                              <span className="text-indigo-600 dark:text-indigo-300">
+                                ⏱️ {nextActionLabel}: {new Date(nextActionIso).toLocaleString('pt-BR')}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/^\d{10,15}$/.test(lead.phoneNumber) && (
+                          <a
+                            href={`https://wa.me/${lead.phoneNumber}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-black uppercase flex items-center gap-1.5 self-start sm:self-center shrink-0"
+                          >
+                            <ExternalLink size={13} /> Abrir WhatsApp
+                          </a>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* ══════════════════════════════════════════
           ABA: PROMOCIONAIS (EX-CLIENTES & CLIENTES ATIVOS)
