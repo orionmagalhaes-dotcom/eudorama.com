@@ -48,6 +48,7 @@ import {
   runLeadAutomationCycle,
   getLeadsNotPurchasedList
 } from './server/whatsappLeadManager.ts';
+import { initWhatsAppGroupAi } from './server/whatsappGroupAi.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const MOTOR_TOKEN = String(
@@ -605,8 +606,9 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log('Endpoints: /api/viki-tv-automation, /api/viki-password-automation e /api/whatsapp/*');
   console.log(MOTOR_TOKEN ? 'Auth: Bearer token ativo.' : 'Auth: sem token local configurado.');
 
-  // Registra listener de leads recebidos e inicia ciclos em segundo plano
+  // Registra listeners de leads e IA de grupos e inicia conexão WhatsApp
   initWhatsAppLeadListener();
+  initWhatsAppGroupAi();
   void connectWhatsApp();
 
   // Inicia o agendador de cobranças e a verificação diária de leads (1x por dia após 15h Brasília)
