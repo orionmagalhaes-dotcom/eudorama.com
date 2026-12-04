@@ -9,6 +9,7 @@ import {
   getWhatsAppStatus,
   hasChatOrMessageLabel,
   registerIncomingMessageHandler,
+  replyToGroupMessage,
   sendWhatsAppTextMessage,
   type IncomingWhatsAppMessageEvent
 } from './whatsappService.ts';
@@ -24,6 +25,24 @@ const SUPABASE_ANON_KEY =
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const LEADS_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-leads.json');
+
+export const LEAD_WELCOME_MESSAGE = `Olá! 😊 Seja bem-vinda ao atendimento oficial da página *@euu.dorama*.
+
+Aqui você encontra seus Doramas favoritos pelo menor preço, suporte rápido e acesso imediato pelos *aplicativos oficiais* para assistir no *celular, computador ou na Smart TV!*
+
+📌 *Valores MENSAIS:*
+
+• Viki Pass Plus – R$ 24,90
+• IQIYI - R$19,90
+• WeTV – R$ 16,90
+• Kocowa+ - R$16,90
+• DramaBox – R$ 16,90
+• Youku - R$ 16,90
+
+*Somos 100% transparentes e confiáveis!* Você mesma pode entrar no nosso grupo de clientes reais e falar com elas sobre nós, fique a vontade, tá?!
+ https://chat.whatsapp.com/DFCRphd2bqW8ofiHL3xU4t?mode=gi_t
+
+Fique a vontade também para tirar qualquer dúvida! 🫰🏻`;
 
 export const LEAD_STEP1_MESSAGE = `Olá! Tudo bem?☺️
 
@@ -217,8 +236,14 @@ async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent):
     };
     leadsMap.set(record.id, record);
     saveLeadsToFile();
+
+    const welcomeRes = await replyToGroupMessage(event.jid, LEAD_WELCOME_MESSAGE);
+    if (!welcomeRes.success && /^\d{10,15}$/.test(record.phoneNumber)) {
+      await sendWhatsAppTextMessage(record.phoneNumber, LEAD_WELCOME_MESSAGE);
+    }
+
     await applyChatLabelByName(event.jid, 'lead-1');
-    console.log(`[Leads] 🆕 Novo lead detectado: ${record.name} (${record.phoneNumber}) → etiqueta "lead-1".`);
+    console.log(`[Leads] 🆕 Novo lead detectado: ${record.name} (${record.phoneNumber}) → boas-vindas enviada e etiqueta "lead-1" aplicada.`);
     return;
   }
 
