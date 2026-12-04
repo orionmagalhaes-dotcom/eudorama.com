@@ -266,6 +266,23 @@ export async function removeChatLabelByName(jid: string, labelName: string) {
   }
 }
 
+export async function applyMessageLabelByName(jid: string, messageId: string, labelName: string) {
+  if (!sock || currentStatus !== 'connected' || !jid || !messageId || !labelName) return;
+  try {
+    const labelId = await ensureLabelExists(labelName, 5);
+    if (!labelId) return;
+    await sock.addMessageLabel(jid, messageId, labelId);
+    const key = `${jid}::${labelId}`;
+    const set = chatLabelAssociations.get(key) || new Set<string>();
+    set.add(messageId);
+    chatLabelAssociations.set(key, set);
+    saveChatLabelsToFile();
+    console.log(`[WhatsApp Server] 🏷️ Etiqueta "${labelName}" (ID: ${labelId}) aplicada na mensagem ${messageId} (${jid})`);
+  } catch (err: any) {
+    console.warn(`[WhatsApp Server] Falha ao aplicar etiqueta "${labelName}" na mensagem ${messageId}:`, err?.message || err);
+  }
+}
+
 export type IncomingWhatsAppMessageEvent = {
   jid: string;
   phoneDigits: string;
@@ -275,6 +292,9 @@ export type IncomingWhatsAppMessageEvent = {
   timestampMs: number;
   imageBase64?: string;
   imageMimeType?: string;
+  documentBase64?: string;
+  documentMimeType?: string;
+  documentFileName?: string;
   rawMessage?: proto.IWebMessageInfo;
 };
 
@@ -584,11 +604,15 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
           }
 
           const msgContent = msg?.message;
+          const docMsg =
+            msgContent?.documentMessage ||
+            msgContent?.documentWithCaptionMessage?.message?.documentMessage;
           const text = String(
             msgContent?.conversation ||
               msgContent?.extendedTextMessage?.text ||
               msgContent?.imageMessage?.caption ||
               msgContent?.videoMessage?.caption ||
+              docMsg?.caption ||
               ''
           ).trim();
 
@@ -599,6 +623,25 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
             if (buf && Buffer.isBuffer(buf)) {
               imageBase64 = buf.toString('base64');
               imageMimeType = msgContent.imageMessage.mimetype || 'image/jpeg';
+            }
+          }
+
+          let documentBase64: string | undefined;
+          let documentMimeType: string | undefined;
+          let documentFileName: string | undefined;
+          if (!msg?.key?.fromMe && docMsg) {
+            const mime = String(docMsg.mimetype || '').toLowerCase();
+            const fileName = String(docMsg.fileName || '');
+            if (mime.includes('pdf') || /\.pdf$/i.test(fileName)) {
+              const targetMsg = msgContent?.documentWithCaptionMessage?.message
+                ? ({ ...msg, message: msgContent.documentWithCaptionMessage.message } as proto.IWebMessageInfo)
+                : msg;
+              const buf = await downloadMediaMessage(targetMsg, 'buffer', {}).catch(() => null);
+              if (buf && Buffer.isBuffer(buf)) {
+                documentBase64 = buf.toString('base64');
+                documentMimeType = 'application/pdf';
+                documentFileName = fileName || 'comprovante.pdf';
+              }
             }
           }
 
@@ -614,6 +657,9 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
             timestampMs,
             imageBase64,
             imageMimeType,
+            documentBase64,
+            documentMimeType,
+            documentFileName,
             rawMessage: msg
           };
 
