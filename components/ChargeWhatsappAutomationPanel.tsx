@@ -1565,18 +1565,13 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                                 🛡️ Acompanhar (Protegido)
                               </span>
                             )}
-                            {lead.repliedAfterFollowup && (
-                              <span className="px-2 py-0.5 rounded-lg text-[10px] font-black uppercase bg-blue-100 text-blue-800">
-                                💬 Respondeu ao follow-up
-                              </span>
-                            )}
                           </div>
                           {lead.lastMessageText && (
                             <p className="text-xs text-gray-500 italic line-clamp-1">“{lead.lastMessageText}”</p>
                           )}
                           <div className="flex flex-wrap gap-3 text-[11px] text-gray-500 font-semibold">
                             <span>1ª msg: {new Date(lead.firstMessageAt).toLocaleString('pt-BR')}</span>
-                            {nextActionIso && nextActionLabel && !lead.isProtectedAcompanhar && !lead.repliedAfterFollowup && (
+                            {nextActionIso && nextActionLabel && !lead.isProtectedAcompanhar && (
                               <span className="text-indigo-600 dark:text-indigo-300">
                                 ⏱️ {nextActionLabel}: {new Date(nextActionIso).toLocaleString('pt-BR')}
                               </span>
