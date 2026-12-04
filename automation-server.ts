@@ -609,11 +609,19 @@ server.listen(PORT, '0.0.0.0', () => {
   initWhatsAppLeadListener();
   void connectWhatsApp();
 
-  // Inicia o agendador de cobranças e o ciclo periódico de leads (a cada 15 min)
+  // Inicia o agendador de cobranças e a verificação diária de leads (1x por dia após 15h Brasília)
   startDailyChargeScheduler();
-  setInterval(() => {
-    void runLeadAutomationCycle();
-  }, 15 * 60 * 1000);
+  let lastLeadCycleDay = '';
+  const checkDailyLeadCycle = () => {
+    const brasilia = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    const dayKey = brasilia.toISOString().slice(0, 10);
+    const hour = brasilia.getUTCHours();
+    if (hour >= 15 && lastLeadCycleDay !== dayKey) {
+      lastLeadCycleDay = dayKey;
+      void runLeadAutomationCycle();
+    }
+  };
+  setInterval(checkDailyLeadCycle, 60 * 60 * 1000);
 });
 
 process.on('unhandledRejection', (reason) => {
