@@ -102,6 +102,32 @@ function getPhoneDigitsVariants(phoneOrJid: string): string[] {
   return Array.from(variants);
 }
 
+function resolveLidToPhoneDigits(lidDigits: string): string | null {
+  if (!lidDigits) return null;
+  try {
+    const revPath = path.join(AUTH_DIR, `lid-mapping-${lidDigits}_reverse.json`);
+    if (!fs.existsSync(revPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(revPath, 'utf-8'));
+    const digits = String(raw || '').replace(/\D/g, '');
+    return digits.length >= 8 ? digits : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolvePhoneToLidDigits(pnDigits: string): string | null {
+  if (!pnDigits) return null;
+  try {
+    const fwdPath = path.join(AUTH_DIR, `lid-mapping-${pnDigits}.json`);
+    if (!fs.existsSync(fwdPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(fwdPath, 'utf-8'));
+    const digits = String(raw || '').replace(/\D/g, '');
+    return digits.length >= 8 ? digits : null;
+  } catch {
+    return null;
+  }
+}
+
 export function hasChatOrMessageLabel(phoneOrJid: string, labelName: string): boolean {
   const targetNorm = normalizeLabelName(labelName);
   if (!targetNorm) return false;
@@ -116,6 +142,17 @@ export function hasChatOrMessageLabel(phoneOrJid: string, labelName: string): bo
 
   const inputStr = String(phoneOrJid || '').trim();
   const phoneVariants = getPhoneDigitsVariants(inputStr);
+  const allMatchDigits = new Set<string>(phoneVariants);
+  if (inputStr.endsWith('@lid')) {
+    const lidDigits = inputStr.split('@')[0].split(':')[0].replace(/\D/g, '');
+    const resolvedPn = resolveLidToPhoneDigits(lidDigits);
+    if (resolvedPn) getPhoneDigitsVariants(resolvedPn).forEach((v) => allMatchDigits.add(v));
+  } else {
+    for (const pv of phoneVariants) {
+      const mappedLid = resolvePhoneToLidDigits(pv);
+      if (mappedLid) allMatchDigits.add(mappedLid);
+    }
+  }
 
   for (const [assocKey, targets] of chatLabelAssociations.entries()) {
     if (targets.size === 0) continue;
@@ -127,7 +164,15 @@ export function hasChatOrMessageLabel(phoneOrJid: string, labelName: string): bo
 
     if (inputStr && chatId === inputStr) return true;
     const chatDigits = chatId.split('@')[0].split(':')[0].replace(/\D/g, '');
-    if (chatDigits && phoneVariants.includes(chatDigits)) return true;
+    if (chatDigits && allMatchDigits.has(chatDigits)) return true;
+
+    if (chatId.endsWith('@lid') && chatDigits) {
+      const resolvedPn = resolveLidToPhoneDigits(chatDigits);
+      if (resolvedPn) {
+        const resolvedVariants = getPhoneDigitsVariants(resolvedPn);
+        if (resolvedVariants.some((v) => allMatchDigits.has(v))) return true;
+      }
+    }
   }
   return false;
 }
