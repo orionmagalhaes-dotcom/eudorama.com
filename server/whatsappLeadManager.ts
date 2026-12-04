@@ -1,0 +1,377 @@
+import { createClient } from '@supabase/supabase-js';
+import path from 'path';
+import fs from 'fs';
+import {
+  applyChatLabelByName,
+  removeChatLabelByName,
+  deleteWhatsAppChat,
+  getPhoneDigitsVariants,
+  getWhatsAppStatus,
+  hasChatOrMessageLabel,
+  registerIncomingMessageHandler,
+  sendWhatsAppTextMessage,
+  type IncomingWhatsAppMessageEvent
+} from './whatsappService.ts';
+
+const SUPABASE_URL =
+  process.env.SUPABASE_URL ||
+  process.env.VITE_SUPABASE_URL ||
+  'https://mhiormzpctfoyjbrmxfz.supabase.co';
+const SUPABASE_ANON_KEY =
+  process.env.SUPABASE_ANON_KEY ||
+  process.env.VITE_SUPABASE_ANON_KEY ||
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1oaW9ybXpwY3Rmb3lqYnJteGZ6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjU4NTkwNjUsImV4cCI6MjA4MTQzNTA2NX0.y5rfFm0XHsieEZ2fCDH6tq5sZI7mqo8V_tYbbkKWroQ';
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const LEADS_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-leads.json');
+
+export const LEAD_STEP1_MESSAGE = `Olá! Tudo bem?☺️
+
+Vi que minha mensagem anterior ficou sem retorno, e tudo bem, às vezes a correria do dia atrapalha mesmo.
+
+Se quiser retomar ou tiver qualquer dúvida é só avisar. 📲💗`;
+
+export const LEAD_STEP2_MESSAGE = `💬 Oi, tudo bem?
+Como não tive retorno das últimas mensagens, irei parar de enviar mensagens para não incomodar você, tudo bem?
+
+Se você ainda precisar de algo ou quiser assinar algum dos aplicativos depois, é só salvar meu número e me chamar quando quiser. Estarei sempre à disposição 😊✨
+
+Muito obrigado pela atenção! 💛`;
+
+export type LeadStage = 'lead-1' | 'lead-2' | 'waiting_delete' | 'chat_deleted' | 'converted';
+
+export type WhatsAppLeadRecord = {
+  id: string;
+  phoneNumber: string;
+  jid: string;
+  name: string;
+  stage: LeadStage;
+  firstMessageAt: string;
+  lastIncomingAt: string;
+  lastOutgoingAt?: string | null;
+  lastMessageText?: string;
+  step1DueAt: string;
+  step1SentAt?: string | null;
+  step2DueAt?: string | null;
+  step2SentAt?: string | null;
+  deleteDueAt?: string | null;
+  chatDeletedAt?: string | null;
+  repliedAfterFollowup?: boolean;
+  updatedAt: string;
+};
+
+let leadsMap = new Map<string, WhatsAppLeadRecord>();
+let leadsLoaded = false;
+let leadCycleRunning = false;
+
+let cachedClientPhoneSet: { variants: Set<string>; fetchedAt: number } | null = null;
+const CLIENT_PHONE_CACHE_MS = 60 * 1000;
+
+function loadLeadsFromFile() {
+  if (leadsLoaded) return;
+  leadsLoaded = true;
+  try {
+    if (!fs.existsSync(LEADS_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(LEADS_FILE, 'utf-8'));
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (item?.id) leadsMap.set(String(item.id), item);
+      }
+    }
+  } catch {}
+}
+
+function saveLeadsToFile() {
+  try {
+    const dir = path.dirname(LEADS_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${LEADS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(Array.from(leadsMap.values()), null, 2), 'utf-8');
+    fs.renameSync(tmp, LEADS_FILE);
+  } catch (err: any) {
+    console.warn('[Leads] Erro ao salvar arquivo de leads:', err?.message || err);
+  }
+}
+
+/**
+ * Adds N business days (Mon-Fri) in Brasília timezone (UTC-3), preserving time of day.
+ */
+export function addBusinessDaysBrasilia(baseDate: Date, businessDays: number): Date {
+  const brasiliaOffsetMs = -3 * 60 * 60 * 1000;
+  const shifted = new Date(baseDate.getTime() + brasiliaOffsetMs);
+  let remaining = businessDays;
+  while (remaining > 0) {
+    shifted.setUTCDate(shifted.getUTCDate() + 1);
+    const dow = shifted.getUTCDay(); // 0 = Sun, 6 = Sat
+    if (dow !== 0 && dow !== 6) {
+      remaining--;
+    }
+  }
+  return new Date(shifted.getTime() - brasiliaOffsetMs);
+}
+
+function addCalendarDays(baseDate: Date, days: number): Date {
+  return new Date(baseDate.getTime() + days * 24 * 60 * 60 * 1000);
+}
+
+function normalizeLeadPhone(phoneDigits: string, jid: string): string {
+  const clean = String(phoneDigits || '').replace(/\D/g, '');
+  if (clean.length >= 10) {
+    return clean.startsWith('55') ? clean : `55${clean}`;
+  }
+  return jid;
+}
+
+async function getAllClientPhoneVariants(forceRefresh = false): Promise<Set<string>> {
+  if (!forceRefresh && cachedClientPhoneSet && Date.now() - cachedClientPhoneSet.fetchedAt < CLIENT_PHONE_CACHE_MS) {
+    return cachedClientPhoneSet.variants;
+  }
+
+  const variants = new Set<string>();
+  const { data, error } = await supabase.from('clients').select('phone_number');
+  if (!error && Array.isArray(data)) {
+    for (const row of data) {
+      const phone = String((row as any)?.phone_number || '').trim();
+      if (!phone) continue;
+      getPhoneDigitsVariants(phone).forEach((v) => variants.add(v));
+    }
+    cachedClientPhoneSet = { variants, fetchedAt: Date.now() };
+  }
+  return cachedClientPhoneSet?.variants || variants;
+}
+
+function isKnownClientPhone(phoneDigits: string, clientVariants: Set<string>): boolean {
+  if (!phoneDigits) return false;
+  return getPhoneDigitsVariants(phoneDigits).some((v) => clientVariants.has(v));
+}
+
+function findLeadByEvent(phoneDigits: string, jid: string): WhatsAppLeadRecord | null {
+  const leadId = normalizeLeadPhone(phoneDigits, jid);
+  if (leadsMap.has(leadId)) return leadsMap.get(leadId)!;
+  if (leadsMap.has(jid)) return leadsMap.get(jid)!;
+  if (phoneDigits) {
+    const variants = new Set(getPhoneDigitsVariants(phoneDigits));
+    for (const lead of leadsMap.values()) {
+      if (lead.jid === jid) return lead;
+      if (lead.phoneNumber && getPhoneDigitsVariants(lead.phoneNumber).some((v) => variants.has(v))) {
+        return lead;
+      }
+    }
+  }
+  return null;
+}
+
+async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent): Promise<void> {
+  loadLeadsFromFile();
+  const clientVariants = await getAllClientPhoneVariants();
+  const knownClient = isKnownClientPhone(event.phoneDigits, clientVariants);
+  const existingLead = findLeadByEvent(event.phoneDigits, event.jid);
+
+  if (knownClient) {
+    if (existingLead && existingLead.stage !== 'converted') {
+      existingLead.stage = 'converted';
+      existingLead.updatedAt = new Date().toISOString();
+      leadsMap.set(existingLead.id, existingLead);
+      saveLeadsToFile();
+    }
+    return;
+  }
+
+  const now = new Date(event.timestampMs || Date.now());
+  const nowIso = now.toISOString();
+
+  if (event.fromMe) {
+    if (existingLead) {
+      existingLead.lastOutgoingAt = nowIso;
+      if (existingLead.stage === 'lead-1' && !existingLead.step1SentAt) {
+        existingLead.step1DueAt = addBusinessDaysBrasilia(now, 2).toISOString();
+      }
+      existingLead.updatedAt = nowIso;
+      leadsMap.set(existingLead.id, existingLead);
+      saveLeadsToFile();
+    }
+    return;
+  }
+
+  // Incoming message (!fromMe) from a number NOT in active or deleted clients
+  if (!existingLead) {
+    const leadId = normalizeLeadPhone(event.phoneDigits, event.jid);
+    const record: WhatsAppLeadRecord = {
+      id: leadId,
+      phoneNumber: event.phoneDigits || leadId,
+      jid: event.jid,
+      name: event.pushName || event.phoneDigits || 'Lead WhatsApp',
+      stage: 'lead-1',
+      firstMessageAt: nowIso,
+      lastIncomingAt: nowIso,
+      lastOutgoingAt: null,
+      lastMessageText: event.text ? event.text.slice(0, 160) : '',
+      step1DueAt: addBusinessDaysBrasilia(now, 2).toISOString(),
+      step1SentAt: null,
+      step2DueAt: null,
+      step2SentAt: null,
+      deleteDueAt: null,
+      chatDeletedAt: null,
+      repliedAfterFollowup: false,
+      updatedAt: nowIso
+    };
+    leadsMap.set(record.id, record);
+    saveLeadsToFile();
+    await applyChatLabelByName(event.jid, 'lead-1');
+    console.log(`[Leads] 🆕 Novo lead detectado: ${record.name} (${record.phoneNumber}) → etiqueta "lead-1".`);
+    return;
+  }
+
+  existingLead.lastIncomingAt = nowIso;
+  if (event.pushName && (!existingLead.name || existingLead.name === 'Lead WhatsApp' || /^\d+$/.test(existingLead.name))) {
+    existingLead.name = event.pushName;
+  }
+  if (event.phoneDigits && (!existingLead.phoneNumber || existingLead.phoneNumber.includes('@lid'))) {
+    existingLead.phoneNumber = event.phoneDigits;
+  }
+  if (event.text) {
+    existingLead.lastMessageText = event.text.slice(0, 160);
+  }
+  if (existingLead.stage === 'lead-1') {
+    existingLead.step1DueAt = addBusinessDaysBrasilia(now, 2).toISOString();
+  } else if (existingLead.stage === 'lead-2' || existingLead.stage === 'waiting_delete') {
+    existingLead.repliedAfterFollowup = true;
+  }
+  existingLead.updatedAt = nowIso;
+  leadsMap.set(existingLead.id, existingLead);
+  saveLeadsToFile();
+}
+
+export function initWhatsAppLeadListener() {
+  loadLeadsFromFile();
+  registerIncomingMessageHandler(handleIncomingWhatsAppEvent);
+}
+
+export async function runLeadAutomationCycle(): Promise<{
+  checked: number;
+  step1Sent: number;
+  step2Sent: number;
+  deleted: number;
+  converted: number;
+}> {
+  loadLeadsFromFile();
+  if (leadCycleRunning) {
+    return { checked: 0, step1Sent: 0, step2Sent: 0, deleted: 0, converted: 0 };
+  }
+  if (getWhatsAppStatus().state !== 'connected') {
+    return { checked: 0, step1Sent: 0, step2Sent: 0, deleted: 0, converted: 0 };
+  }
+
+  leadCycleRunning = true;
+  let checked = 0;
+  let step1Sent = 0;
+  let step2Sent = 0;
+  let deleted = 0;
+  let converted = 0;
+
+  try {
+    const clientVariants = await getAllClientPhoneVariants(true);
+    const now = new Date();
+    const nowMs = now.getTime();
+    let changed = false;
+
+    for (const lead of leadsMap.values()) {
+      if (lead.stage === 'converted' || lead.stage === 'chat_deleted') continue;
+      checked++;
+
+      if (isKnownClientPhone(lead.phoneNumber, clientVariants)) {
+        lead.stage = 'converted';
+        lead.updatedAt = now.toISOString();
+        converted++;
+        changed = true;
+        continue;
+      }
+
+      const isProtected =
+        hasChatOrMessageLabel(lead.jid, 'ACOMPANHAR') ||
+        hasChatOrMessageLabel(lead.phoneNumber, 'ACOMPANHAR');
+      if (isProtected) continue;
+
+      if (lead.repliedAfterFollowup) continue;
+
+      if (lead.stage === 'lead-1' && nowMs >= new Date(lead.step1DueAt).getTime()) {
+        const target = /^\d{10,15}$/.test(lead.phoneNumber) ? lead.phoneNumber : lead.jid;
+        const sendRes = await sendWhatsAppTextMessage(target, LEAD_STEP1_MESSAGE);
+        if (sendRes.success) {
+          const jid = sendRes.jidUsed || lead.jid;
+          await removeChatLabelByName(jid, 'lead-1');
+          await applyChatLabelByName(jid, 'lead-2');
+          lead.jid = jid;
+          lead.stage = 'lead-2';
+          lead.step1SentAt = now.toISOString();
+          lead.step2DueAt = addBusinessDaysBrasilia(now, 2).toISOString();
+          lead.updatedAt = now.toISOString();
+          step1Sent++;
+          changed = true;
+          console.log(`[Leads] 📩 Mensagem 1 (lead-1 → lead-2) enviada para ${lead.name} (${lead.phoneNumber}).`);
+        }
+      } else if (lead.stage === 'lead-2' && lead.step2DueAt && nowMs >= new Date(lead.step2DueAt).getTime()) {
+        const target = /^\d{10,15}$/.test(lead.phoneNumber) ? lead.phoneNumber : lead.jid;
+        const sendRes = await sendWhatsAppTextMessage(target, LEAD_STEP2_MESSAGE);
+        if (sendRes.success) {
+          lead.jid = sendRes.jidUsed || lead.jid;
+          lead.stage = 'waiting_delete';
+          lead.step2SentAt = now.toISOString();
+          lead.deleteDueAt = addCalendarDays(now, 2).toISOString();
+          lead.updatedAt = now.toISOString();
+          step2Sent++;
+          changed = true;
+          console.log(`[Leads] 📩 Mensagem 2 (despedida) enviada para ${lead.name} (${lead.phoneNumber}).`);
+        }
+      } else if (lead.stage === 'waiting_delete' && lead.deleteDueAt && nowMs >= new Date(lead.deleteDueAt).getTime()) {
+        const delRes = await deleteWhatsAppChat(lead.phoneNumber, { jid: lead.jid });
+        if (delRes.success) {
+          lead.stage = 'chat_deleted';
+          lead.chatDeletedAt = now.toISOString();
+          lead.updatedAt = now.toISOString();
+          deleted++;
+          changed = true;
+          console.log(`[Leads] 🗑️ Conversa de lead apagada após 2 dias sem resposta: ${lead.name} (${lead.phoneNumber}).`);
+        }
+      }
+    }
+
+    if (changed) saveLeadsToFile();
+  } finally {
+    leadCycleRunning = false;
+  }
+
+  return { checked, step1Sent, step2Sent, deleted, converted };
+}
+
+export async function getLeadsNotPurchasedList(): Promise<
+  Array<WhatsAppLeadRecord & { isProtectedAcompanhar: boolean }>
+> {
+  loadLeadsFromFile();
+  const clientVariants = await getAllClientPhoneVariants(true);
+  let changed = false;
+
+  const list: Array<WhatsAppLeadRecord & { isProtectedAcompanhar: boolean }> = [];
+  for (const lead of leadsMap.values()) {
+    if (lead.stage === 'converted') continue;
+    if (isKnownClientPhone(lead.phoneNumber, clientVariants)) {
+      lead.stage = 'converted';
+      lead.updatedAt = new Date().toISOString();
+      changed = true;
+      continue;
+    }
+
+    const isProtectedAcompanhar =
+      hasChatOrMessageLabel(lead.jid, 'ACOMPANHAR') ||
+      hasChatOrMessageLabel(lead.phoneNumber, 'ACOMPANHAR');
+
+    list.push({
+      ...lead,
+      isProtectedAcompanhar
+    });
+  }
+
+  if (changed) saveLeadsToFile();
+
+  return list.sort((a, b) => new Date(b.lastIncomingAt).getTime() - new Date(a.lastIncomingAt).getTime());
+}

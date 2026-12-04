@@ -82,7 +82,7 @@ function saveChatLabelsToFile() {
   } catch {}
 }
 
-function getPhoneDigitsVariants(phoneOrJid: string): string[] {
+export function getPhoneDigitsVariants(phoneOrJid: string): string[] {
   const raw = String(phoneOrJid || '').split('@')[0].split(':')[0];
   const digits = raw.replace(/\D/g, '');
   if (digits.length < 8) return [];
@@ -220,7 +220,7 @@ async function ensureLabelExists(labelName: string, color: number = 5): Promise<
   }
 }
 
-async function applyChatLabelByName(jid: string, labelName: string) {
+export async function applyChatLabelByName(jid: string, labelName: string) {
   if (!sock || currentStatus !== 'connected' || !jid || !labelName) return;
   try {
     const defaultColor = normalizeLabelName(labelName) === 'promocao' ? 5 : 2;
@@ -236,6 +236,50 @@ async function applyChatLabelByName(jid: string, labelName: string) {
   } catch (err: any) {
     console.warn(`[WhatsApp Server] Falha ao aplicar etiqueta "${labelName}" em ${jid}:`, err?.message || err);
   }
+}
+
+export async function removeChatLabelByName(jid: string, labelName: string) {
+  if (!sock || currentStatus !== 'connected' || !jid || !labelName) return;
+  try {
+    const targetNorm = normalizeLabelName(labelName);
+    let labelId: string | null = null;
+    for (const l of labelsById.values()) {
+      if (!l.deleted && normalizeLabelName(l.name) === targetNorm) {
+        labelId = l.id;
+        break;
+      }
+    }
+    if (!labelId) return;
+
+    await sock.removeChatLabel(jid, labelId);
+    const key = `${jid}::${labelId}`;
+    const set = chatLabelAssociations.get(key);
+    if (set) {
+      set.delete('chat');
+      if (set.size === 0) chatLabelAssociations.delete(key);
+      saveChatLabelsToFile();
+    }
+    console.log(`[WhatsApp Server] 🏷️ Etiqueta "${labelName}" (ID: ${labelId}) removida de ${jid}`);
+  } catch (err: any) {
+    console.warn(`[WhatsApp Server] Falha ao remover etiqueta "${labelName}" de ${jid}:`, err?.message || err);
+  }
+}
+
+export type IncomingWhatsAppMessageEvent = {
+  jid: string;
+  phoneDigits: string;
+  fromMe: boolean;
+  pushName: string;
+  text: string;
+  timestampMs: number;
+};
+
+let incomingMessageHandler: ((event: IncomingWhatsAppMessageEvent) => void | Promise<void>) | null = null;
+
+export function registerIncomingMessageHandler(
+  handler: (event: IncomingWhatsAppMessageEvent) => void | Promise<void>
+) {
+  incomingMessageHandler = handler;
 }
 
 let sock: WASocket | null = null;
@@ -377,6 +421,68 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
         }
       }
       saveChatLabelsToFile();
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify' || !incomingMessageHandler || !Array.isArray(messages)) return;
+      for (const msg of messages) {
+        try {
+          const remoteJid = String(msg?.key?.remoteJid || '').trim();
+          if (!remoteJid) continue;
+          if (
+            remoteJid === 'status@broadcast' ||
+            remoteJid.endsWith('@g.us') ||
+            remoteJid.endsWith('@broadcast') ||
+            remoteJid.endsWith('@newsletter')
+          ) {
+            continue;
+          }
+
+          const remoteJidAlt = String((msg?.key as any)?.remoteJidAlt || '').trim();
+          let phoneDigits = '';
+          if (remoteJidAlt.endsWith('@s.whatsapp.net')) {
+            phoneDigits = remoteJidAlt.split('@')[0].split(':')[0].replace(/\D/g, '');
+          } else if (remoteJid.endsWith('@s.whatsapp.net')) {
+            phoneDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+          } else if (remoteJid.endsWith('@lid')) {
+            const lidDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+            const fromFile = resolveLidToPhoneDigits(lidDigits);
+            if (fromFile) {
+              phoneDigits = fromFile;
+            } else {
+              try {
+                const pnJid = await (sock as any)?.signalRepository?.lidMapping?.getPNForLID?.(remoteJid);
+                if (pnJid) {
+                  phoneDigits = String(pnJid).split('@')[0].split(':')[0].replace(/\D/g, '');
+                }
+              } catch {}
+            }
+          }
+
+          const msgContent = msg?.message;
+          const text = String(
+            msgContent?.conversation ||
+              msgContent?.extendedTextMessage?.text ||
+              msgContent?.imageMessage?.caption ||
+              msgContent?.videoMessage?.caption ||
+              ''
+          ).trim();
+
+          const tsSec = Number(msg?.messageTimestamp || 0);
+          const timestampMs = tsSec > 0 ? tsSec * 1000 : Date.now();
+
+          await incomingMessageHandler({
+            jid: remoteJidAlt.endsWith('@s.whatsapp.net') ? remoteJidAlt : remoteJid,
+            phoneDigits,
+            fromMe: Boolean(msg?.key?.fromMe),
+            pushName: String(msg?.pushName || '').trim(),
+            text,
+            timestampMs
+          });
+        } catch (err: any) {
+          console.warn('[WhatsApp Server] Erro ao processar mensagem recebida para leads:', err?.message || err);
+        }
+      }
     });
 
     sock.ev.on('connection.update', async (update: Partial<ConnectionState>) => {
