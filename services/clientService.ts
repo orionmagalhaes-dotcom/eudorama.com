@@ -275,6 +275,19 @@ export const processUserLogin = (userRows: ClientDBRow[]): { user: User | null, 
   };
 };
 
+export const deleteClientPermanently = async (clientId: string): Promise<{ success: boolean; msg: string }> => {
+  try {
+    if (!clientId) return { success: false, msg: 'ID do cliente inválido.' };
+    const { error } = await supabase.from('clients').delete().eq('id', clientId);
+    if (error) {
+      return { success: false, msg: error.message || 'Erro ao excluir cliente permanentemente.' };
+    }
+    return { success: true, msg: 'Cliente excluído permanentemente.' };
+  } catch (err: any) {
+    return { success: false, msg: err?.message || 'Erro inesperado ao excluir cliente.' };
+  }
+};
+
 export const saveClientToDB = async (client: Partial<ClientDBRow>): Promise<{ success: boolean; msg: string }> => {
   try {
     const payload = { ...client };
