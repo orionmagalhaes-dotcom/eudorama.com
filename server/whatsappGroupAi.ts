@@ -7,6 +7,7 @@ import {
 const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const COOLDOWN_MS = 15 * 1000;
 const senderCooldowns = new Map<string, number>();
+let searchDisabledUntilMs = 0;
 
 const SYSTEM_INSTRUCTION = `Você é a assistente inteligente da EuDorama no grupo de WhatsApp das clientes dorameiras! 🌸
 Regras de resposta:
@@ -101,16 +102,17 @@ async function handleGroupMention(event: IncomingGroupMentionEvent): Promise<voi
     `[Grupo IA] 🤖 Pergunta de ${event.senderName} no grupo ${event.groupJid} (imagem: ${Boolean(event.imageBase64)}): "${event.text.slice(0, 80)}"`
   );
 
-  // Tenta primeiro com Google Search grounding; se a cota de busca retornar 429/403/400, faz fallback direto
+  const trySearch = Date.now() >= searchDisabledUntilMs;
   let result = await callGemini({
     text: event.text,
     senderName: event.senderName,
     imageBase64: event.imageBase64,
     imageMimeType: event.imageMimeType,
-    useSearch: true
+    useSearch: trySearch
   });
 
-  if (!result.ok && (result.status === 429 || result.status === 403 || result.status === 400)) {
+  if (trySearch && !result.ok && (result.status === 429 || result.status === 403 || result.status === 400)) {
+    searchDisabledUntilMs = Date.now() + 24 * 60 * 60 * 1000;
     result = await callGemini({
       text: event.text,
       senderName: event.senderName,
