@@ -758,9 +758,9 @@ Responda APENAS JSON válido:
     const candidates: ClientSubItem[] =
       tierApps.length > 1
         ? (() => {
-            const dueOrClosest = tierApps.filter((a) => a.daysRemaining <= 7);
-            return dueOrClosest.length > 0 ? dueOrClosest : tierApps;
-          })()
+          const dueOrClosest = tierApps.filter((a) => a.daysRemaining <= 7);
+          return dueOrClosest.length > 0 ? dueOrClosest : tierApps;
+        })()
         : CATALOG_16_18_OPTIONS.map((opt) => makeNewSubItem(opt.serviceName, opt.canonicalKey, 16.9));
 
     pendingPaymentSelections.set(event.jid, {

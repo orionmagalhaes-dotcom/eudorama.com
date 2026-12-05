@@ -44,7 +44,7 @@ try {
       });
     }
   }
-} catch {}
+} catch { }
 
 try {
   if (fs.existsSync(CHAT_LABELS_FILE)) {
@@ -57,7 +57,7 @@ try {
       });
     }
   }
-} catch {}
+} catch { }
 
 function saveLabelsToFile() {
   try {
@@ -66,7 +66,7 @@ function saveLabelsToFile() {
     const tmp = `${LABELS_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(Array.from(labelsById.values()), null, 2), 'utf-8');
     fs.renameSync(tmp, LABELS_FILE);
-  } catch {}
+  } catch { }
 }
 
 function saveChatLabelsToFile() {
@@ -80,7 +80,7 @@ function saveChatLabelsToFile() {
     const tmp = `${CHAT_LABELS_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf-8');
     fs.renameSync(tmp, CHAT_LABELS_FILE);
-  } catch {}
+  } catch { }
 }
 
 export function getPhoneDigitsVariants(phoneOrJid: string): string[] {
@@ -425,314 +425,314 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
     currentStatus = 'connecting';
     lastDisconnectReason = undefined;
 
-  try {
-    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1017531287] as [number, number, number] }));
+    try {
+      const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+      const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1017531287] as [number, number, number] }));
 
-    sock = makeWASocket({
-      version,
-      auth: {
-        creds: state.creds,
-        keys: makeCacheableSignalKeyStore(state.keys, logger)
-      },
-      logger,
-      printQRInTerminal: false,
-      connectTimeoutMs: 60000,
-      defaultQueryTimeoutMs: 60000,
-      keepAliveIntervalMs: 10000,
-      emitOwnEvents: false,
-      syncFullHistory: false,
-      markOnlineOnConnect: false,
-      generateHighQualityLinkPreview: false,
-      browser: Browsers.ubuntu('Chrome'),
-      msgRetryCounterCache,
-      getMessage: async (key) => {
-        if (!key?.id) return undefined;
-        const found = sentMessageStore.get(key.id);
-        console.log(`[WhatsApp Server] getMessage(retry) id=${key.id} encontrado=${Boolean(found)}`);
-        return found;
-      }
-    });
-
-    sock.ev.on('creds.update', saveCreds);
-
-    sock.ev.on('labels.edit', (label) => {
-      if (!label?.id) return;
-      labelsById.set(String(label.id), {
-        id: String(label.id),
-        name: String(label.name || ''),
-        color: Number(label.color ?? 0),
-        deleted: Boolean(label.deleted)
-      });
-      saveLabelsToFile();
-      console.log(`[WhatsApp Server] 🏷️ Etiqueta sincronizada: "${label.name}" (ID: ${label.id}, deleted: ${Boolean(label.deleted)})`);
-    });
-
-    sock.ev.on('labels.association', ({ association, type }) => {
-      if (!association?.chatId || !association?.labelId) return;
-      const key = `${association.chatId}::${association.labelId}`;
-      const targetId = association.type === 'label_message' ? association.messageId : 'chat';
-      if (type === 'add') {
-        const set = chatLabelAssociations.get(key) || new Set<string>();
-        set.add(targetId);
-        chatLabelAssociations.set(key, set);
-      } else if (type === 'remove') {
-        const set = chatLabelAssociations.get(key);
-        if (set) {
-          set.delete(targetId);
-          if (set.size === 0) chatLabelAssociations.delete(key);
+      sock = makeWASocket({
+        version,
+        auth: {
+          creds: state.creds,
+          keys: makeCacheableSignalKeyStore(state.keys, logger)
+        },
+        logger,
+        printQRInTerminal: false,
+        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 60000,
+        keepAliveIntervalMs: 10000,
+        emitOwnEvents: false,
+        syncFullHistory: false,
+        markOnlineOnConnect: false,
+        generateHighQualityLinkPreview: false,
+        browser: Browsers.ubuntu('Chrome'),
+        msgRetryCounterCache,
+        getMessage: async (key) => {
+          if (!key?.id) return undefined;
+          const found = sentMessageStore.get(key.id);
+          console.log(`[WhatsApp Server] getMessage(retry) id=${key.id} encontrado=${Boolean(found)}`);
+          return found;
         }
-      }
-      saveChatLabelsToFile();
-    });
+      });
 
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify' || !Array.isArray(messages)) return;
-      for (const msg of messages) {
-        try {
-          const remoteJid = String(msg?.key?.remoteJid || '').trim();
-          if (!remoteJid) continue;
-          if (
-            remoteJid === 'status@broadcast' ||
-            remoteJid.endsWith('@broadcast') ||
-            remoteJid.endsWith('@newsletter')
-          ) {
-            continue;
+      sock.ev.on('creds.update', saveCreds);
+
+      sock.ev.on('labels.edit', (label) => {
+        if (!label?.id) return;
+        labelsById.set(String(label.id), {
+          id: String(label.id),
+          name: String(label.name || ''),
+          color: Number(label.color ?? 0),
+          deleted: Boolean(label.deleted)
+        });
+        saveLabelsToFile();
+        console.log(`[WhatsApp Server] 🏷️ Etiqueta sincronizada: "${label.name}" (ID: ${label.id}, deleted: ${Boolean(label.deleted)})`);
+      });
+
+      sock.ev.on('labels.association', ({ association, type }) => {
+        if (!association?.chatId || !association?.labelId) return;
+        const key = `${association.chatId}::${association.labelId}`;
+        const targetId = association.type === 'label_message' ? association.messageId : 'chat';
+        if (type === 'add') {
+          const set = chatLabelAssociations.get(key) || new Set<string>();
+          set.add(targetId);
+          chatLabelAssociations.set(key, set);
+        } else if (type === 'remove') {
+          const set = chatLabelAssociations.get(key);
+          if (set) {
+            set.delete(targetId);
+            if (set.size === 0) chatLabelAssociations.delete(key);
           }
+        }
+        saveChatLabelsToFile();
+      });
 
-          if (remoteJid.endsWith('@g.us')) {
-            if (!groupMentionHandler || msg?.key?.fromMe) continue;
-            const msgContent = msg?.message;
-            const contextInfo =
-              msgContent?.extendedTextMessage?.contextInfo ||
-              msgContent?.imageMessage?.contextInfo ||
-              msgContent?.videoMessage?.contextInfo;
+      sock.ev.on('messages.upsert', async ({ messages, type }) => {
+        if (type !== 'notify' || !Array.isArray(messages)) return;
+        for (const msg of messages) {
+          try {
+            const remoteJid = String(msg?.key?.remoteJid || '').trim();
+            if (!remoteJid) continue;
+            if (
+              remoteJid === 'status@broadcast' ||
+              remoteJid.endsWith('@broadcast') ||
+              remoteJid.endsWith('@newsletter')
+            ) {
+              continue;
+            }
 
-            const myPhoneDigits = String(connectedUserPhone || '').replace(/\D/g, '');
-            const myLidRaw = String((sock?.user as any)?.lid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-            const myMappedLid = myPhoneDigits ? resolvePhoneToLidDigits(myPhoneDigits) : null;
-            const myIds = new Set<string>(
-              [
-                ...getPhoneDigitsVariants(myPhoneDigits),
-                ...(myLidRaw ? [myLidRaw] : []),
-                ...(myMappedLid ? [myMappedLid] : [])
-              ].filter(Boolean)
-            );
+            if (remoteJid.endsWith('@g.us')) {
+              if (!groupMentionHandler || msg?.key?.fromMe) continue;
+              const msgContent = msg?.message;
+              const contextInfo =
+                msgContent?.extendedTextMessage?.contextInfo ||
+                msgContent?.imageMessage?.contextInfo ||
+                msgContent?.videoMessage?.contextInfo;
 
-            const mentionedJids: string[] = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
-            const isMentioned = mentionedJids.some((m) => {
-              const d = String(m || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-              return d && myIds.has(d);
-            });
+              const myPhoneDigits = String(connectedUserPhone || '').replace(/\D/g, '');
+              const myLidRaw = String((sock?.user as any)?.lid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+              const myMappedLid = myPhoneDigits ? resolvePhoneToLidDigits(myPhoneDigits) : null;
+              const myIds = new Set<string>(
+                [
+                  ...getPhoneDigitsVariants(myPhoneDigits),
+                  ...(myLidRaw ? [myLidRaw] : []),
+                  ...(myMappedLid ? [myMappedLid] : [])
+                ].filter(Boolean)
+              );
 
-            const quotedParticipant = String(contextInfo?.participant || '').split('@')[0].split(':')[0].replace(/\D/g, '');
-            const isReplyToMe = Boolean(quotedParticipant && myIds.has(quotedParticipant));
+              const mentionedJids: string[] = Array.isArray(contextInfo?.mentionedJid) ? contextInfo.mentionedJid : [];
+              const isMentioned = mentionedJids.some((m) => {
+                const d = String(m || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+                return d && myIds.has(d);
+              });
 
-            if (!isMentioned && !isReplyToMe) continue;
+              const quotedParticipant = String(contextInfo?.participant || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+              const isReplyToMe = Boolean(quotedParticipant && myIds.has(quotedParticipant));
 
-            const rawText = String(
-              msgContent?.conversation ||
+              if (!isMentioned && !isReplyToMe) continue;
+
+              const rawText = String(
+                msgContent?.conversation ||
                 msgContent?.extendedTextMessage?.text ||
                 msgContent?.imageMessage?.caption ||
                 msgContent?.videoMessage?.caption ||
                 ''
-            ).trim();
-            const cleanText = rawText.replace(/@\d{8,20}/g, '').trim();
+              ).trim();
+              const cleanText = rawText.replace(/@\d{8,20}/g, '').trim();
 
-            let imageBase64: string | undefined;
-            let imageMimeType: string | undefined;
+              let imageBase64: string | undefined;
+              let imageMimeType: string | undefined;
 
-            const directImg = msgContent?.imageMessage;
-            const quotedImg = contextInfo?.quotedMessage?.imageMessage;
-            if (directImg) {
-              const buf = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
-              if (buf && Buffer.isBuffer(buf)) {
-                imageBase64 = buf.toString('base64');
-                imageMimeType = directImg.mimetype || 'image/jpeg';
-              }
-            } else if (quotedImg && contextInfo?.stanzaId) {
-              const quotedFakeMsg: proto.IWebMessageInfo = {
-                key: {
-                  remoteJid,
-                  id: contextInfo.stanzaId,
-                  participant: contextInfo.participant
-                },
-                message: contextInfo.quotedMessage
-              };
-              const buf = await downloadMediaMessage(quotedFakeMsg, 'buffer', {}).catch(() => null);
-              if (buf && Buffer.isBuffer(buf)) {
-                imageBase64 = buf.toString('base64');
-                imageMimeType = quotedImg.mimetype || 'image/jpeg';
-              }
-            }
-
-            if (!cleanText && !imageBase64) continue;
-
-            await groupMentionHandler({
-              groupJid: remoteJid,
-              senderJid: String(msg?.key?.participant || remoteJid),
-              senderName: String(msg?.pushName || 'Dorameira').trim(),
-              text: cleanText || 'Qual dorama é esse da imagem?',
-              imageBase64,
-              imageMimeType,
-              rawMessage: msg
-            });
-            continue;
-          }
-
-          if (incomingMessageHandlers.size === 0) continue;
-
-          const remoteJidAlt = String((msg?.key as any)?.remoteJidAlt || '').trim();
-          let phoneDigits = '';
-          if (remoteJidAlt.endsWith('@s.whatsapp.net')) {
-            phoneDigits = remoteJidAlt.split('@')[0].split(':')[0].replace(/\D/g, '');
-          } else if (remoteJid.endsWith('@s.whatsapp.net')) {
-            phoneDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '');
-          } else if (remoteJid.endsWith('@lid')) {
-            const lidDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '');
-            const fromFile = resolveLidToPhoneDigits(lidDigits);
-            if (fromFile) {
-              phoneDigits = fromFile;
-            } else {
-              try {
-                const pnJid = await (sock as any)?.signalRepository?.lidMapping?.getPNForLID?.(remoteJid);
-                if (pnJid) {
-                  phoneDigits = String(pnJid).split('@')[0].split(':')[0].replace(/\D/g, '');
+              const directImg = msgContent?.imageMessage;
+              const quotedImg = contextInfo?.quotedMessage?.imageMessage;
+              if (directImg) {
+                const buf = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
+                if (buf && Buffer.isBuffer(buf)) {
+                  imageBase64 = buf.toString('base64');
+                  imageMimeType = directImg.mimetype || 'image/jpeg';
                 }
-              } catch {}
-            }
-          }
+              } else if (quotedImg && contextInfo?.stanzaId) {
+                const quotedFakeMsg: proto.IWebMessageInfo = {
+                  key: {
+                    remoteJid,
+                    id: contextInfo.stanzaId,
+                    participant: contextInfo.participant
+                  },
+                  message: contextInfo.quotedMessage
+                };
+                const buf = await downloadMediaMessage(quotedFakeMsg, 'buffer', {}).catch(() => null);
+                if (buf && Buffer.isBuffer(buf)) {
+                  imageBase64 = buf.toString('base64');
+                  imageMimeType = quotedImg.mimetype || 'image/jpeg';
+                }
+              }
 
-          const msgContent = msg?.message;
-          const docMsg =
-            msgContent?.documentMessage ||
-            msgContent?.documentWithCaptionMessage?.message?.documentMessage;
-          const text = String(
-            msgContent?.conversation ||
+              if (!cleanText && !imageBase64) continue;
+
+              await groupMentionHandler({
+                groupJid: remoteJid,
+                senderJid: String(msg?.key?.participant || remoteJid),
+                senderName: String(msg?.pushName || 'Dorameira').trim(),
+                text: cleanText || 'Qual dorama é esse da imagem?',
+                imageBase64,
+                imageMimeType,
+                rawMessage: msg
+              });
+              continue;
+            }
+
+            if (incomingMessageHandlers.size === 0) continue;
+
+            const remoteJidAlt = String((msg?.key as any)?.remoteJidAlt || '').trim();
+            let phoneDigits = '';
+            if (remoteJidAlt.endsWith('@s.whatsapp.net')) {
+              phoneDigits = remoteJidAlt.split('@')[0].split(':')[0].replace(/\D/g, '');
+            } else if (remoteJid.endsWith('@s.whatsapp.net')) {
+              phoneDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+            } else if (remoteJid.endsWith('@lid')) {
+              const lidDigits = remoteJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+              const fromFile = resolveLidToPhoneDigits(lidDigits);
+              if (fromFile) {
+                phoneDigits = fromFile;
+              } else {
+                try {
+                  const pnJid = await (sock as any)?.signalRepository?.lidMapping?.getPNForLID?.(remoteJid);
+                  if (pnJid) {
+                    phoneDigits = String(pnJid).split('@')[0].split(':')[0].replace(/\D/g, '');
+                  }
+                } catch { }
+              }
+            }
+
+            const msgContent = msg?.message;
+            const docMsg =
+              msgContent?.documentMessage ||
+              msgContent?.documentWithCaptionMessage?.message?.documentMessage;
+            const text = String(
+              msgContent?.conversation ||
               msgContent?.extendedTextMessage?.text ||
               msgContent?.imageMessage?.caption ||
               msgContent?.videoMessage?.caption ||
               docMsg?.caption ||
               ''
-          ).trim();
+            ).trim();
 
-          let imageBase64: string | undefined;
-          let imageMimeType: string | undefined;
-          if (!msg?.key?.fromMe && msgContent?.imageMessage) {
-            const buf = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
-            if (buf && Buffer.isBuffer(buf)) {
-              imageBase64 = buf.toString('base64');
-              imageMimeType = msgContent.imageMessage.mimetype || 'image/jpeg';
-            }
-          }
-
-          let documentBase64: string | undefined;
-          let documentMimeType: string | undefined;
-          let documentFileName: string | undefined;
-          if (!msg?.key?.fromMe && docMsg) {
-            const mime = String(docMsg.mimetype || '').toLowerCase();
-            const fileName = String(docMsg.fileName || '');
-            if (mime.includes('pdf') || /\.pdf$/i.test(fileName)) {
-              const targetMsg = msgContent?.documentWithCaptionMessage?.message
-                ? ({ ...msg, message: msgContent.documentWithCaptionMessage.message } as proto.IWebMessageInfo)
-                : msg;
-              const buf = await downloadMediaMessage(targetMsg, 'buffer', {}).catch(() => null);
+            let imageBase64: string | undefined;
+            let imageMimeType: string | undefined;
+            if (!msg?.key?.fromMe && msgContent?.imageMessage) {
+              const buf = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
               if (buf && Buffer.isBuffer(buf)) {
-                documentBase64 = buf.toString('base64');
-                documentMimeType = 'application/pdf';
-                documentFileName = fileName || 'comprovante.pdf';
+                imageBase64 = buf.toString('base64');
+                imageMimeType = msgContent.imageMessage.mimetype || 'image/jpeg';
               }
             }
+
+            let documentBase64: string | undefined;
+            let documentMimeType: string | undefined;
+            let documentFileName: string | undefined;
+            if (!msg?.key?.fromMe && docMsg) {
+              const mime = String(docMsg.mimetype || '').toLowerCase();
+              const fileName = String(docMsg.fileName || '');
+              if (mime.includes('pdf') || /\.pdf$/i.test(fileName)) {
+                const targetMsg = msgContent?.documentWithCaptionMessage?.message
+                  ? ({ ...msg, message: msgContent.documentWithCaptionMessage.message } as proto.IWebMessageInfo)
+                  : msg;
+                const buf = await downloadMediaMessage(targetMsg, 'buffer', {}).catch(() => null);
+                if (buf && Buffer.isBuffer(buf)) {
+                  documentBase64 = buf.toString('base64');
+                  documentMimeType = 'application/pdf';
+                  documentFileName = fileName || 'comprovante.pdf';
+                }
+              }
+            }
+
+            const tsSec = Number(msg?.messageTimestamp || 0);
+            const timestampMs = tsSec > 0 ? tsSec * 1000 : Date.now();
+
+            const eventPayload: IncomingWhatsAppMessageEvent = {
+              jid: remoteJidAlt.endsWith('@s.whatsapp.net') ? remoteJidAlt : remoteJid,
+              phoneDigits,
+              fromMe: Boolean(msg?.key?.fromMe),
+              pushName: String(msg?.pushName || '').trim(),
+              text,
+              timestampMs,
+              imageBase64,
+              imageMimeType,
+              documentBase64,
+              documentMimeType,
+              documentFileName,
+              rawMessage: msg
+            };
+
+            for (const handler of incomingMessageHandlers) {
+              await handler(eventPayload);
+            }
+          } catch (err: any) {
+            console.warn('[WhatsApp Server] Erro ao processar mensagem recebida para leads:', err?.message || err);
           }
-
-          const tsSec = Number(msg?.messageTimestamp || 0);
-          const timestampMs = tsSec > 0 ? tsSec * 1000 : Date.now();
-
-          const eventPayload: IncomingWhatsAppMessageEvent = {
-            jid: remoteJidAlt.endsWith('@s.whatsapp.net') ? remoteJidAlt : remoteJid,
-            phoneDigits,
-            fromMe: Boolean(msg?.key?.fromMe),
-            pushName: String(msg?.pushName || '').trim(),
-            text,
-            timestampMs,
-            imageBase64,
-            imageMimeType,
-            documentBase64,
-            documentMimeType,
-            documentFileName,
-            rawMessage: msg
-          };
-
-          for (const handler of incomingMessageHandlers) {
-            await handler(eventPayload);
-          }
-        } catch (err: any) {
-          console.warn('[WhatsApp Server] Erro ao processar mensagem recebida para leads:', err?.message || err);
         }
-      }
-    });
+      });
 
-    sock.ev.on('connection.update', async (update: Partial<ConnectionState>) => {
-      const { connection, lastDisconnect, qr } = update;
+      sock.ev.on('connection.update', async (update: Partial<ConnectionState>) => {
+        const { connection, lastDisconnect, qr } = update;
 
-      if (qr) {
-        currentStatus = 'qr_ready';
-        try {
-          currentQrCodeDataUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 6 });
-          console.log('[WhatsApp Server] Novo QR Code gerado pronto para leitura no painel.');
-        } catch (qrErr) {
-          console.error('[WhatsApp Server] Erro ao converter QR Code:', qrErr);
-        }
-      }
-
-      if (connection === 'open') {
-        currentStatus = 'connected';
-        currentQrCodeDataUrl = null;
-        lastConnectedAt = new Date().toISOString();
-        const userJid = sock?.user?.id || '';
-        connectedUserPhone = userJid.split(':')[0] || userJid.split('@')[0];
-        connectedUserName = sock?.user?.name || 'EuDorama Atendimento';
-        console.log(`[WhatsApp Server] ✅ Conectado com sucesso com o número: ${connectedUserPhone} (${connectedUserName})`);
-
-        // Aguarda sincronização inicial de etiquetas do WhatsApp Business e garante a etiqueta "Promoção"
-        setTimeout(() => {
-          void ensureLabelExists('Promoção', 5);
-        }, 5000);
-      }
-
-      if (connection === 'close') {
-        const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-        currentStatus = 'disconnected';
-        currentQrCodeDataUrl = null;
-        lastDisconnectReason = (lastDisconnect?.error as any)?.message || `Código ${statusCode}`;
-
-        console.log(`[WhatsApp Server] Desconectado. Motivo: ${lastDisconnectReason}. Reconectar? ${shouldReconnect}`);
-
-        if (shouldReconnect) {
-          if (reconnectTimer) clearTimeout(reconnectTimer);
-          reconnectTimer = setTimeout(() => {
-            console.log('[WhatsApp Server] Tentando reconectar...');
-            void connectWhatsApp();
-          }, 5000);
-        } else {
-          console.log('[WhatsApp Server] Sessão desconectada permanentemente ou aparelho desvinculado.');
+        if (qr) {
+          currentStatus = 'qr_ready';
           try {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-          } catch {}
+            currentQrCodeDataUrl = await QRCode.toDataURL(qr, { margin: 2, scale: 6 });
+            console.log('[WhatsApp Server] Novo QR Code gerado pronto para leitura no painel.');
+          } catch (qrErr) {
+            console.error('[WhatsApp Server] Erro ao converter QR Code:', qrErr);
+          }
         }
-      }
-    });
 
-    return getWhatsAppStatus();
-  } catch (err: any) {
-    currentStatus = 'disconnected';
-    lastDisconnectReason = err?.message || 'Falha ao iniciar Baileys';
-    console.error('[WhatsApp Server] Erro ao conectar:', err);
-    return getWhatsAppStatus();
-  } finally {
-    connectInFlight = null;
-  }
+        if (connection === 'open') {
+          currentStatus = 'connected';
+          currentQrCodeDataUrl = null;
+          lastConnectedAt = new Date().toISOString();
+          const userJid = sock?.user?.id || '';
+          connectedUserPhone = userJid.split(':')[0] || userJid.split('@')[0];
+          connectedUserName = sock?.user?.name || 'EuDorama Atendimento';
+          console.log(`[WhatsApp Server] ✅ Conectado com sucesso com o número: ${connectedUserPhone} (${connectedUserName})`);
+
+          // Aguarda sincronização inicial de etiquetas do WhatsApp Business e garante a etiqueta "Promoção"
+          setTimeout(() => {
+            void ensureLabelExists('Promoção', 5);
+          }, 5000);
+        }
+
+        if (connection === 'close') {
+          const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
+          const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+          currentStatus = 'disconnected';
+          currentQrCodeDataUrl = null;
+          lastDisconnectReason = (lastDisconnect?.error as any)?.message || `Código ${statusCode}`;
+
+          console.log(`[WhatsApp Server] Desconectado. Motivo: ${lastDisconnectReason}. Reconectar? ${shouldReconnect}`);
+
+          if (shouldReconnect) {
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(() => {
+              console.log('[WhatsApp Server] Tentando reconectar...');
+              void connectWhatsApp();
+            }, 5000);
+          } else {
+            console.log('[WhatsApp Server] Sessão desconectada permanentemente ou aparelho desvinculado.');
+            try {
+              fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+            } catch { }
+          }
+        }
+      });
+
+      return getWhatsAppStatus();
+    } catch (err: any) {
+      currentStatus = 'disconnected';
+      lastDisconnectReason = err?.message || 'Falha ao iniciar Baileys';
+      console.error('[WhatsApp Server] Erro ao conectar:', err);
+      return getWhatsAppStatus();
+    } finally {
+      connectInFlight = null;
+    }
   })();
 
   return connectInFlight;
@@ -748,10 +748,10 @@ export async function disconnectWhatsApp(): Promise<{ success: boolean; message:
     if (sock) {
       try {
         await sock.logout();
-      } catch {}
+      } catch { }
       try {
         sock.end(new Error('Desconectado pelo usuário via painel'));
-      } catch {}
+      } catch { }
       sock = null;
     }
 
@@ -855,7 +855,7 @@ export async function sendWhatsAppTextMessage(
     // Garante sessão Signal válida sem fechar sessões abertas desnecessariamente
     try {
       await sock.assertSessions([finalJid], false);
-    } catch {}
+    } catch { }
 
     // Pausa humanizada anti-ban
     await new Promise((resolve) => setTimeout(resolve, 1200));
@@ -914,7 +914,7 @@ export async function deleteWhatsAppChat(
           if (r2?.exists) finalJid = r2.jid;
         }
       }
-    } catch {}
+    } catch { }
     if (!finalJid) {
       finalJid = formatPhoneToJid(digits) || `${digits.startsWith('55') ? digits : '55' + digits}@s.whatsapp.net`;
     }
@@ -934,11 +934,11 @@ export async function deleteWhatsAppChat(
     const lastMessages =
       options?.lastMessageId && options?.lastMessageTimestamp
         ? [
-            {
-              key: { remoteJid: finalJid, id: options.lastMessageId, fromMe: true },
-              messageTimestamp: options.lastMessageTimestamp
-            }
-          ]
+          {
+            key: { remoteJid: finalJid, id: options.lastMessageId, fromMe: true },
+            messageTimestamp: options.lastMessageTimestamp
+          }
+        ]
         : { lastMessageTimestamp: options?.lastMessageTimestamp || Math.floor(Date.now() / 1000) };
 
     await sock.chatModify({ delete: true, lastMessages }, finalJid);

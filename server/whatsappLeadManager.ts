@@ -382,12 +382,10 @@ export async function getLeadsNotPurchasedList(): Promise<
 
   const list: Array<WhatsAppLeadRecord & { isProtectedAcompanhar: boolean }> = [];
   for (const lead of leadsMap.values()) {
-    if (lead.stage === 'converted') continue;
-    if (isKnownClientPhone(lead.phoneNumber, clientVariants)) {
+    if (lead.stage !== 'converted' && isKnownClientPhone(lead.phoneNumber, clientVariants)) {
       lead.stage = 'converted';
       lead.updatedAt = new Date().toISOString();
       changed = true;
-      continue;
     }
 
     const isProtectedAcompanhar =
@@ -433,5 +431,9 @@ export function deleteLeadById(leadId: string): boolean {
   if (!target) return false;
   leadsMap.delete(target.id);
   saveLeadsToFile();
+  if (target.jid) {
+    void removeChatLabelByName(target.jid, 'lead-1');
+    void removeChatLabelByName(target.jid, 'lead-2');
+  }
   return true;
 }
