@@ -248,13 +248,34 @@ async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent):
     leadsMap.set(record.id, record);
     saveLeadsToFile();
 
-    const welcomeRes = await replyToGroupMessage(event.jid, LEAD_WELCOME_MESSAGE);
-    if (!welcomeRes.success && /^\d{10,15}$/.test(record.phoneNumber)) {
-      await sendWhatsAppTextMessage(record.phoneNumber, LEAD_WELCOME_MESSAGE);
-    }
+    // Aguarda 5 segundos antes de enviar a primeira mensagem (sem travar outros fluxos)
+    setTimeout(() => {
+      void (async () => {
+        try {
+          const latestLead = leadsMap.get(record.id);
+          if (!latestLead || latestLead.stage !== 'lead-1' || latestLead.lastOutgoingAt) return;
 
-    await applyChatLabelByName(event.jid, 'lead-1');
-    console.log(`[Leads] 🆕 Novo lead detectado: ${record.name} (${record.phoneNumber}) → boas-vindas enviada e etiqueta "lead-1" aplicada.`);
+          const latestClients = await getAllClientPhoneVariants(true);
+          if (isKnownClientPhone(event.phoneDigits, latestClients)) {
+            latestLead.stage = 'converted';
+            latestLead.updatedAt = new Date().toISOString();
+            leadsMap.set(latestLead.id, latestLead);
+            saveLeadsToFile();
+            return;
+          }
+
+          const welcomeRes = await replyToGroupMessage(event.jid, LEAD_WELCOME_MESSAGE);
+          if (!welcomeRes.success && /^\d{10,15}$/.test(record.phoneNumber)) {
+            await sendWhatsAppTextMessage(record.phoneNumber, LEAD_WELCOME_MESSAGE);
+          }
+
+          await applyChatLabelByName(event.jid, 'lead-1');
+          console.log(`[Leads] 🆕 Novo lead detectado: ${record.name} (${record.phoneNumber}) → boas-vindas enviada após 5s e etiqueta "lead-1" aplicada.`);
+        } catch (err: any) {
+          console.warn('[Leads] Erro ao enviar boas-vindas após 5s:', err?.message || err);
+        }
+      })();
+    }, 5000).unref?.();
     return;
   }
 
