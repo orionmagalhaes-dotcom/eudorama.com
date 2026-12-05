@@ -40,6 +40,7 @@ export async function callGeminiWithFallback(params: {
   jsonMode?: boolean;
   useSearch?: boolean;
   timeoutMs?: number;
+  models?: readonly string[];
 }): Promise<{ ok: boolean; status: number; text?: string; json?: any; modelUsed?: string; error?: string }> {
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
@@ -48,9 +49,10 @@ export async function callGeminiWithFallback(params: {
 
   let lastStatus = 0;
   let lastError = 'Erro desconhecido';
+  const modelList = params.models && params.models.length > 0 ? params.models : FALLBACK_MODELS;
 
-  for (let i = 0; i < FALLBACK_MODELS.length; i++) {
-    const model = FALLBACK_MODELS[i];
+  for (let i = 0; i < modelList.length; i++) {
+    const model = modelList[i];
     const body: any = {
       contents: [{ role: 'user', parts: params.parts }],
       generationConfig: {

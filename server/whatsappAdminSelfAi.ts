@@ -22,7 +22,7 @@ import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import { callGeminiWithFallback } from './geminiClient.ts';
 import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
 import { getSystemAndAiUsageSnapshot } from './usageTracker.ts';
-import { getSchedulerState } from './whatsappChargeScheduler.ts';
+import { getSchedulerLogs, getSchedulerState } from './whatsappChargeScheduler.ts';
 import { getLeadsNotPurchasedList } from './whatsappLeadManager.ts';
 
 const supabase = getServerSupabase();
@@ -745,19 +745,22 @@ async function buildLiveFinanceSnapshot() {
   const [{ data: clientsData }, { data: credsData }, { data: historyData }] = await Promise.all([
     supabase
       .from('clients')
-      .select('id,client_name,phone_number,subscriptions,duration_months,deleted,purchase_date,created_at,game_progress'),
+      .select('id,client_name,phone_number,subscriptions,duration_months,deleted,purchase_date,created_at,manual_credentials,game_progress'),
     supabase
       .from('credentials')
-      .select('id,service,is_visible'),
+      .select('id,service,email,password,published_at,is_visible'),
     supabase
       .from('history_logs')
       .select('action,details,created_at')
-      .gte('created_at', new Date(Date.now() - 31 * 86400_000).toISOString())
+      .gte('created_at', new Date(Date.now() - 60 * 86400_000).toISOString())
       .order('created_at', { ascending: false })
+      .limit(200)
   ]);
 
   const allClients = Array.isArray(clientsData) ? clientsData : [];
-  const allCreds = (Array.isArray(credsData) ? credsData : []).filter((c: any) => c.is_visible);
+  const allCreds = (Array.isArray(credsData) ? credsData : []).filter(
+    (c: any) => c.is_visible && !String(c.email || '').toLowerCase().includes('demo')
+  );
   const logs = Array.isArray(historyData) ? historyData : [];
 
   const todayKey = getBrasiliaDateKey();
@@ -980,6 +983,7 @@ async function buildLiveFinanceSnapshot() {
     recOverdue: sumWindow(-5, -1),
     sumWindow,
     allClients,
+    allCreds,
     logs
   };
 }
@@ -1023,10 +1027,9 @@ function parseRequestedDateKey(question: string): { dateKey: string; label: stri
 }
 
 async function getPaymentsSummaryForDate(targetDateKey: string, allClients: any[], recentLogs: any[]) {
-  // Se a data pedida for mais antiga que 30 dias, busca os logs daquela data específica no Supabase
   let logsToUse = recentLogs;
   const targetMs = new Date(`${targetDateKey}T12:00:00-03:00`).getTime();
-  if (!Number.isNaN(targetMs) && Date.now() - targetMs > 29 * 86400_000) {
+  if (!Number.isNaN(targetMs) && Date.now() - targetMs > 58 * 86400_000) {
     const startUtc = new Date(`${targetDateKey}T00:00:00-03:00`).toISOString();
     const endUtc = new Date(`${targetDateKey}T23:59:59-03:00`).toISOString();
     const { data } = await supabase
@@ -1046,7 +1049,6 @@ async function getPaymentsSummaryForDate(targetDateKey: string, allClients: any[
       const p = s.split('|');
       const sName = CANONICAL_TO_NAME[getCanonicalServiceKey(p[0])] || p[0];
       const startDate = p[1] || '';
-      const duration = Math.max(1, parseInt(p[3] || String(client.duration_months || 1)) || 1);
       const paidAt = p[5] || '';
 
       const startMatch = startDate && !Number.isNaN(new Date(startDate).getTime()) && getBrasiliaDateKey(new Date(startDate)) === targetDateKey;
@@ -1099,7 +1101,11 @@ async function getPaymentsSummaryForDate(targetDateKey: string, allClients: any[
   };
 }
 
-async function executeFinanceQuery(event: IncomingWhatsAppMessageEvent, userQuestion: string) {
+async function executeDeepTriangulatedQuery(
+  event: IncomingWhatsAppMessageEvent,
+  userQuestion: string,
+  historyText: string
+) {
   const s = await buildLiveFinanceSnapshot();
   const appBreakdownText = Object.entries(s.byApp)
     .map(([app, info]) => `- ${app}: ${info.count} assinaturas (${fmtBrl(info.revenue)})`)
@@ -1116,143 +1122,163 @@ async function executeFinanceQuery(event: IncomingWhatsAppMessageEvent, userQues
 
   const datePaymentBlock =
     requestedDate && datePaymentSummary
-      ? `\n- REGISTRO ESPECÍFICO DO DIA ${requestedDate.label}:
-  * Pessoas que pagaram/renovaram (base de assinaturas): ${datePaymentSummary.uniquePayersCount} pessoa(s) | Total de apps: ${datePaymentSummary.totalAppsCount}
-  * Apps pagos nessa data: ${Object.entries(datePaymentSummary.appCounts).map(([a, c]) => `${a}: ${c}`).join(', ') || 'nenhum registrado'}
+      ? `\n- REGISTRO PRÉ-CONSOLIDADO DO DIA ${requestedDate.label}:
+  * Pessoas únicas que pagaram/renovaram: ${datePaymentSummary.uniquePayersCount} | Total de apps: ${datePaymentSummary.totalAppsCount}
+  * Apps pagos nessa data: ${Object.entries(datePaymentSummary.appCounts).map(([a, c]) => `${a}: ${c}`).join(', ') || 'nenhum'}
   * Valor estimado (tabela): Bruto ${fmtBrl(datePaymentSummary.totalGross)} | Orion ${fmtBrl(datePaymentSummary.totalOrion)}
-  * Lista de pagantes/apps: ${datePaymentSummary.payersPreview.length ? '\n    - ' + datePaymentSummary.payersPreview.join('\n    - ') : 'nenhum'}
-  * Logs de histórico nessa data (${datePaymentSummary.matchingLogs.length}): ${datePaymentSummary.matchingLogs.length ? '\n    - ' + datePaymentSummary.matchingLogs.join('\n    - ') : 'nenhum'}`
+  * Lista de pagantes/apps:\n${datePaymentSummary.payersPreview.length ? datePaymentSummary.payersPreview.map((x) => `    - ${x}`).join('\n') : '    - nenhum'}
+  * Logs nessa data (${datePaymentSummary.matchingLogs.length}):\n${datePaymentSummary.matchingLogs.length ? datePaymentSummary.matchingLogs.map((x) => `    - ${x}`).join('\n') : '    - nenhum'}`
       : '';
 
-  const rec7Preview = s.rec7d.items
-    .slice(0, 15)
-    .map((i) => `  * ${i.expiryStr} (${i.daysLeft === 0 ? 'hoje' : `em ${i.daysLeft}d`}): ${i.clientName} - ${i.serviceName} | Bruto ${fmtBrl(i.gross)} (Orion ${fmtBrl(i.orion)} / Iohanna ${fmtBrl(i.iohanna)})`)
-    .join('\n');
-
-  const prompt = `Assistente financeiro privado da EuDorama respondendo ao dono (Orion) no WhatsApp.
-Responda em PT-BR usando EXCLUSIVAMENTE os dados reais abaixo (não invente números). Use *negrito* e emojis leves.
-
-Pergunta do Orion: "${userQuestion}"
-
-DADOS REAIS ATUAIS (hoje = ${getBrasiliaDateKey()}):
-- Clientes ativos: ${s.activeClientsCount} | Lixeira: ${s.trashedClientsCount}
-- Assinaturas ativas (em dia): ${s.activeSubCount} | Ticket médio: ${fmtBrl(s.avgTicket)}
-- Receita Mensal Bruta Ativa: ${fmtBrl(s.grossRevenue)} (Vencidas em carência: ${fmtBrl(s.pendingRevenue)})
-- Custo mensal das contas: ${fmtBrl(s.totalAccountCosts)}
-- Lucro Líquido Mensal Atual (sem anúncios): ${fmtBrl(s.netProfitNoAds)}
-  * Orion: Receita ${fmtBrl(s.orionRevenue)} - Custos ${fmtBrl(s.orionCosts)} = *${fmtBrl(s.orionProfitNoAds)}*
-  * Iohanna: Receita ${fmtBrl(s.iohannaRevenue)} - Custos ${fmtBrl(s.iohannaCosts)} = *${fmtBrl(s.iohannaProfitNoAds)}*
-- Por app:
-${appBreakdownText}
-- Vendas/Renovações hoje: ${s.soldTodayCount} conta(s) | Bruto hoje: ${fmtBrl(s.soldTodayGross)} (Orion: ${fmtBrl(s.soldTodayOrion)} | Iohanna: ${fmtBrl(s.soldTodayIohanna)})
-- Clientes novos: Hoje = ${s.newClientsToday}${s.newClientsTodayNames.length ? ` (${s.newClientsTodayNames.join(', ')})` : ''} | 7 dias = ${s.newClients7d} | 30 dias = ${s.newClients30d}
-- A RECEBER (renovações previstas com divisão Orion/Iohanna já calculada):
-  * Hoje: ${s.recToday.count} conta(s) | Bruto ${fmtBrl(s.recToday.gross)} | *Orion: ${fmtBrl(s.recToday.orion)}* | Iohanna: ${fmtBrl(s.recToday.iohanna)}
-  * Próximos 7 dias: ${s.rec7d.count} conta(s) | Bruto ${fmtBrl(s.rec7d.gross)} | *Orion: ${fmtBrl(s.rec7d.orion)}* | Iohanna: ${fmtBrl(s.rec7d.iohanna)}
-  * Próximos 15 dias: ${s.rec15d.count} conta(s) | Bruto ${fmtBrl(s.rec15d.gross)} | *Orion: ${fmtBrl(s.rec15d.orion)}* | Iohanna: ${fmtBrl(s.rec15d.iohanna)}
-  * Próximos 30 dias: ${s.rec30d.count} conta(s) | Bruto ${fmtBrl(s.rec30d.gross)} | *Orion: ${fmtBrl(s.rec30d.orion)}* | Iohanna: ${fmtBrl(s.rec30d.iohanna)}
-  * Já vencidos (-5d a -1d, em cobrança): ${s.recOverdue.count} conta(s) | Bruto ${fmtBrl(s.recOverdue.gross)} | *Orion: ${fmtBrl(s.recOverdue.orion)}* | Iohanna: ${fmtBrl(s.recOverdue.iohanna)}
-${customWin ? `  * Janela pedida (próximos ${customDays} dias): ${customWin.count} conta(s) | Bruto ${fmtBrl(customWin.gross)} | *Orion: ${fmtBrl(customWin.orion)}* | Iohanna: ${fmtBrl(customWin.iohanna)}` : ''}
-- Detalhe vencimentos próximos 7 dias:
-${rec7Preview || '  * Nenhum vencimento nos próximos 7 dias.'}
-- Lixeira automática (sem pagamento): Hoje = ${s.autoTrashedToday.length} | 7d = ${s.autoTrashed7d.length} | 30d = ${s.autoTrashed30dCount}
-- Projeção de lucro futuro (saldo líquido 30d = ${s.netGrowth30d >= 0 ? '+' : ''}${s.netGrowth30d} contas/mês): 1m = ${fmtBrl(s.proj1Month)} | 3m = ${fmtBrl(s.proj3Months)} | 6m = ${fmtBrl(s.proj6Months)}${datePaymentBlock}
-
-JSON: {"replyText": string}`;
-
-  const parsed = await callGeminiAdminJson(prompt);
-  if (parsed?.replyText) {
-    await replySelf(event, String(parsed.replyText));
-    return;
+  const credById = new Map<string, any>();
+  const credOccupancy = new Map<string, number>();
+  for (const cred of s.allCreds) {
+    credById.set(String(cred.id), cred);
+    credOccupancy.set(String(cred.id), 0);
   }
 
-  await replySelf(
-    event,
-    `📊 *Resumo Financeiro Atual*\n\n• Receita Bruta Ativa: *${fmtBrl(s.grossRevenue)}*\n• Lucro Líquido (sem anúncios): *${fmtBrl(s.netProfitNoAds)}*\n• A receber nos próximos 7 dias: Bruto *${fmtBrl(s.rec7d.gross)}* | *Orion: ${fmtBrl(s.rec7d.orion)}* (${s.rec7d.count} contas)\n• Vendas hoje: *${s.soldTodayCount}* | Novos hoje: *${s.newClientsToday}*`
-  );
-}
+  const activeClients = s.allClients.filter((c: any) => !c.deleted);
+  const trashedClients = s.allClients
+    .filter((c: any) => c.deleted)
+    .sort((a: any, b: any) => {
+      const ta = new Date(a.game_progress?._deleted_at || a.created_at || 0).getTime();
+      const tb = new Date(b.game_progress?._deleted_at || b.created_at || 0).getTime();
+      return tb - ta;
+    })
+    .slice(0, 120);
 
-async function executeSystemOrOpsQuery(
-  event: IncomingWhatsAppMessageEvent,
-  userQuestion: string,
-  historyText: string
-) {
-  const [{ data: clientsData }, { data: credsData }] = await Promise.all([
-    supabase
-      .from('clients')
-      .select('id,deleted,manual_credentials')
-      .eq('deleted', false),
-    supabase
-      .from('credentials')
-      .select('id,service,email,published_at,is_visible')
-      .eq('is_visible', true)
-  ]);
-
-  const activeClients = Array.isArray(clientsData) ? clientsData : [];
-  const visibleCreds = (Array.isArray(credsData) ? credsData : []).filter(
-    (c: any) => !String(c.email || '').toLowerCase().includes('demo')
-  );
-
-  // Conta clientes por credencial e identifica contas perto de vencer ou lotadas
-  const credCounts = new Map<string, number>();
   for (const c of activeClients) {
     const manual = (c as any).manual_credentials || {};
     const uniqueIds = new Set<string>(Object.values(manual).map(String).filter(Boolean));
     for (const cid of uniqueIds) {
-      credCounts.set(cid, (credCounts.get(cid) || 0) + 1);
+      if (credOccupancy.has(cid)) credOccupancy.set(cid, (credOccupancy.get(cid) || 0) + 1);
     }
   }
 
-  const credsByApp: Record<string, number> = {};
-  const expiringCreds: string[] = [];
-  const fullCreds: string[] = [];
+  const formatClientLine = (c: any): string => {
+    const subs = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
+    const subParts = subs.map((raw) => {
+      const p = raw.split('|');
+      const app = CANONICAL_TO_NAME[getCanonicalServiceKey(p[0])] || p[0];
+      const start = p[1] ? getBrasiliaDateKey(new Date(p[1])) : '?';
+      const dur = Math.max(1, parseInt(p[3] || String(c.duration_months || 1)) || 1);
+      const exp = p[1] ? calculateExpiry(p[1], dur) : null;
+      const expKey = exp ? getBrasiliaDateKey(exp) : '?';
+      const dLeft = exp ? getDaysRemaining(exp) : 0;
+      const paidAt = p[5] && !Number.isNaN(new Date(p[5]).getTime()) ? `,pago=${getBrasiliaDateKey(new Date(p[5]))}` : '';
+      return `${app}(ini=${start},vence=${expKey}[${dLeft}d]${dur > 1 ? `,${dur}m` : ''}${paidAt})`;
+    });
 
-  for (const cred of visibleCreds as any[]) {
-    const appName = CANONICAL_TO_NAME[getCanonicalServiceKey(cred.service)] || cred.service;
-    credsByApp[appName] = (credsByApp[appName] || 0) + 1;
-    const used = credCounts.get(cred.id) || 0;
-    const cap = getCapacityLimit(appName);
-    if (cap < 999 && used >= cap) {
-      fullCreds.push(`${appName} (${cred.email}: ${used}/${cap})`);
-    }
-    if (cred.published_at) {
-      const daysLeft = getAccountDaysRemaining(cred.published_at, appName);
-      if (daysLeft <= 5) {
-        expiringCreds.push(`${appName} (${cred.email}: ${daysLeft < 0 ? `vencida há ${Math.abs(daysLeft)}d` : daysLeft === 0 ? 'vence hoje' : `vence em ${daysLeft}d`})`);
+    const manual = c.manual_credentials || {};
+    const credPairs: string[] = [];
+    const seenCred = new Set<string>();
+    for (const [k, cid] of Object.entries(manual)) {
+      const cred = credById.get(String(cid));
+      if (cred && !seenCred.has(cred.email)) {
+        seenCred.add(cred.email);
+        credPairs.push(`${k}=${cred.email}`);
       }
     }
-  }
+
+    const labels: string[] = [];
+    if (c.phone_number) {
+      for (const lbl of ['Cobrança', 'Promoção', 'promo cliente', 'Atenção', 'ACOMPANHAR']) {
+        if (hasChatOrMessageLabel(c.phone_number, lbl)) labels.push(lbl);
+      }
+    }
+
+    const gp = c.game_progress || {};
+    const statusStr = c.deleted
+      ? `Lixeira(${gp._manual_deleted ? 'Manual' : 'Auto'}${gp._deleted_at ? ` ${getBrasiliaDateKey(new Date(gp._deleted_at))}` : ''})`
+      : 'Ativo';
+    const orig = c.created_at
+      ? getBrasiliaDateKey(new Date(c.created_at))
+      : c.purchase_date
+        ? getBrasiliaDateKey(new Date(c.purchase_date))
+        : '?';
+    const promoTag = gp._promo_3m_plan ? ' [Promo3M]' : '';
+
+    return `${c.client_name || 'Sem nome'} | ${c.phone_number || ''} | ${statusStr}${promoTag} | orig=${orig}${labels.length ? ` | etq=${labels.join(',')}` : ''} | apps=${subParts.join('; ') || 'nenhum'}${credPairs.length ? ` | creds=${credPairs.join(',')}` : ''}`;
+  };
+
+  const credentialsTable = s.allCreds
+    .map((cred: any) => {
+      const appName = CANONICAL_TO_NAME[getCanonicalServiceKey(cred.service)] || cred.service;
+      const used = credOccupancy.get(String(cred.id)) || 0;
+      const cap = getCapacityLimit(appName);
+      const daysLeft = cred.published_at ? getAccountDaysRemaining(cred.published_at, appName) : null;
+      const pubKey = cred.published_at ? getBrasiliaDateKey(new Date(cred.published_at)) : '?';
+      return `${appName} | ${cred.email} | senha=${cred.password || '?'} | pub=${pubKey} | venceEm=${daysLeft !== null ? `${daysLeft}d` : '?'} | uso=${used}/${cap < 999 ? cap : '∞'}`;
+    })
+    .join('\n');
+
+  const historyLines = s.logs
+    .slice(0, 100)
+    .map((l: any) => `${getBrasiliaDateKey(new Date(l.created_at))} | ${l.action} | ${String(l.details || '').slice(0, 120)}`)
+    .join('\n');
+
+  const chargeLogsLines = getSchedulerLogs()
+    .slice(0, 35)
+    .map((l) => `${getBrasiliaDateKey(new Date(l.timestamp))} | ${l.status} | ${l.clientName} (${l.phoneNumber}) | ${l.service} | ${l.stage}`)
+    .join('\n');
 
   const leads = getLeadsNotPurchasedList();
-  const leadCounts = {
-    total: leads.length,
-    lead1: leads.filter((l) => l.stage === 'lead-1').length,
-    lead2: leads.filter((l) => l.stage === 'lead-2').length,
-    waitingDelete: leads.filter((l) => l.stage === 'waiting_delete').length,
-    converted: leads.filter((l) => l.stage === 'converted').length
-  };
+  const leadsLines = leads
+    .slice(0, 80)
+    .map((l) => `${l.name} | ${l.phoneNumber} | ${l.stage} | entrada=${getBrasiliaDateKey(new Date(l.firstMessageAt))}${l.isProtectedAcompanhar ? ' [ACOMPANHAR]' : ''}`)
+    .join('\n');
 
   const sched = getSchedulerState();
   const ws = getWhatsAppStatus();
   const usage = getSystemAndAiUsageSnapshot();
 
-  const liveOpsBlock = `ESTADO REAL DO SISTEMA AGORA (${getBrasiliaDateKey()}):
-- WhatsApp: ${ws.state} (${ws.userPhone || 'N/A'})
-- Clientes ativos: ${activeClients.length} | Credenciais visíveis: ${visibleCreds.length} (${Object.entries(credsByApp).map(([k, v]) => `${k}: ${v}`).join(', ') || 'nenhuma'})
-- Contas de credenciais vencidas/vencendo (<= 5d): ${expiringCreds.length ? expiringCreds.slice(0, 8).join('; ') : 'nenhuma'}
-- Contas de credenciais lotadas: ${fullCreds.length ? fullCreds.slice(0, 8).join('; ') : 'nenhuma'}
-- Leads registrados: ${leadCounts.total} (lead-1: ${leadCounts.lead1}, lead-2: ${leadCounts.lead2}, aguardando exclusão: ${leadCounts.waitingDelete}, convertidos: ${leadCounts.converted})
-- Agendador de cobranças: ${sched.enabled ? 'Ativo' : 'Pausado'} | Reativação: ${sched.enableReactivation ? 'Ativa' : 'Pausada'} | Promo Cliente: ${sched.enableClientPromo ? 'Ativa' : 'Pausada'} | Último ciclo: ${sched.lastCycleAt || 'ainda não rodou'}
-- AWS EC2: Limite crítico ${usage.aws.ec2OverallPct}% | RAM ${usage.aws.ramUsedMb}/${usage.aws.ramTotalMb}MB (${usage.aws.ramUsedPct}%) | Disco ${usage.aws.diskUsedGb}/${usage.aws.diskTotalGb}GB (${usage.aws.diskUsedPct}%) | Saída ${usage.aws.netOutGb}/${usage.aws.maxFreeNetOutGb}GB (${usage.aws.netOutUsedPct}%) | Horas mês ${usage.aws.hoursElapsedMonth}/${usage.aws.maxFreeHoursMonth}h (${usage.aws.hoursUsedPct}%) | Ref. mês ~US$ ${usage.aws.referencePaidUsdMonth.toFixed(2)}
-- Gemini API: Cota gratuita ${usage.gemini.geminiOverallPct}% | Hoje ${usage.gemini.today.requests}/${usage.gemini.maxFreeRpd} reqs (${usage.gemini.rpdUsedPct}%) | Projeção dia ${usage.gemini.projectedRpdPct}% | Erros 429 hoje: ${usage.gemini.today.errors429 || 0}`;
+  const prompt = `Você é a inteligência central privada do sistema EuDorama (eudorama.com), falando EXCLUSIVAMENTE com o dono (Orion) no WhatsApp dele.
+Você tem acesso COMPLETO aos dados reais e ao manual de regras do sistema abaixo.
 
-  const prompt = `Você é a assistente inteligente oficial da EuDorama conversando EXCLUSIVAMENTE com o dono (Orion) no WhatsApp pessoal dele.
-Você domina 100% o funcionamento do sistema eudorama.com (manual completo abaixo) e tem acesso aos dados reais do servidor agora.
-Responda à pergunta do Orion em português do Brasil, de forma clara, direta, útil e bem formatada para WhatsApp (use *negrito* e listas curtas quando ajudar). Não invente funcionalidades ou números fora do manual e dos dados reais.
+INSTRUÇÕES DE TRIANGULAÇÃO PROFUNDA:
+1. Entenda exatamente a intenção da pergunta do Orion (mesmo informal) e cruze TODAS as fontes abaixo: Clientes Ativos, Lixeira, Assinaturas (ini, vence, pago), Credenciais, Etiquetas do WhatsApp, history_logs, Logs de Cobrança, Leads, Infraestrutura e Regras Financeiras.
+2. Nunca invente nomes, datas, valores ou contagens. Ao contar "quantas pessoas", deduplice por cliente; ao contar "quantos apps", conte cada assinatura.
+3. Para valores/divisões, aplique as regras exatas (Viki/Kocowa/IQIYI/DramaBox = 70% Orion / 30% Iohanna; WeTV/Youku = 30% Orion / 70% Iohanna; Promoções = sempre 70% Orion / 30% Iohanna).
+4. Se alguma informação estiver parcial ou ambígua na base (ex.: pagamento antigo sem log no history_logs), seja 100% transparente explicando o que foi cruzado.
+5. Responda em português do Brasil, de forma clara, objetiva e bem formatada para WhatsApp (*negrito*, listas curtas).
 
 ${EUDORAMA_SYSTEM_KNOWLEDGE}
 
-${liveOpsBlock}
+=== 1. RESUMO FINANCEIRO & RECEBIMENTOS (hoje = ${getBrasiliaDateKey()}) ===
+- Clientes ativos: ${s.activeClientsCount} | Lixeira: ${s.trashedClientsCount}
+- Assinaturas ativas (em dia): ${s.activeSubCount} | Ticket médio: ${fmtBrl(s.avgTicket)}
+- Receita Mensal Bruta Ativa: ${fmtBrl(s.grossRevenue)} (Pendente/carência: ${fmtBrl(s.pendingRevenue)})
+- Custo mensal das contas: ${fmtBrl(s.totalAccountCosts)}
+- Lucro Líquido Mensal Atual (sem anúncios): ${fmtBrl(s.netProfitNoAds)} | Orion: ${fmtBrl(s.orionProfitNoAds)} (rec ${fmtBrl(s.orionRevenue)} - custo ${fmtBrl(s.orionCosts)}) | Iohanna: ${fmtBrl(s.iohannaProfitNoAds)} (rec ${fmtBrl(s.iohannaRevenue)} - custo ${fmtBrl(s.iohannaCosts)})
+- Por app:\n${appBreakdownText}
+- Vendas/Renovações hoje: ${s.soldTodayCount} | Bruto: ${fmtBrl(s.soldTodayGross)} | Orion: ${fmtBrl(s.soldTodayOrion)} | Iohanna: ${fmtBrl(s.soldTodayIohanna)}
+- Novos clientes: Hoje=${s.newClientsToday} | 7d=${s.newClients7d} | 30d=${s.newClients30d}
+- A RECEBER: Hoje=${s.recToday.count} (Bruto ${fmtBrl(s.recToday.gross)} | Orion ${fmtBrl(s.recToday.orion)}) | 7d=${s.rec7d.count} (Bruto ${fmtBrl(s.rec7d.gross)} | Orion ${fmtBrl(s.rec7d.orion)} | Iohanna ${fmtBrl(s.rec7d.iohanna)}) | 15d=${s.rec15d.count} (Bruto ${fmtBrl(s.rec15d.gross)} | Orion ${fmtBrl(s.rec15d.orion)}) | 30d=${s.rec30d.count} (Bruto ${fmtBrl(s.rec30d.gross)} | Orion ${fmtBrl(s.rec30d.orion)}) | Vencidos -5d..-1d=${s.recOverdue.count} (Bruto ${fmtBrl(s.recOverdue.gross)} | Orion ${fmtBrl(s.recOverdue.orion)})${customWin ? ` | Janela ${customDays}d=${customWin.count} (Bruto ${fmtBrl(customWin.gross)} | Orion ${fmtBrl(customWin.orion)})` : ''}
+- Lixeira automática: Hoje=${s.autoTrashedToday.length} | 7d=${s.autoTrashed7d.length} | 30d=${s.autoTrashed30dCount}
+- Projeção futuro (saldo 30d=${s.netGrowth30d >= 0 ? '+' : ''}${s.netGrowth30d}): 1m=${fmtBrl(s.proj1Month)} | 3m=${fmtBrl(s.proj3Months)} | 6m=${fmtBrl(s.proj6Months)}${datePaymentBlock}
+
+=== 2. INFRAESTRUTURA & OPERAÇÃO AO VIVO ===
+- WhatsApp: ${ws.state} (${ws.userPhone || 'N/A'}) | Agendador: ${sched.enabled ? 'Ativo' : 'Pausado'} | Reativação: ${sched.enableReactivation ? 'Ativa' : 'Pausada'} | PromoCliente: ${sched.enableClientPromo ? 'Ativa' : 'Pausada'} | Último ciclo: ${sched.lastCycleAt || 'N/A'}
+- AWS EC2: Limite crítico ${usage.aws.ec2OverallPct}% | RAM ${usage.aws.ramUsedMb}/${usage.aws.ramTotalMb}MB (${usage.aws.ramUsedPct}%) | Disco ${usage.aws.diskUsedGb}/${usage.aws.diskTotalGb}GB (${usage.aws.diskUsedPct}%) | Saída ${usage.aws.netOutGb}/${usage.aws.maxFreeNetOutGb}GB (${usage.aws.netOutUsedPct}%) | Horas ${usage.aws.hoursElapsedMonth}/${usage.aws.maxFreeHoursMonth}h | Ref. mês ~US$ ${usage.aws.referencePaidUsdMonth.toFixed(2)}
+- Gemini API: Cota gratuita ${usage.gemini.geminiOverallPct}% | Hoje ${usage.gemini.today.requests}/${usage.gemini.maxFreeRpd} (${usage.gemini.rpdUsedPct}%) | Projeção dia ${usage.gemini.projectedRpdPct}% | 429s: ${usage.gemini.today.errors429 || 0}
+
+=== 3. CREDENCIAIS ATIVAS (${s.allCreds.length}) ===
+${credentialsTable || 'nenhuma'}
+
+=== 4. CLIENTES ATIVOS (${activeClients.length}) ===
+${activeClients.map(formatClientLine).join('\n') || 'nenhum'}
+
+=== 5. LIXEIRA RECENTE (${trashedClients.length} de ${s.trashedClientsCount}) ===
+${trashedClients.map(formatClientLine).join('\n') || 'nenhum'}
+
+=== 6. HISTORY_LOGS RECENTES (${Math.min(100, s.logs.length)}) ===
+${historyLines || 'nenhum'}
+
+=== 7. LOGS DE COBRANÇA WHATSAPP (últimos 35) ===
+${chargeLogsLines || 'nenhum'}
+
+=== 8. LEADS (${leads.length}) ===
+${leadsLines || 'nenhum'}
 
 Histórico recente da conversa:
 ${historyText}
@@ -1262,15 +1288,24 @@ Pergunta atual do Orion:
 
 Responda APENAS JSON válido: {"replyText": string}`;
 
-  const parsed = await callGeminiAdminJson(prompt, 1100);
-  if (parsed?.replyText) {
-    await replySelf(event, String(parsed.replyText));
+  const res = await callGeminiWithFallback({
+    feature: 'privado_credenciais',
+    parts: [{ text: prompt }],
+    temperature: 0.15,
+    maxOutputTokens: 1600,
+    jsonMode: true,
+    timeoutMs: 30_000,
+    models: ['gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
+  });
+
+  if (res.ok && res.json?.replyText) {
+    await replySelf(event, String(res.json.replyText));
     return;
   }
 
   await replySelf(
     event,
-    `Desculpe, tive uma instabilidade momentânea ao montar a resposta. Pode repetir sua pergunta?`
+    `📊 *Resumo Atual*\n\n• Clientes ativos: *${s.activeClientsCount}* | Receita Bruta: *${fmtBrl(s.grossRevenue)}*\n• Lucro Líquido (sem anúncios): *${fmtBrl(s.netProfitNoAds)}*\n• A receber nos próximos 7 dias: Bruto *${fmtBrl(s.rec7d.gross)}* | *Orion: ${fmtBrl(s.rec7d.orion)}* (${s.rec7d.count} contas)\n\n_(Houve uma instabilidade temporária na IA ao detalhar; tente perguntar novamente.)_`
   );
 }
 
@@ -1367,12 +1402,9 @@ Responda APENAS JSON válido:
       await replySelf(event, parsed.replyText || 'Não entendi bem o pedido. Pode me dizer o que você precisa?');
       return;
     }
-    case 'finance_query': {
-      await executeFinanceQuery(event, cleanText);
-      return;
-    }
+    case 'finance_query':
     case 'system_knowledge': {
-      await executeSystemOrOpsQuery(event, cleanText, historyText);
+      await executeDeepTriangulatedQuery(event, cleanText, historyText);
       return;
     }
     case 'calculate_commission': {
