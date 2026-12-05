@@ -332,24 +332,24 @@ async function executeTvAutomationJob(params: {
 }
 
 async function handleTvPhotoFlow(event: IncomingWhatsAppMessageEvent, client: any): Promise<boolean> {
-  if (!event.imageBase64) return false;
+  if (!event.imageBase64 || event.mediaHandled) return false;
 
-  const prompt = `Analise esta imagem enviada por uma cliente no WhatsApp.
-Regras para identificar se é uma tela de login na TV (Viki ou iQIYI):
-1. Só marque "isTvCodeScreen": true se a foto mostrar claramente uma tela de TV/aparelho pedindo para digitar um código de ativação/login (código curto de 4 a 8 letras/números). Comprovantes de PIX, fotos de doramas/cenas ou outras imagens devem retornar "isTvCodeScreen": false.
-2. Identificação do app:
-   - "viki": as telas de login na TV da Viki são SEMPRE AZUIS e/ou mostram viki.com/samsung, viki.com/lgtv, viki.com/androidtv ou logotipo Viki.
-   - "iqiyi": as telas de login na TV da iQIYI NUNCA são azuis (geralmente fundo escuro/preto/verde/branco) e/ou mostram iq.com/tv ou logotipo iQIYI.
-3. Quando "app" for "viki", identifique "tvModel":
-   - Se mostrar "/samsung" ou "samsungtv" ou Samsung -> "samsung"
-   - Se mostrar "/lg" ou "lgtv" ou LG -> "lg"
-   - Se mostrar "/android" ou "androidtv" ou Android -> "android"
-   - Se não der para ler a URL no Viki -> "android"
-4. Extraia "tvCode": apenas letras e números do código exibido na tela (sem espaços ou hífens).
-Legenda enviada pela cliente: "${event.text || ''}"
+  const captionLower = String(event.text || '').toLowerCase();
+  if (
+    captionLower &&
+    /\b(pix|comprovante|paguei|pago|transfer[eê]ncia|recibo|pagamento|r\$)\b/i.test(captionLower) &&
+    !/\b(tv|c[oó]digo|cod|conectar|tela)\b/i.test(captionLower)
+  ) {
+    return false;
+  }
 
-Responda APENAS JSON válido neste formato:
-{"isTvCodeScreen": boolean, "app": "viki" | "iqiyi" | null, "tvModel": "samsung" | "lg" | "android" | null, "tvCode": string | null}`;
+  const prompt = `Analise a imagem enviada no WhatsApp.
+1. "isTvCodeScreen": true SOMENTE se mostrar tela de TV/aparelho pedindo código de login/ativação (4-8 letras/números). Comprovantes PIX/cenas = false.
+2. "app": "viki" (tela AZUL, viki.com/samsung|lgtv|androidtv ou logo Viki) ou "iqiyi" (NUNCA azul, geralmente escura/verde/branca, iq.com/tv ou logo iQIYI).
+3. Se "viki", "tvModel": "samsung" (/samsung), "lg" (/lg), senão "android".
+4. "tvCode": 4-8 letras/números sem espaço/hífen.
+Legenda: "${event.text || ''}"
+JSON: {"isTvCodeScreen": boolean, "app": "viki"|"iqiyi"|null, "tvModel": "samsung"|"lg"|"android"|null, "tvCode": string|null}`;
 
   const parsed = await callGeminiJson([
     { text: prompt },
@@ -367,6 +367,7 @@ Responda APENAS JSON válido neste formato:
   const tvCode = String(parsed.tvCode || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
   if (!app || !/^[a-zA-Z0-9]{4,8}$/.test(tvCode)) return false;
 
+  event.mediaHandled = true;
   pendingTvRequests.delete(client.id);
   const tvModel: VikiTvModel =
     parsed.tvModel === 'samsung' || parsed.tvModel === 'lg' || parsed.tvModel === 'android'
@@ -400,19 +401,48 @@ function detectTvModelFromText(text: string): VikiTvModel | null {
   return null;
 }
 
+function extractStrictTvCodeTokens(text: string): string[] {
+  const tokens = text
+    .replace(/[-–—]/g, '')
+    .split(/\s+/)
+    .map((t) => t.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, ''))
+    .filter((t) => /^[a-zA-Z0-9]{4,8}$/.test(t) && (/\d/.test(t) || t === t.toUpperCase()));
+  return tokens;
+}
+
+function tryParseTvCodeLocally(text: string): { tvCode: string; app: 'viki' | 'iqiyi' | null; tvModel: VikiTvModel | null } | null {
+  const trimmed = text.trim();
+  const compact = trimmed.replace(/[\s-]/g, '');
+  if (/^[a-zA-Z0-9]{4,8}$/.test(compact) && (/\d/.test(compact) || compact === compact.toUpperCase())) {
+    return { tvCode: compact, app: null, tvModel: null };
+  }
+
+  const app = detectAppFromText(trimmed);
+  const tvModel = detectTvModelFromText(trimmed);
+  const tokens = extractStrictTvCodeTokens(trimmed);
+  // Ignora palavras de marca em caixa alta (ex: LG, TV, VIKI, IQIYI, SAMSUNG)
+  const codeCandidates = tokens.filter((t) => !/^(VIKI|IQIYI|IQYI|TV|LG|TCL|SONY|AOC|PASS|PLUS|VIP)$/i.test(t));
+
+  if (app && codeCandidates.length === 1) {
+    return { tvCode: codeCandidates[0], app, tvModel };
+  }
+  return null;
+}
+
 function looksLikeTvCodeMessage(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length < 4 || trimmed.length > 180) return false;
 
-  // Código curto isolado (ex: "A1B2C3", "482910", "X7K9P")
   const compact = trimmed.replace(/[\s-]/g, '');
   if (/^[a-zA-Z0-9]{4,8}$/.test(compact) && (/\d/.test(compact) || compact === compact.toUpperCase())) {
     return true;
   }
 
   const hasTvContext = /\b(tv|c[oó]digo|cod|conectar|ativar|viki|iqiyi|iqyi|iqi|tela|apareceu|samsung|lg|android)\b/i.test(trimmed);
-  const hasCodeToken = /\b[a-zA-Z0-9]{4,8}\b/.test(trimmed.replace(/[-]/g, ''));
-  return hasTvContext && hasCodeToken;
+  const tokens = extractStrictTvCodeTokens(trimmed).filter(
+    (t) => !/^(VIKI|IQIYI|IQYI|TV|LG|TCL|SONY|AOC|PASS|PLUS|VIP)$/i.test(t)
+  );
+  return hasTvContext && tokens.length > 0;
 }
 
 async function handleTvTextFlow(event: IncomingWhatsAppMessageEvent, client: any): Promise<boolean> {
@@ -514,33 +544,33 @@ Responda APENAS JSON: {"tvModel": "samsung" | "lg" | "android" | null}`
   }
 
   // 2. Nova mensagem de texto com possível código de TV
-  if (!looksLikeTvCodeMessage(text)) return false;
+  const localTv = tryParseTvCodeLocally(text);
+  let tvCode = localTv?.tvCode || '';
+  let app: 'viki' | 'iqiyi' | null = localTv?.app || null;
+  let tvModel: VikiTvModel | null = localTv?.tvModel || null;
 
-  const prompt = `Analise esta mensagem de texto enviada por uma cliente no WhatsApp privado:
-"${text}"
+  if (!localTv) {
+    if (!looksLikeTvCodeMessage(text)) return false;
 
-Regras:
-1. Marque "isTvCodeMessage": true SOMENTE se a cliente estiver enviando ou informando um código de ativação/login de TV (4 a 8 letras/números), ex: "meu código é ABCD12", "123456", "código viki samsung 987654", "conecta na tv X1Y2Z3".
-   Não confunda com pedidos de senha/login, valores em reais, telefones ou conversas comuns.
-2. Extraia "tvCode": apenas letras e números do código (4 a 8 caracteres, sem espaços ou hífens).
-3. Extraia "app": "viki" ou "iqiyi" SOMENTE se a cliente mencionou o nome do app na mensagem; caso contrário null.
-4. Extraia "tvModel": se mencionou Samsung -> "samsung"; se mencionou LG -> "lg"; se mencionou Android/Google TV/TCL/Philips/Sony/TV Box -> "android"; caso contrário null.
+    const prompt = `Mensagem privada: "${text}"
+"isTvCodeMessage": true SOMENTE se enviar código de ativação de TV (4-8 letras/números), NÃO confundir com senha/valor/telefone.
+"tvCode": 4-8 letras/números sem espaço/hífen.
+"app": "viki"|"iqiyi"|null (só se citado).
+"tvModel": "samsung"|"lg"|"android"|null.
+JSON: {"isTvCodeMessage": boolean, "tvCode": string|null, "app": "viki"|"iqiyi"|null, "tvModel": "samsung"|"lg"|"android"|null}`;
 
-Responda APENAS JSON válido:
-{"isTvCodeMessage": boolean, "tvCode": string | null, "app": "viki" | "iqiyi" | null, "tvModel": "samsung" | "lg" | "android" | null}`;
+    const parsed = await callGeminiJson([{ text: prompt }], 'privado_tv');
+    if (!parsed?.isTvCodeMessage || !parsed?.tvCode) return false;
 
-  const parsed = await callGeminiJson([{ text: prompt }], 'privado_tv');
-  if (!parsed?.isTvCodeMessage || !parsed?.tvCode) return false;
+    tvCode = String(parsed.tvCode || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
+    if (!/^[a-zA-Z0-9]{4,8}$/.test(tvCode)) return false;
 
-  const tvCode = String(parsed.tvCode || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
-  if (!/^[a-zA-Z0-9]{4,8}$/.test(tvCode)) return false;
-
-  const app: 'viki' | 'iqiyi' | null =
-    parsed.app === 'viki' ? 'viki' : parsed.app === 'iqiyi' ? 'iqiyi' : detectAppFromText(text);
-  const tvModel: VikiTvModel | null =
-    parsed.tvModel === 'samsung' || parsed.tvModel === 'lg' || parsed.tvModel === 'android'
-      ? parsed.tvModel
-      : detectTvModelFromText(text);
+    app = parsed.app === 'viki' ? 'viki' : parsed.app === 'iqiyi' ? 'iqiyi' : detectAppFromText(text);
+    tvModel =
+      parsed.tvModel === 'samsung' || parsed.tvModel === 'lg' || parsed.tvModel === 'android'
+        ? parsed.tvModel
+        : detectTvModelFromText(text);
+  }
 
   if (!app) {
     pendingTvRequests.set(client.id, {
@@ -594,14 +624,16 @@ async function handleCredentialRequestFlow(event: IncomingWhatsAppMessageEvent, 
   const lastAt = privateCredCooldowns.get(client.id) || 0;
   if (Date.now() - lastAt < 60 * 1000) return false;
 
-  const prompt = `Analise a mensagem enviada por uma cliente no WhatsApp privado:
-"${event.text}"
+  const obviousCredRequest =
+    /^(?:oi[\s,!.]*)?(?:qual\s+(?:[eé]\s+)?(?:o\s+)?(?:meu\s+|a\s+minha\s+)?(?:login|e-?mail|senha|acesso)|(?:me\s+)?(?:manda|envia|passa|inform[ae])\s+(?:o\s+|a\s+|os\s+)?(?:meu\s+|minha\s+|meus\s+)?(?:login|e-?mail|senha|acesso|dados|credenciais)|esqueci\s+(?:a\s+|minha\s+)?senha|quais\s+(?:s[aã]o\s+)?(?:os\s+)?meus\s+dados)/i.test(
+      event.text.trim()
+    );
 
-A cliente está pedindo o e-mail e/ou a senha (login/acesso) da conta dela?
-Responda APENAS JSON válido: {"wantsCredentials": boolean}`;
-
-  const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais');
-  if (!parsed?.wantsCredentials) return false;
+  if (!obviousCredRequest) {
+    const prompt = `Mensagem privada: "${event.text}"\nA cliente está pedindo e-mail/senha/login da conta dela?\nJSON: {"wantsCredentials": boolean}`;
+    const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais');
+    if (!parsed?.wantsCredentials) return false;
+  }
 
   const creds = await getActiveServicesAndCredentialsForClient(client);
   if (creds.length === 0) return false;

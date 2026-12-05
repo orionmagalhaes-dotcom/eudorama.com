@@ -59,28 +59,40 @@ try {
   }
 } catch { }
 
+let labelsSaveTimer: NodeJS.Timeout | null = null;
 function saveLabelsToFile() {
-  try {
-    const dir = path.dirname(LABELS_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const tmp = `${LABELS_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(Array.from(labelsById.values()), null, 2), 'utf-8');
-    fs.renameSync(tmp, LABELS_FILE);
-  } catch { }
+  if (labelsSaveTimer) return;
+  labelsSaveTimer = setTimeout(() => {
+    labelsSaveTimer = null;
+    try {
+      const dir = path.dirname(LABELS_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const tmp = `${LABELS_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(Array.from(labelsById.values())), 'utf-8');
+      fs.renameSync(tmp, LABELS_FILE);
+    } catch { }
+  }, 1500);
+  labelsSaveTimer.unref?.();
 }
 
+let chatLabelsSaveTimer: NodeJS.Timeout | null = null;
 function saveChatLabelsToFile() {
-  try {
-    const dir = path.dirname(CHAT_LABELS_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const obj: Record<string, string[]> = {};
-    chatLabelAssociations.forEach((targets, key) => {
-      if (targets.size > 0) obj[key] = Array.from(targets);
-    });
-    const tmp = `${CHAT_LABELS_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf-8');
-    fs.renameSync(tmp, CHAT_LABELS_FILE);
-  } catch { }
+  if (chatLabelsSaveTimer) return;
+  chatLabelsSaveTimer = setTimeout(() => {
+    chatLabelsSaveTimer = null;
+    try {
+      const dir = path.dirname(CHAT_LABELS_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const obj: Record<string, string[]> = {};
+      chatLabelAssociations.forEach((targets, key) => {
+        if (targets.size > 0) obj[key] = Array.from(targets);
+      });
+      const tmp = `${CHAT_LABELS_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(obj), 'utf-8');
+      fs.renameSync(tmp, CHAT_LABELS_FILE);
+    } catch { }
+  }, 1500);
+  chatLabelsSaveTimer.unref?.();
 }
 
 export function getPhoneDigitsVariants(phoneOrJid: string): string[] {
@@ -350,6 +362,7 @@ export type IncomingWhatsAppMessageEvent = {
   documentBase64?: string;
   documentMimeType?: string;
   documentFileName?: string;
+  mediaHandled?: boolean;
   rawMessage?: proto.IWebMessageInfo;
 };
 
@@ -671,13 +684,17 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
               ''
             ).trim();
 
+            const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
             let imageBase64: string | undefined;
             let imageMimeType: string | undefined;
             if (!msg?.key?.fromMe && msgContent?.imageMessage) {
-              const buf = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
-              if (buf && Buffer.isBuffer(buf)) {
-                imageBase64 = buf.toString('base64');
-                imageMimeType = msgContent.imageMessage.mimetype || 'image/jpeg';
+              const imgLen = Number(msgContent.imageMessage.fileLength || 0);
+              if (imgLen <= MAX_MEDIA_BYTES) {
+                const buf = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
+                if (buf && Buffer.isBuffer(buf)) {
+                  imageBase64 = buf.toString('base64');
+                  imageMimeType = msgContent.imageMessage.mimetype || 'image/jpeg';
+                }
               }
             }
 
@@ -685,9 +702,10 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
             let documentMimeType: string | undefined;
             let documentFileName: string | undefined;
             if (!msg?.key?.fromMe && docMsg) {
+              const docLen = Number(docMsg.fileLength || 0);
               const mime = String(docMsg.mimetype || '').toLowerCase();
               const fileName = String(docMsg.fileName || '');
-              if (mime.includes('pdf') || /\.pdf$/i.test(fileName)) {
+              if (docLen <= MAX_MEDIA_BYTES && (mime.includes('pdf') || /\.pdf$/i.test(fileName))) {
                 const targetMsg = msgContent?.documentWithCaptionMessage?.message
                   ? ({ ...msg, message: msgContent.documentWithCaptionMessage.message } as proto.IWebMessageInfo)
                   : msg;
