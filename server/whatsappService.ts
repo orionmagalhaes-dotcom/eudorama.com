@@ -4,6 +4,7 @@ import makeWASocket, {
   useMultiFileAuthState,
   makeCacheableSignalKeyStore,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   downloadMediaMessage,
   type WASocket,
   type ConnectionState,
@@ -543,7 +544,11 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
 
     try {
       const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-      const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1017531287] as [number, number, number] }));
+      const waWeb = await fetchLatestWaWebVersion().catch(() => null);
+      const version =
+        waWeb?.isLatest && Array.isArray(waWeb.version)
+          ? waWeb.version
+          : (await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1057568012] as [number, number, number] }))).version;
 
       sock = makeWASocket({
         version,
