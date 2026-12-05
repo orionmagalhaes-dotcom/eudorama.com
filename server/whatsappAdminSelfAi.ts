@@ -1,4 +1,4 @@
-import { createClient } from '@supabase/supabase-js';
+import { getServerSupabase } from './supabaseServer.ts';
 import {
   getPhoneDigitsVariants,
   getWhatsAppStatus,
@@ -19,16 +19,7 @@ import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWork
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import { callGeminiWithFallback } from './geminiClient.ts';
 
-const SUPABASE_URL =
-  process.env.SUPABASE_URL ||
-  process.env.VITE_SUPABASE_URL ||
-  'https://mhiormzpctfoyjbrmxfz.supabase.co';
-const SUPABASE_ANON_KEY =
-  process.env.SUPABASE_ANON_KEY ||
-  process.env.VITE_SUPABASE_ANON_KEY ||
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1oaW9ybXpwY3Rmb3lqYnJteGZ6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjU4NTkwNjUsImV4cCI6MjA4MTQzNTA2NX0.y5rfFm0XHsieEZ2fCDH6tq5sZI7mqo8V_tYbbkKWroQ';
-
-const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const supabase = getServerSupabase();
 
 const CANONICAL_TO_NAME: Record<string, string> = {
   viki: 'Viki Pass',

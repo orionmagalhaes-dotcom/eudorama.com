@@ -6,7 +6,43 @@ import { User, ClientDBRow, Dorama, AdminUserDBRow, SubscriptionDetail, HistoryL
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'https://mhiormzpctfoyjbrmxfz.supabase.co';
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1oaW9ybXpwY3Rmb3lqYnJteGZ6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjU4NTkwNjUsImV4cCI6MjA4MTQzNTA2NX0.y5rfFm0XHsieEZ2fCDH6tq5sZI7mqo8V_tYbbkKWroQ';
 
-export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const SUPABASE_RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 520, 522, 524]);
+
+const resilientBrowserSupabaseFetch: typeof fetch = async (input: any, init?: any) => {
+  const method = String(init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+  const isRead = method === 'GET' || method === 'HEAD';
+  const maxAttempts = isRead ? 3 : 1;
+  let lastError: unknown = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    const externalSignal: AbortSignal | undefined = init?.signal;
+    const onAbort = () => controller.abort();
+    externalSignal?.addEventListener?.('abort', onAbort, { once: true });
+
+    try {
+      const res = await fetch(input, { ...init, signal: controller.signal });
+      if (isRead && SUPABASE_RETRYABLE_STATUS.has(res.status) && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 500 * attempt));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+      if (externalSignal?.aborted || attempt >= maxAttempts) break;
+      await new Promise((r) => setTimeout(r, 500 * attempt));
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener?.('abort', onAbort);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Falha de conexão com o Supabase');
+};
+
+export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  global: { fetch: resilientBrowserSupabaseFetch }
+});
 const INFINITY_PAY_PAYMENT_CHECK_URL = 'https://api.infinitepay.io/invoices/public/checkout/payment_check';
 const INFINITY_PAY_API_BASE_PATH = '/api/infinitypay';
 const INFINITY_PAY_PAYMENT_CHECK_PATH = `${INFINITY_PAY_API_BASE_PATH}/payment-check`;
