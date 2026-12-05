@@ -326,6 +326,7 @@ export const saveClientToDB = async (client: Partial<ClientDBRow>): Promise<{ su
     } else if (payload.deleted === false && oldData?.deleted) {
       const currentProgress = { ...(payload.game_progress || oldData?.game_progress || {}) };
       delete (currentProgress as any)._deleted_at;
+      delete (currentProgress as any)._manual_deleted;
       payload.game_progress = currentProgress;
     }
 
