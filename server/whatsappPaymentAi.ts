@@ -107,6 +107,7 @@ type PendingPaymentSelection = {
   jid: string;
   phoneDigits: string;
   amount: number;
+  recipientName?: string | null;
   receiptMessageId?: string;
   options: ClientSubItem[];
   createdAtMs: number;
@@ -298,8 +299,7 @@ async function renewClientSubscriptions(
       // Se venceu há mais de 15 dias, renova a partir de hoje; caso contrário, mantém o ciclo somando 30 dias
       const nextStart = daysSinceExpiry > 15 ? now : currentExpiry;
       const nextIso = nextStart.toISOString();
-      const paidAtIso = now.toISOString();
-      subs[item.index] = `${serviceName}|${nextIso}|0|${months}||${paidAtIso}`;
+      subs[item.index] = `${serviceName}|${nextIso}|0|${months}||${nextIso}`;
       newExpiry = calculateExpiry(nextIso, months);
     }
 
@@ -426,7 +426,8 @@ async function finalizePaymentReplyAndNotify(
   client: any,
   renewedItems: RenewedSubWithCred[],
   amount: number,
-  isNewClient: boolean
+  isNewClient: boolean,
+  recipientName?: string | null
 ) {
   const isPromotional = isPromotionalPayment(client, renewedItems, amount);
   const gp = client?.game_progress || {};
@@ -448,12 +449,19 @@ async function finalizePaymentReplyAndNotify(
 
   await replyPrivate(event, buildFriendlyThankYou(client, renewedItems, amount));
 
-  // Registra no history_logs para rastreabilidade exata por data/app/valor
+  const recipientLabel = recipientName
+    ? /iohanna/i.test(recipientName)
+      ? 'Iohanna Brena'
+      : /orion/i.test(recipientName)
+        ? 'Orion Saimon'
+        : recipientName
+    : null;
+
   try {
     const appList = renewedItems.map((r) => r.serviceName).join(', ');
     await supabase.from('history_logs').insert({
       action: isNewClient ? 'Assinatura Adicionada' : 'Assinatura Renovada',
-      details: `${client.client_name || 'Cliente'} (${client.phone_number || event.phoneDigits}) - Apps: ${appList} - Valor: R$ ${amount.toFixed(2).replace('.', ',')}`
+      details: `${client.client_name || 'Cliente'} (${client.phone_number || event.phoneDigits}) - Apps: ${appList} - Valor: R$ ${amount.toFixed(2).replace('.', ',')}${recipientLabel ? ` - Recebedor: ${recipientLabel}` : ''}`
     });
   } catch { }
 
@@ -463,6 +471,7 @@ async function finalizePaymentReplyAndNotify(
     amount,
     isNewClient,
     isPromotional,
+    recipientName: recipientLabel,
     items: renewedItems
   });
 }
@@ -620,7 +629,7 @@ Responda APENAS JSON válido: {"matched": boolean, "selectedNumbers": number[]}`
   if (!targetClient) return false;
 
   const renewed = await renewClientSubscriptions(targetClient, chosen, pending.receiptMessageId, event.jid);
-  await finalizePaymentReplyAndNotify(event, targetClient, renewed, pending.amount, Boolean(pending.isNewClient));
+  await finalizePaymentReplyAndNotify(event, targetClient, renewed, pending.amount, Boolean(pending.isNewClient), pending.recipientName);
   console.log(`[Pagamento IA] ✅ Ativado/renovado após confirmação de ${targetClient.client_name}: ${renewed.map((r) => r.serviceName).join(', ')}`);
   return true;
 }
@@ -645,8 +654,9 @@ async function handleReceiptMedia(event: IncomingWhatsAppMessageEvent, client: a
 
   const prompt = `Analise este arquivo (imagem/print ou PDF) enviado no WhatsApp.
 1. "isValidReceipt": true SOMENTE se for comprovante de pagamento/PIX/transferência concluído E o recebedor/favorecido for "Orion Saimon Magalhães Costa" (ou Orion Saimon/Magalhaes) ou "Iohanna Brena" (ou Iohanna).
-2. "amount": valor numérico pago em reais (ex: 24.90).
-3. "payerName": nome do pagador/remetente, se visível.
+2. "recipientName": indique exatamente "Orion Saimon" ou "Iohanna Brena" conforme quem recebeu o valor no comprovante (ou o nome completo exibido no campo recebedor/favorecido).
+3. "amount": valor numérico pago em reais (ex: 24.90).
+4. "payerName": nome do pagador/remetente, se visível.
 JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": string|null, "amount": number|null}`;
 
   const mediaPart = hasPdf
@@ -661,6 +671,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
   event.mediaHandled = true;
   processedReceiptKeys.add(mediaKey);
   const amount = Number(parsed.amount);
+  const recipientName = parsed.recipientName ? String(parsed.recipientName).trim() : null;
   const receiptMessageId = event.rawMessage?.key?.id || undefined;
   const now = new Date();
 
@@ -686,7 +697,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
       await removeChatLabelByName(event.jid, 'lead-1');
       await removeChatLabelByName(event.jid, 'lead-2');
       const renewed = await renewClientSubscriptions(created, items, receiptMessageId, event.jid);
-      await finalizePaymentReplyAndNotify(event, created, renewed, amount, true);
+      await finalizePaymentReplyAndNotify(event, created, renewed, amount, true, recipientName);
       console.log(`[Pagamento IA] 🆕✅ Cliente novo ativado (${created.phone_number}): ${renewed.map((r) => r.serviceName).join(', ')}`);
     };
 
@@ -721,6 +732,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
         jid: event.jid,
         phoneDigits: event.phoneDigits,
         amount,
+        recipientName,
         receiptMessageId,
         options: candidates,
         createdAtMs: Date.now()
@@ -764,7 +776,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
   if (amount >= 24 && amount <= 26) {
     const vikiSub = subs.find((s) => s.canonicalKey === 'viki') || makeNewSubItem('Viki Pass', 'viki', 24.9);
     const renewed = await renewClientSubscriptions(client, [vikiSub], receiptMessageId, event.jid);
-    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false);
+    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName);
     console.log(`[Pagamento IA] ✅ Viki renovado/adicionado (R$ ${amount}) para ${client.client_name}.`);
     return true;
   }
@@ -773,7 +785,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
   if (amount >= 19 && amount <= 21) {
     const iqiyiSub = subs.find((s) => s.canonicalKey === 'iqiyi') || makeNewSubItem('IQIYI', 'iqiyi', 19.9);
     const renewed = await renewClientSubscriptions(client, [iqiyiSub], receiptMessageId, event.jid);
-    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false);
+    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName);
     console.log(`[Pagamento IA] ✅ iQIYI renovado/adicionado (R$ ${amount}) para ${client.client_name}.`);
     return true;
   }
@@ -786,7 +798,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
 
     if (tierApps.length === 1) {
       const renewed = await renewClientSubscriptions(client, [tierApps[0]], receiptMessageId, event.jid);
-      await finalizePaymentReplyAndNotify(event, client, renewed, amount, false);
+      await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName);
       console.log(`[Pagamento IA] ✅ ${tierApps[0].serviceName} renovado (R$ ${amount}) para ${client.client_name}.`);
       return true;
     }
@@ -805,6 +817,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
       jid: event.jid,
       phoneDigits: event.phoneDigits,
       amount,
+      recipientName,
       receiptMessageId,
       options: candidates,
       createdAtMs: Date.now()
@@ -836,7 +849,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
   if (matchingSubsets.length > 0) {
     const bestSubset = matchingSubsets[0];
     const renewed = await renewClientSubscriptions(client, bestSubset, receiptMessageId, event.jid);
-    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false);
+    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName);
     console.log(
       `[Pagamento IA] ✅ Combo/soma (R$ ${amount}) renovado para ${client.client_name}: ${renewed.map((r) => r.serviceName).join(', ')}`
     );
