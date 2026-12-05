@@ -1,4 +1,5 @@
 import { getServerSupabase } from './supabaseServer.ts';
+import { isAuthorizedAdminPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import path from 'path';
 import fs from 'fs';
 import {
@@ -183,6 +184,7 @@ export function markLeadAsConverted(phoneDigits: string, jid: string) {
 }
 
 async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent): Promise<void> {
+  if (!event.fromMe && isAuthorizedAdminPhone(event.phoneDigits)) return;
   loadLeadsFromFile();
   const clientVariants = await getAllClientPhoneVariants();
   const knownClient = isKnownClientPhone(event.phoneDigits, clientVariants);
@@ -216,6 +218,10 @@ async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent):
 
   // Incoming message (!fromMe) from a number NOT in active or deleted clients
   if (!existingLead || existingLead.stage === 'converted' || existingLead.stage === 'chat_deleted') {
+    if (mentionsNonMonthlyPlan(event.text)) {
+      console.log(`[Leads] 🤫 Assunto não mensal detectado para ${event.phoneDigits} — IA em silêncio.`);
+      return;
+    }
     const leadId = existingLead?.id || normalizeLeadPhone(event.phoneDigits, event.jid);
     const record: WhatsAppLeadRecord = {
       id: leadId,

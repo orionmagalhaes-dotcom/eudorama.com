@@ -22,6 +22,7 @@ import {
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import { callGeminiWithFallback } from './geminiClient.ts';
+import { isAuthorizedAdminPhone } from './adminAccess.ts';
 import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
 import { getSystemAndAiUsageSnapshot } from './usageTracker.ts';
 import { getSchedulerLogs, getSchedulerState } from './whatsappChargeScheduler.ts';
@@ -140,10 +141,20 @@ type SelfChatTurn = {
   ts: number;
 };
 
-const selfChatHistory: SelfChatTurn[] = [];
+const selfChatHistoryBySender = new Map<string, SelfChatTurn[]>();
 const sentAiMsgIds = new Set<string>();
 const recentSentAiTexts = new Map<string, number>();
 const processedIncomingIds = new Set<string>();
+
+function getSenderHistory(event: IncomingWhatsAppMessageEvent): SelfChatTurn[] {
+  const key = event.fromMe ? 'owner-self' : String(event.phoneDigits || event.jid || 'admin-partner');
+  let list = selfChatHistoryBySender.get(key);
+  if (!list) {
+    list = [];
+    selfChatHistoryBySender.set(key, list);
+  }
+  return list;
+}
 
 function getGeminiApiKey(): string {
   return String(process.env.API_GEMINI || process.env.GEMINI_API_KEY || '').trim();
@@ -231,10 +242,12 @@ function getBrasiliaDateKey(date: Date = new Date()): string {
 }
 
 function isSelfChatEvent(event: IncomingWhatsAppMessageEvent): boolean {
-  if (!event.fromMe) return false;
-  if (!event.jid || event.jid.endsWith('@g.us')) return false;
+  if (!event.jid || event.jid.endsWith('@g.us') || !event.phoneDigits) return false;
+  if (!event.fromMe) {
+    return isAuthorizedAdminPhone(event.phoneDigits);
+  }
   const myPhone = String(getWhatsAppStatus().userPhone || '').replace(/\D/g, '');
-  if (!myPhone || !event.phoneDigits) return false;
+  if (!myPhone) return false;
   const myVariants = new Set(getPhoneDigitsVariants(myPhone));
   return getPhoneDigitsVariants(event.phoneDigits).some((v) => myVariants.has(v));
 }
@@ -257,8 +270,9 @@ async function replySelf(event: IncomingWhatsAppMessageEvent, text: string) {
   const clean = text.trim();
   registerSentSelfText(clean);
 
-  selfChatHistory.push({ role: 'assistant', text: clean, ts: Date.now() });
-  while (selfChatHistory.length > 12) selfChatHistory.shift();
+  const history = getSenderHistory(event);
+  history.push({ role: 'assistant', text: clean, ts: Date.now() });
+  while (history.length > 12) history.shift();
 
   const res = await replyToGroupMessage(event.jid, clean);
   if (res.messageId) {
@@ -1435,15 +1449,16 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
     }
   }
 
+  const history = getSenderHistory(event);
   const cutoff = Date.now() - 30 * 60 * 1000;
-  while (selfChatHistory.length > 0 && selfChatHistory[0].ts < cutoff) {
-    selfChatHistory.shift();
+  while (history.length > 0 && history[0].ts < cutoff) {
+    history.shift();
   }
 
-  selfChatHistory.push({ role: 'admin', text: cleanText, ts: Date.now() });
-  while (selfChatHistory.length > 12) selfChatHistory.shift();
+  history.push({ role: 'admin', text: cleanText, ts: Date.now() });
+  while (history.length > 12) history.shift();
 
-  const historyText = selfChatHistory
+  const historyText = history
     .slice(-8)
     .map((t) => `${t.role === 'admin' ? 'Admin' : 'Assistente'}: ${t.text}`)
     .join('\n');
