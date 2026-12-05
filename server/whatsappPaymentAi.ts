@@ -12,6 +12,7 @@ import {
 import { getServicePrice } from '../services/pricingConfig.ts';
 import { recordGeminiUsage } from './usageTracker.ts';
 import { markLeadAsConverted } from './whatsappLeadManager.ts';
+import { notifyAdminPaymentSplit } from './whatsappAdminSelfAi.ts';
 
 const SUPABASE_URL =
   process.env.SUPABASE_URL ||
@@ -422,6 +423,32 @@ function buildFriendlyThankYou(client: any, renewedItems: RenewedSubWithCred[], 
   return `Pagamento de *${amountFmt}* confirmado com sucesso, ${firstName}! 🎉💜\n\nSua conta já foi atualizada automaticamente e aqui estão seus dados de acesso:\n\n${lines.join('\n\n')}\n\nMuito obrigado pela confiança e preferência de sempre! Qualquer coisa é só me chamar por aqui. Bom dorama! 🌸🍿✨`;
 }
 
+function isPromotionalPayment(client: any, renewedItems: RenewedSubWithCred[], amount: number): boolean {
+  const gp = client?.game_progress || {};
+  if (gp._promo_3m_plan) return true;
+  const expectedSum = renewedItems.reduce((acc, r) => acc + (r.expectedPrice || 0), 0);
+  if (expectedSum > 0 && amount < expectedSum - 2.0) return true;
+  return false;
+}
+
+async function finalizePaymentReplyAndNotify(
+  event: IncomingWhatsAppMessageEvent,
+  client: any,
+  renewedItems: RenewedSubWithCred[],
+  amount: number,
+  isNewClient: boolean
+) {
+  await replyPrivate(event, buildFriendlyThankYou(client, renewedItems, amount));
+  void notifyAdminPaymentSplit({
+    clientName: client.client_name || 'Dorameira',
+    phoneNumber: client.phone_number || event.phoneDigits,
+    amount,
+    isNewClient,
+    isPromotional: isPromotionalPayment(client, renewedItems, amount),
+    items: renewedItems
+  });
+}
+
 function findMatchingSubsets(items: ClientSubItem[], targetAmount: number, tolerance = 2.0): ClientSubItem[][] {
   const matches: Array<{ subset: ClientSubItem[]; diff: number; proximityScore: number }> = [];
   const n = items.length;
@@ -587,7 +614,7 @@ Responda APENAS JSON válido: {"matched": boolean, "selectedNumbers": number[]}`
   if (!targetClient) return false;
 
   const renewed = await renewClientSubscriptions(targetClient, chosen, pending.receiptMessageId, event.jid);
-  await replyPrivate(event, buildFriendlyThankYou(targetClient, renewed, pending.amount));
+  await finalizePaymentReplyAndNotify(event, targetClient, renewed, pending.amount, Boolean(pending.isNewClient));
   console.log(`[Pagamento IA] ✅ Ativado/renovado após confirmação de ${targetClient.client_name}: ${renewed.map((r) => r.serviceName).join(', ')}`);
   return true;
 }
@@ -649,7 +676,7 @@ Responda APENAS JSON válido:
       await removeChatLabelByName(event.jid, 'lead-1');
       await removeChatLabelByName(event.jid, 'lead-2');
       const renewed = await renewClientSubscriptions(created, items, receiptMessageId, event.jid);
-      await replyPrivate(event, buildFriendlyThankYou(created, renewed, amount));
+      await finalizePaymentReplyAndNotify(event, created, renewed, amount, true);
       console.log(`[Pagamento IA] 🆕✅ Cliente novo ativado (${created.phone_number}): ${renewed.map((r) => r.serviceName).join(', ')}`);
     };
 
@@ -727,7 +754,7 @@ Responda APENAS JSON válido:
   if (amount >= 24 && amount <= 26) {
     const vikiSub = subs.find((s) => s.canonicalKey === 'viki') || makeNewSubItem('Viki Pass', 'viki', 24.9);
     const renewed = await renewClientSubscriptions(client, [vikiSub], receiptMessageId, event.jid);
-    await replyPrivate(event, buildFriendlyThankYou(client, renewed, amount));
+    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false);
     console.log(`[Pagamento IA] ✅ Viki renovado/adicionado (R$ ${amount}) para ${client.client_name}.`);
     return true;
   }
@@ -736,7 +763,7 @@ Responda APENAS JSON válido:
   if (amount >= 19 && amount <= 21) {
     const iqiyiSub = subs.find((s) => s.canonicalKey === 'iqiyi') || makeNewSubItem('IQIYI', 'iqiyi', 19.9);
     const renewed = await renewClientSubscriptions(client, [iqiyiSub], receiptMessageId, event.jid);
-    await replyPrivate(event, buildFriendlyThankYou(client, renewed, amount));
+    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false);
     console.log(`[Pagamento IA] ✅ iQIYI renovado/adicionado (R$ ${amount}) para ${client.client_name}.`);
     return true;
   }
@@ -749,7 +776,7 @@ Responda APENAS JSON válido:
 
     if (tierApps.length === 1) {
       const renewed = await renewClientSubscriptions(client, [tierApps[0]], receiptMessageId, event.jid);
-      await replyPrivate(event, buildFriendlyThankYou(client, renewed, amount));
+      await finalizePaymentReplyAndNotify(event, client, renewed, amount, false);
       console.log(`[Pagamento IA] ✅ ${tierApps[0].serviceName} renovado (R$ ${amount}) para ${client.client_name}.`);
       return true;
     }
@@ -799,7 +826,7 @@ Responda APENAS JSON válido:
   if (matchingSubsets.length > 0) {
     const bestSubset = matchingSubsets[0];
     const renewed = await renewClientSubscriptions(client, bestSubset, receiptMessageId, event.jid);
-    await replyPrivate(event, buildFriendlyThankYou(client, renewed, amount));
+    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false);
     console.log(
       `[Pagamento IA] ✅ Combo/soma (R$ ${amount}) renovado para ${client.client_name}: ${renewed.map((r) => r.serviceName).join(', ')}`
     );

@@ -8,6 +8,13 @@ import {
   type IncomingWhatsAppMessageEvent
 } from './whatsappService.ts';
 import { getServicePrice } from '../services/pricingConfig.ts';
+import {
+  getAccountMonthlyCost,
+  getCostSplit,
+  getRevenueSplit
+} from '../services/financeConfig.ts';
+import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
+import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import { recordGeminiUsage } from './usageTracker.ts';
 
 const SUPABASE_URL =
@@ -29,6 +36,12 @@ const CANONICAL_TO_NAME: Record<string, string> = {
   kocowa: 'Kocowa+',
   dramabox: 'DramaBox',
   youku: 'Youku'
+};
+
+const TV_URL_BY_MODEL: Record<VikiTvModel, string> = {
+  samsung: 'https://www.viki.com/samsungtv',
+  lg: 'https://www.viki.com/lgtv',
+  android: 'https://www.viki.com/androidtv'
 };
 
 type SelfChatTurn = {
@@ -93,6 +106,19 @@ function getDaysRemaining(expiryDate: Date): number {
   return Math.ceil((exp.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
 }
 
+function isSubscriptionActiveNow(startDate: string, duration: number, toleranceRaw?: string): boolean {
+  const expiry = calculateExpiry(startDate, duration);
+  if (getDaysRemaining(expiry) >= 0) return true;
+  if (toleranceRaw) {
+    const tol = new Date(toleranceRaw);
+    if (!Number.isNaN(tol.getTime())) {
+      tol.setHours(23, 59, 59, 999);
+      return tol.getTime() >= Date.now();
+    }
+  }
+  return false;
+}
+
 function getAssignedCredId(manualCreds: Record<string, string> | null | undefined, serviceName: string): string | null {
   if (!manualCreds || typeof manualCreds !== 'object' || !serviceName) return null;
   const clean = serviceName.split('|')[0].trim();
@@ -106,6 +132,14 @@ function getAssignedCredId(manualCreds: Record<string, string> | null | undefine
   return null;
 }
 
+function fmtBrl(val: number): string {
+  return `R$ ${(Number(val) || 0).toFixed(2).replace('.', ',')}`;
+}
+
+function getBrasiliaDateKey(date: Date = new Date()): string {
+  return new Date(date.getTime() - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
 function isSelfChatEvent(event: IncomingWhatsAppMessageEvent): boolean {
   if (!event.fromMe) return false;
   if (!event.jid || event.jid.endsWith('@g.us')) return false;
@@ -115,28 +149,93 @@ function isSelfChatEvent(event: IncomingWhatsAppMessageEvent): boolean {
   return getPhoneDigitsVariants(event.phoneDigits).some((v) => myVariants.has(v));
 }
 
-async function replySelf(event: IncomingWhatsAppMessageEvent, text: string) {
-  const clean = text.trim();
+function registerSentSelfText(clean: string, messageId?: string) {
   recentSentAiTexts.set(clean, Date.now());
   for (const [k, ts] of recentSentAiTexts.entries()) {
     if (Date.now() - ts > 60_000) recentSentAiTexts.delete(k);
   }
+  if (messageId) {
+    sentAiMsgIds.add(messageId);
+    if (sentAiMsgIds.size > 300) {
+      const first = sentAiMsgIds.values().next().value;
+      if (first) sentAiMsgIds.delete(first);
+    }
+  }
+}
+
+async function replySelf(event: IncomingWhatsAppMessageEvent, text: string) {
+  const clean = text.trim();
+  registerSentSelfText(clean);
 
   selfChatHistory.push({ role: 'assistant', text: clean, ts: Date.now() });
   while (selfChatHistory.length > 12) selfChatHistory.shift();
 
   const res = await replyToGroupMessage(event.jid, clean);
   if (res.messageId) {
-    sentAiMsgIds.add(res.messageId);
-    if (sentAiMsgIds.size > 200) {
-      const first = sentAiMsgIds.values().next().value;
-      if (first) sentAiMsgIds.delete(first);
-    }
+    registerSentSelfText(clean, res.messageId);
     return;
   }
   if (!res.success && event.phoneDigits) {
     const fallback = await sendWhatsAppTextMessage(event.phoneDigits, clean);
-    if (fallback.messageId) sentAiMsgIds.add(fallback.messageId);
+    if (fallback.messageId) registerSentSelfText(clean, fallback.messageId);
+  }
+}
+
+/**
+ * Envia notificação automática para o próprio número do admin sempre que um pagamento for confirmado.
+ */
+export async function notifyAdminPaymentSplit(params: {
+  clientName: string;
+  phoneNumber: string;
+  amount: number;
+  isNewClient: boolean;
+  isPromotional: boolean;
+  items: Array<{ serviceName: string; canonicalKey: string; expectedPrice: number }>;
+}) {
+  try {
+    const status = getWhatsAppStatus();
+    const myPhone = String(status.userPhone || '').replace(/\D/g, '');
+    if (status.state !== 'connected' || !myPhone) return;
+
+    const { clientName, phoneNumber, amount, isNewClient, isPromotional, items } = params;
+    const totalExpected = items.reduce((acc, i) => acc + (i.expectedPrice || getServicePrice(i.serviceName, 1)), 0);
+
+    let orionTotal = 0;
+    let iohannaTotal = 0;
+    const itemLines: string[] = [];
+
+    for (const item of items) {
+      const basePrice = item.expectedPrice || getServicePrice(item.serviceName, 1);
+      const itemAmount = totalExpected > 0 ? Number(((basePrice / totalExpected) * amount).toFixed(2)) : Number((amount / Math.max(1, items.length)).toFixed(2));
+      const split = isPromotional ? { orion: 0.7, iohanna: 0.3 } : getRevenueSplit(item.serviceName);
+      const oVal = Number((itemAmount * split.orion).toFixed(2));
+      const iVal = Number((itemAmount - oVal).toFixed(2));
+      orionTotal += oVal;
+      iohannaTotal += iVal;
+      const pctLabel = `${Math.round(split.orion * 100)}%/${Math.round(split.iohanna * 100)}%`;
+      itemLines.push(`• *${item.serviceName}* (${pctLabel}): Orion ${fmtBrl(oVal)} | Iohanna ${fmtBrl(iVal)}`);
+    }
+
+    const msg = [
+      `💰 *Pagamento Confirmado!* (${isNewClient ? 'Cliente Novo' : 'Renovação'})`,
+      `👤 *Cliente:* ${clientName || 'Sem nome'} (${phoneNumber})`,
+      `💵 *Valor pago:* *${fmtBrl(amount)}*`,
+      `🏷️ *Regra:* ${isPromotional ? 'Promocional (70% Orion / 30% Iohanna)' : 'Padrão por app'}`,
+      ``,
+      ...itemLines,
+      ``,
+      `📊 *Resumo da Divisão:*`,
+      `• *Orion:* *${fmtBrl(orionTotal)}*`,
+      `• *Iohanna:* *${fmtBrl(iohannaTotal)}*`
+    ].join('\n');
+
+    registerSentSelfText(msg);
+    const sendRes = await sendWhatsAppTextMessage(myPhone, msg);
+    if (sendRes.messageId) {
+      registerSentSelfText(msg, sendRes.messageId);
+    }
+  } catch (err: any) {
+    console.warn('[Admin Self IA] Falha ao notificar divisão de pagamento:', err?.message || err);
   }
 }
 
@@ -152,7 +251,7 @@ async function callGeminiAdminJson(prompt: string): Promise<any | null> {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
       generationConfig: {
         temperature: 0.1,
-        maxOutputTokens: 500,
+        maxOutputTokens: 600,
         responseMimeType: 'application/json'
       }
     })
@@ -207,10 +306,8 @@ async function searchClients(params: { clientName?: string | null; phoneSuffix?:
     return false;
   });
 
-  // Se houver exatamente 1 ativo e outros na lixeira, prioriza o ativo
   const activeMatches = matches.filter((m) => !m.deleted);
-  if (activeMatches.length === 1) return activeMatches;
-  if (activeMatches.length > 1) return activeMatches;
+  if (activeMatches.length >= 1) return activeMatches;
   return matches;
 }
 
@@ -311,7 +408,6 @@ async function executeAddOrRenewApps(
       newExpiry = calculateExpiry(nowIso, months);
     }
 
-    // Resolve ou atribui a credencial com menos clientes ativos
     const serviceCreds = allCreds.filter((c: any) => getCanonicalServiceKey(c.service) === canonical);
     const existingCredId = getAssignedCredId(nextManual, serviceName);
     let chosenCred = existingCredId ? serviceCreds.find((c: any) => c.id === existingCredId) : null;
@@ -463,12 +559,114 @@ async function executeGetExpiry(event: IncomingWhatsAppMessageEvent, client: any
   );
 }
 
+async function executeConnectTv(
+  event: IncomingWhatsAppMessageEvent,
+  client: any,
+  appRaw: string | null,
+  tvModelRaw: string | null,
+  tvCodeRaw: string | null
+) {
+  const appKey = appRaw ? getCanonicalServiceKey(appRaw) : '';
+  const app: 'viki' | 'iqiyi' | null = appKey === 'viki' ? 'viki' : appKey === 'iqiyi' ? 'iqiyi' : null;
+  if (!app) {
+    await replySelf(event, `Para qual aplicativo você quer conectar a TV de *${client.client_name || client.phone_number}*: *Viki Pass* ou *iQIYI*?`);
+    return;
+  }
+
+  const tvCode = String(tvCodeRaw || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
+  if (!/^[a-zA-Z0-9]{4,8}$/.test(tvCode)) {
+    await replySelf(event, `Qual é o código de 4 a 8 dígitos exibido na TV de *${client.client_name || client.phone_number}*?`);
+    return;
+  }
+
+  let tvModel: VikiTvModel | null = null;
+  if (tvModelRaw) {
+    const m = tvModelRaw.toLowerCase();
+    if (m.includes('samsung')) tvModel = 'samsung';
+    else if (m.includes('lg')) tvModel = 'lg';
+    else if (m.includes('android') || m.includes('tcl') || m.includes('philips') || m.includes('sony') || m.includes('google')) tvModel = 'android';
+  }
+  if (app === 'viki' && !tvModel) {
+    await replySelf(event, `Qual é a marca da TV para o Viki Pass de *${client.client_name || client.phone_number}*? (Samsung, LG ou Android TV)`);
+    return;
+  }
+
+  const appLabel = app === 'viki' ? 'Viki Pass' : 'iQIYI';
+  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+  const hasSub = subs.some((s) => {
+    const p = s.split('|');
+    return getCanonicalServiceKey(p[0]) === app && isSubscriptionActiveNow(p[1], parseInt(p[3] || '1') || 1, p[4]);
+  });
+
+  const { data: credsData } = await supabase
+    .from('credentials')
+    .select('id,service,email,password,is_visible')
+    .eq('is_visible', true);
+  const allCreds = (credsData || []).filter((c: any) => !String(c.email || '').toLowerCase().includes('demo'));
+  const assignedId = getAssignedCredId(client.manual_credentials, appLabel);
+  const cred = assignedId ? allCreds.find((c: any) => c.id === assignedId) : allCreds.find((c: any) => getCanonicalServiceKey(c.service) === app);
+
+  if (!cred) {
+    await replySelf(event, `❌ Não encontrei nenhuma credencial ativa de *${appLabel}* para conectar a TV de *${client.client_name || client.phone_number}*.`);
+    return;
+  }
+
+  await replySelf(
+    event,
+    `Conectando a TV de *${client.client_name || client.phone_number}* no *${appLabel}*${app === 'viki' ? ` (${tvModel!.toUpperCase()})` : ''} com o código *${tvCode}*${!hasSub ? ' ⚠️ (assinatura vencida/ausente no cadastro, usando conta vinculada)' : ''}... ⏳`
+  );
+
+  void (async () => {
+    const requestId = `admin-${app}-tv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    let finalStatus = 'failed';
+    let finalMessage = '';
+
+    if (app === 'viki') {
+      const model = tvModel || 'android';
+      await runVikiTvAutomationJob(
+        {
+          requestId,
+          tvModel: model,
+          tvUrl: TV_URL_BY_MODEL[model],
+          tvCode: tvCode.toLowerCase(),
+          credentialEmail: cred.email,
+          credentialPassword: cred.password
+        },
+        (st) => {
+          finalStatus = st.status;
+          finalMessage = st.message;
+        }
+      );
+    } else {
+      await runIqiyiTvAutomationJob(
+        {
+          requestId,
+          tvCode,
+          credentialEmail: cred.email,
+          credentialPassword: cred.password
+        },
+        (st) => {
+          finalStatus = st.status;
+          finalMessage = st.message;
+        }
+      );
+    }
+
+    if (finalStatus === 'success') {
+      await replySelf(event, `✅ TV de *${client.client_name || client.phone_number}* conectada com sucesso no *${appLabel}* (código *${tvCode}*)!`);
+    } else {
+      await replySelf(event, `⚠️ Não foi possível conectar a TV com o código *${tvCode}*: ${finalMessage || 'código expirado ou erro temporário'}.`);
+    }
+  })();
+}
+
 async function executeCalculateCommission(
   event: IncomingWhatsAppMessageEvent,
   params: {
     clientName?: string | null;
     phoneSuffix?: string | null;
     apps: string[];
+    isPromotional?: boolean;
     splitPrimary?: number | null;
     splitSecondary?: number | null;
   }
@@ -487,32 +685,240 @@ async function executeCalculateCommission(
   }
 
   if (appKeys.length === 0) {
-    await replySelf(event, 'Quais aplicativos ela renovou para eu calcular a divisão (70% / 30%)?');
+    await replySelf(event, 'Quais aplicativos ela renovou para eu calcular a divisão de ganhos?');
     return;
   }
 
-  const pctA = Number(params.splitPrimary || 70);
-  const pctB = Number(params.splitSecondary || (100 - pctA));
-
   let totalGross = 0;
-  let totalA = 0;
-  let totalB = 0;
+  let totalOrion = 0;
+  let totalIohanna = 0;
 
   const lines = appKeys.map((k) => {
     const name = CANONICAL_TO_NAME[k] || k;
     const price = getServicePrice(name, 1);
-    const valA = Number(((price * pctA) / 100).toFixed(2));
-    const valB = Number((price - valA).toFixed(2));
+    const split = params.splitPrimary
+      ? { orion: Number(params.splitPrimary) / 100, iohanna: Number(params.splitSecondary || (100 - Number(params.splitPrimary))) / 100 }
+      : params.isPromotional
+        ? { orion: 0.7, iohanna: 0.3 }
+        : getRevenueSplit(name);
+
+    const oVal = Number((price * split.orion).toFixed(2));
+    const iVal = Number((price - oVal).toFixed(2));
     totalGross += price;
-    totalA += valA;
-    totalB += valB;
-    return `• *${name}* (R$ ${price.toFixed(2).replace('.', ',')}) → *${pctA}%*: R$ ${valA.toFixed(2).replace('.', ',')} | *${pctB}%*: R$ ${valB.toFixed(2).replace('.', ',')}`;
+    totalOrion += oVal;
+    totalIohanna += iVal;
+    return `• *${name}* (${fmtBrl(price)} | ${Math.round(split.orion * 100)}%/${Math.round(split.iohanna * 100)}%) → Orion: ${fmtBrl(oVal)} | Iohanna: ${fmtBrl(iVal)}`;
   });
 
-  const header = clientLabel ? `Cálculo da divisão para *${clientLabel}*:` : 'Cálculo da divisão de ganhos:';
+  const header = clientLabel ? `Divisão para *${clientLabel}*:` : 'Cálculo da divisão de ganhos:';
   await replySelf(
     event,
-    `${header}\n\n${lines.join('\n')}\n\n💰 *Total bruto:* R$ ${totalGross.toFixed(2).replace('.', ',')}\n📊 *${pctA}%:* *R$ ${totalA.toFixed(2).replace('.', ',')}*\n📊 *${pctB}%:* *R$ ${totalB.toFixed(2).replace('.', ',')}*`
+    `${header}\nRegra: ${params.isPromotional ? 'Promocional (70% Orion / 30% Iohanna)' : 'Padrão por app'}\n\n${lines.join('\n')}\n\n💰 *Total bruto:* ${fmtBrl(totalGross)}\n👤 *Orion:* *${fmtBrl(totalOrion)}*\n👤 *Iohanna:* *${fmtBrl(totalIohanna)}*`
+  );
+}
+
+async function buildLiveFinanceSnapshot() {
+  const [{ data: clientsData }, { data: credsData }, { data: historyData }] = await Promise.all([
+    supabase
+      .from('clients')
+      .select('id,client_name,phone_number,subscriptions,duration_months,deleted,purchase_date,game_progress'),
+    supabase
+      .from('credentials')
+      .select('id,service,is_visible'),
+    supabase
+      .from('history_logs')
+      .select('action,details,created_at')
+      .gte('created_at', new Date(Date.now() - 31 * 86400_000).toISOString())
+      .order('created_at', { ascending: false })
+  ]);
+
+  const allClients = Array.isArray(clientsData) ? clientsData : [];
+  const allCreds = (Array.isArray(credsData) ? credsData : []).filter((c: any) => c.is_visible);
+  const logs = Array.isArray(historyData) ? historyData : [];
+
+  const todayKey = getBrasiliaDateKey();
+  const sevenDaysAgoMs = Date.now() - 7 * 86400_000;
+  const thirtyDaysAgoMs = Date.now() - 30 * 86400_000;
+
+  let grossRevenue = 0;
+  let pendingRevenue = 0;
+  let orionRevenue = 0;
+  let iohannaRevenue = 0;
+  let activeSubCount = 0;
+  const byApp: Record<string, { count: number; revenue: number }> = {};
+
+  let soldTodayCount = 0;
+  let newClientsToday = 0;
+  let newClients7d = 0;
+  let newClients30d = 0;
+
+  const autoTrashedToday: string[] = [];
+  const autoTrashed7d: string[] = [];
+  let autoTrashed30dCount = 0;
+
+  for (const client of allClients) {
+    const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+
+    if (client.deleted) {
+      const progress = client.game_progress || {};
+      const deletedAtStr = progress._deleted_at;
+      if (deletedAtStr && !progress._manual_deleted) {
+        const delDate = new Date(deletedAtStr);
+        if (!Number.isNaN(delDate.getTime())) {
+          const delKey = getBrasiliaDateKey(delDate);
+          if (delKey === todayKey) autoTrashedToday.push(`${client.client_name || 'Sem nome'} (${client.phone_number})`);
+          if (delDate.getTime() >= sevenDaysAgoMs) autoTrashed7d.push(`${client.client_name || 'Sem nome'} (${client.phone_number})`);
+          if (delDate.getTime() >= thirtyDaysAgoMs) autoTrashed30dCount++;
+        }
+      }
+      continue;
+    }
+
+    let earliestStartMs = Infinity;
+    for (const s of subs) {
+      const p = s.split('|');
+      const sName = CANONICAL_TO_NAME[getCanonicalServiceKey(p[0])] || p[0];
+      const startDate = p[1] || client.purchase_date;
+      const duration = parseInt(p[3] || String(client.duration_months || 1)) || 1;
+
+      const startMs = new Date(startDate).getTime();
+      if (!Number.isNaN(startMs)) {
+        if (startMs < earliestStartMs) earliestStartMs = startMs;
+        if (getBrasiliaDateKey(new Date(startMs)) === todayKey) {
+          soldTodayCount++;
+        }
+      }
+
+      if (duration !== 1) continue;
+      const price = getServicePrice(sName, 1);
+      const daysLeft = getDaysRemaining(calculateExpiry(startDate, 1));
+      if (!byApp[sName]) byApp[sName] = { count: 0, revenue: 0 };
+
+      if (daysLeft >= 0) {
+        grossRevenue += price;
+        activeSubCount++;
+        byApp[sName].count++;
+        byApp[sName].revenue += price;
+        const split = getRevenueSplit(sName);
+        orionRevenue += price * split.orion;
+        iohannaRevenue += price * split.iohanna;
+      } else {
+        pendingRevenue += price;
+      }
+    }
+
+    if (earliestStartMs < Infinity) {
+      if (getBrasiliaDateKey(new Date(earliestStartMs)) === todayKey) newClientsToday++;
+      if (earliestStartMs >= sevenDaysAgoMs) newClients7d++;
+      if (earliestStartMs >= thirtyDaysAgoMs) newClients30d++;
+    }
+  }
+
+  let totalAccountCosts = 0;
+  let orionCosts = 0;
+  let iohannaCosts = 0;
+  for (const cred of allCreds) {
+    const mCost = getAccountMonthlyCost(cred.service);
+    if (mCost > 0) {
+      totalAccountCosts += mCost;
+      const split = getCostSplit(cred.service);
+      orionCosts += mCost * split.orion;
+      iohannaCosts += mCost * split.iohanna;
+    }
+  }
+
+  // Complementa vendas/exclusões registradas no history_logs hoje
+  let logsSalesToday = 0;
+  for (const log of logs) {
+    const logDate = new Date(log.created_at);
+    if (getBrasiliaDateKey(logDate) === todayKey) {
+      if (log.action === 'Assinatura Adicionada' || log.action === 'Assinatura Renovada') logsSalesToday++;
+    }
+  }
+
+  const netProfitNoAds = grossRevenue - totalAccountCosts;
+  const orionProfitNoAds = orionRevenue - orionCosts;
+  const iohannaProfitNoAds = iohannaRevenue - iohannaCosts;
+  const avgTicket = activeSubCount > 0 ? grossRevenue / activeSubCount : 19.9;
+  const netGrowth30d = newClients30d - autoTrashed30dCount;
+  const monthlyGrowthRevenue = netGrowth30d * avgTicket;
+
+  return {
+    activeClientsCount: allClients.filter((c) => !c.deleted).length,
+    trashedClientsCount: allClients.filter((c) => c.deleted).length,
+    activeSubCount,
+    grossRevenue,
+    pendingRevenue,
+    totalAccountCosts,
+    netProfitNoAds,
+    orionRevenue,
+    orionCosts,
+    orionProfitNoAds,
+    iohannaRevenue,
+    iohannaCosts,
+    iohannaProfitNoAds,
+    byApp,
+    soldTodayCount: Math.max(soldTodayCount, logsSalesToday),
+    newClientsToday,
+    newClients7d,
+    newClients30d,
+    autoTrashedToday,
+    autoTrashed7d,
+    autoTrashed30dCount,
+    avgTicket,
+    netGrowth30d,
+    proj1Month: netProfitNoAds + monthlyGrowthRevenue,
+    proj3Months: netProfitNoAds + monthlyGrowthRevenue * 3,
+    proj6Months: netProfitNoAds + monthlyGrowthRevenue * 6
+  };
+}
+
+async function executeFinanceQuery(event: IncomingWhatsAppMessageEvent, userQuestion: string) {
+  const s = await buildLiveFinanceSnapshot();
+  const appBreakdownText = Object.entries(s.byApp)
+    .map(([app, info]) => `- ${app}: ${info.count} assinaturas (${fmtBrl(info.revenue)})`)
+    .join('\n');
+
+  const prompt = `Você é o assistente financeiro privado da EuDorama respondendo ao dono no WhatsApp.
+Responda à pergunta do Admin de forma clara, direta, em português do Brasil, usando EXCLUSIVAMENTE os dados reais abaixo (não invente números).
+Formate com negrito WhatsApp (*texto*) e emojis leves.
+
+Pergunta do Admin: "${userQuestion}"
+
+DADOS REAIS ATUAIS DO SISTEMA (hoje = ${getBrasiliaDateKey()}):
+- Clientes ativos: ${s.activeClientsCount} | Na lixeira: ${s.trashedClientsCount}
+- Assinaturas mensais ativas (em dia): ${s.activeSubCount} | Ticket médio: ${fmtBrl(s.avgTicket)}
+- Receita Bruta Ativa: ${fmtBrl(s.grossRevenue)} (Pendente/em carência: ${fmtBrl(s.pendingRevenue)})
+- Custo mensal das contas (Viki/iQIYI): ${fmtBrl(s.totalAccountCosts)}
+- Lucro Líquido Atual (sem anúncios locais do navegador): ${fmtBrl(s.netProfitNoAds)}
+  * Orion: Receita ${fmtBrl(s.orionRevenue)} - Custos ${fmtBrl(s.orionCosts)} = *${fmtBrl(s.orionProfitNoAds)}*
+  * Iohanna: Receita ${fmtBrl(s.iohannaRevenue)} - Custos ${fmtBrl(s.iohannaCosts)} = *${fmtBrl(s.iohannaProfitNoAds)}*
+- Detalhamento por app:
+${appBreakdownText}
+- Vendas / Renovações hoje: ${s.soldTodayCount} conta(s)
+- Clientes novos: Hoje = ${s.newClientsToday} | Últimos 7 dias = ${s.newClients7d} | Últimos 30 dias = ${s.newClients30d}
+- Movidos automaticamente para lixeira (sem pagamento):
+  * Hoje: ${s.autoTrashedToday.length} (${s.autoTrashedToday.join(', ') || 'nenhum'})
+  * Últimos 7 dias: ${s.autoTrashed7d.length} (${s.autoTrashed7d.slice(0, 8).join(', ') || 'nenhum'})
+  * Últimos 30 dias: ${s.autoTrashed30dCount}
+- Perspectiva de lucro futuro (saldo líquido de entradas vs saídas nos últimos 30 dias = ${s.netGrowth30d >= 0 ? '+' : ''}${s.netGrowth30d} contas/mês):
+  * Próximo mês (1 mês): ${fmtBrl(s.proj1Month)}
+  * Em 3 meses: ${fmtBrl(s.proj3Months)}
+  * Em 6 meses: ${fmtBrl(s.proj6Months)}
+
+Observação: se mencionar lucro líquido, lembre brevemente que o gasto de anúncios fica apenas no navegador do painel (aqui considera receita menos custos das contas).
+
+Responda APENAS JSON válido: {"replyText": string}`;
+
+  const parsed = await callGeminiAdminJson(prompt);
+  if (parsed?.replyText) {
+    await replySelf(event, String(parsed.replyText));
+    return;
+  }
+
+  await replySelf(
+    event,
+    `📊 *Resumo Financeiro Atual*\n\n• Receita Bruta Ativa: *${fmtBrl(s.grossRevenue)}*\n• Custos das Contas: *${fmtBrl(s.totalAccountCosts)}*\n• Lucro Líquido (sem anúncios): *${fmtBrl(s.netProfitNoAds)}*\n• Vendas hoje: *${s.soldTodayCount}* | Novos hoje: *${s.newClientsToday}*\n• Lixeira automática hoje: *${s.autoTrashedToday.length}*`
   );
 }
 
@@ -537,7 +943,6 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
     }
   }
 
-  // Limpa histórico antigo (> 30 min)
   const cutoff = Date.now() - 30 * 60 * 1000;
   while (selfChatHistory.length > 0 && selfChatHistory[0].ts < cutoff) {
     selfChatHistory.shift();
@@ -574,17 +979,22 @@ Escolha EXATAMENTE uma action:
 - "remove_app": remover app(s) da conta de uma cliente.
 - "get_credential": consultar e-mail/senha de credencial(is) de uma cliente.
 - "get_expiry": consultar quando vence(m) a(s) conta(s)/assinatura(s) de uma cliente.
-- "calculate_commission": calcular divisão de ganhos/comissão (ex: 70%/30%) sobre apps renovados.
+- "connect_tv": conectar a TV de uma cliente (Viki ou iQIYI) usando um código de TV (ex: "conecte a cliente Maria no Viki samsung codigo 123456").
+- "calculate_commission": calcular divisão de ganhos/comissão entre Orion e Iohanna sobre apps renovados.
+- "finance_query": qualquer pergunta sobre finanças, lucro líquido, receitas, custos, vendas do dia, clientes novos, pessoas movidas automaticamente para a lixeira por falta de pagamento, ou perspectiva de lucro futuro.
 - "clarify": se faltar alguma informação importante ou houver dúvida sobre o que o Admin quer.
-- "general_reply": apenas se for uma saudação ou pergunta geral que não precisa de ação no banco.
+- "general_reply": apenas se for uma saudação ou pergunta geral que não se encaixa nas ações acima.
 
 Responda APENAS JSON válido:
 {
-  "action": "add_app" | "renew_app" | "remove_app" | "get_credential" | "get_expiry" | "calculate_commission" | "clarify" | "general_reply",
+  "action": "add_app" | "renew_app" | "remove_app" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "clarify" | "general_reply",
   "clientName": string | null,
   "phoneSuffix": string | null,
   "apps": Array<"viki" | "iqiyi" | "wetv" | "kocowa" | "dramabox" | "youku">,
   "durationMonths": number | null,
+  "tvModel": "samsung" | "lg" | "android" | null,
+  "tvCode": string | null,
+  "isPromotional": boolean,
   "splitPrimary": number | null,
   "splitSecondary": number | null,
   "replyText": string | null
@@ -600,7 +1010,11 @@ Responda APENAS JSON válido:
   switch (parsed.action) {
     case 'clarify':
     case 'general_reply': {
-      await replySelf(event, parsed.replyText || 'Não entendi bem o pedido. Pode me dizer o nome ou final do número da cliente e o que deseja fazer?');
+      await replySelf(event, parsed.replyText || 'Não entendi bem o pedido. Pode me dizer o que você precisa?');
+      return;
+    }
+    case 'finance_query': {
+      await executeFinanceQuery(event, cleanText);
       return;
     }
     case 'calculate_commission': {
@@ -608,9 +1022,16 @@ Responda APENAS JSON válido:
         clientName,
         phoneSuffix,
         apps,
+        isPromotional: Boolean(parsed.isPromotional),
         splitPrimary: parsed.splitPrimary,
         splitSecondary: parsed.splitSecondary
       });
+      return;
+    }
+    case 'connect_tv': {
+      const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
+      if (!client) return;
+      await executeConnectTv(event, client, apps[0] || null, parsed.tvModel || null, parsed.tvCode || null);
       return;
     }
     case 'get_expiry': {
