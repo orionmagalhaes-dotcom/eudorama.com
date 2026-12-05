@@ -293,10 +293,8 @@ async function runPasswordViaApi(payload: VikiPasswordAutomationPayload): Promis
  */
 async function syncPasswordToDatabase(email: string, newPassword: string): Promise<void> {
   try {
-    const { createClient } = await import('@supabase/supabase-js');
-    const url = process.env.VITE_SUPABASE_URL || 'https://mhiormzpctfoyjbrmxfz.supabase.co';
-    const key = process.env.VITE_SUPABASE_ANON_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1oaW9ybXpwY3Rmb3lqYnJteGZ6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjU4NTkwNjUsImV4cCI6MjA4MTQzNTA2NX0.y5rfFm0XHsieEZ2fCDH6tq5sZI7mqo8V_tYbbkKWroQ';
-    const supabase = createClient(url, key);
+    const { getServerSupabase } = await import('./supabaseServer.ts');
+    const supabase = getServerSupabase();
     
     console.log(`[DB Sync] Atualizando supabase para a conta ${email}...`);
     const { error } = await supabase.from('credentials').update({

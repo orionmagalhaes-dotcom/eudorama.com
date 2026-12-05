@@ -634,6 +634,11 @@ const server = createServer(async (req, res) => {
   sendJson(res, 404, { success: false, message: 'Not Found' });
 });
 
+// Alinha keep-alive com Cloudflare Tunnel / Edge (evita erros 502 por fechamento prematuro de socket)
+server.keepAliveTimeout = 95_000;
+server.headersTimeout = 100_000;
+server.requestTimeout = 120_000;
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log('\nMotor de Automacao Eudorama rodando.');
   console.log(`Porta: ${PORT}`);
