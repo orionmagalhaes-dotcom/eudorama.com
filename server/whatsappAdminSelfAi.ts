@@ -11,13 +11,19 @@ import {
 } from './whatsappService.ts';
 import { getServicePrice } from '../services/pricingConfig.ts';
 import {
+  getAccountDaysRemaining,
   getAccountMonthlyCost,
+  getCapacityLimit,
   getCostSplit,
   getRevenueSplit
 } from '../services/financeConfig.ts';
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import { callGeminiWithFallback } from './geminiClient.ts';
+import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
+import { getSystemAndAiUsageSnapshot } from './usageTracker.ts';
+import { getSchedulerState } from './whatsappChargeScheduler.ts';
+import { getLeadsNotPurchasedList } from './whatsappLeadManager.ts';
 
 const supabase = getServerSupabase();
 
@@ -231,12 +237,12 @@ export async function notifyAdminPaymentSplit(params: {
   }
 }
 
-async function callGeminiAdminJson(prompt: string): Promise<any | null> {
+async function callGeminiAdminJson(prompt: string, maxOutputTokens = 700): Promise<any | null> {
   const res = await callGeminiWithFallback({
     feature: 'privado_credenciais',
     parts: [{ text: prompt }],
-    temperature: 0.1,
-    maxOutputTokens: 600,
+    temperature: 0.15,
+    maxOutputTokens,
     jsonMode: true
   });
   return res.ok ? res.json ?? null : null;
@@ -1034,6 +1040,108 @@ JSON: {"replyText": string}`;
   );
 }
 
+async function executeSystemOrOpsQuery(
+  event: IncomingWhatsAppMessageEvent,
+  userQuestion: string,
+  historyText: string
+) {
+  const [{ data: clientsData }, { data: credsData }] = await Promise.all([
+    supabase
+      .from('clients')
+      .select('id,deleted,manual_credentials')
+      .eq('deleted', false),
+    supabase
+      .from('credentials')
+      .select('id,service,email,published_at,is_visible')
+      .eq('is_visible', true)
+  ]);
+
+  const activeClients = Array.isArray(clientsData) ? clientsData : [];
+  const visibleCreds = (Array.isArray(credsData) ? credsData : []).filter(
+    (c: any) => !String(c.email || '').toLowerCase().includes('demo')
+  );
+
+  // Conta clientes por credencial e identifica contas perto de vencer ou lotadas
+  const credCounts = new Map<string, number>();
+  for (const c of activeClients) {
+    const manual = (c as any).manual_credentials || {};
+    const uniqueIds = new Set<string>(Object.values(manual).map(String).filter(Boolean));
+    for (const cid of uniqueIds) {
+      credCounts.set(cid, (credCounts.get(cid) || 0) + 1);
+    }
+  }
+
+  const credsByApp: Record<string, number> = {};
+  const expiringCreds: string[] = [];
+  const fullCreds: string[] = [];
+
+  for (const cred of visibleCreds as any[]) {
+    const appName = CANONICAL_TO_NAME[getCanonicalServiceKey(cred.service)] || cred.service;
+    credsByApp[appName] = (credsByApp[appName] || 0) + 1;
+    const used = credCounts.get(cred.id) || 0;
+    const cap = getCapacityLimit(appName);
+    if (cap < 999 && used >= cap) {
+      fullCreds.push(`${appName} (${cred.email}: ${used}/${cap})`);
+    }
+    if (cred.published_at) {
+      const daysLeft = getAccountDaysRemaining(cred.published_at, appName);
+      if (daysLeft <= 5) {
+        expiringCreds.push(`${appName} (${cred.email}: ${daysLeft < 0 ? `vencida há ${Math.abs(daysLeft)}d` : daysLeft === 0 ? 'vence hoje' : `vence em ${daysLeft}d`})`);
+      }
+    }
+  }
+
+  const leads = getLeadsNotPurchasedList();
+  const leadCounts = {
+    total: leads.length,
+    lead1: leads.filter((l) => l.stage === 'lead-1').length,
+    lead2: leads.filter((l) => l.stage === 'lead-2').length,
+    waitingDelete: leads.filter((l) => l.stage === 'waiting_delete').length,
+    converted: leads.filter((l) => l.stage === 'converted').length
+  };
+
+  const sched = getSchedulerState();
+  const ws = getWhatsAppStatus();
+  const usage = getSystemAndAiUsageSnapshot();
+
+  const liveOpsBlock = `ESTADO REAL DO SISTEMA AGORA (${getBrasiliaDateKey()}):
+- WhatsApp: ${ws.state} (${ws.userPhone || 'N/A'})
+- Clientes ativos: ${activeClients.length} | Credenciais visíveis: ${visibleCreds.length} (${Object.entries(credsByApp).map(([k, v]) => `${k}: ${v}`).join(', ') || 'nenhuma'})
+- Contas de credenciais vencidas/vencendo (<= 5d): ${expiringCreds.length ? expiringCreds.slice(0, 8).join('; ') : 'nenhuma'}
+- Contas de credenciais lotadas: ${fullCreds.length ? fullCreds.slice(0, 8).join('; ') : 'nenhuma'}
+- Leads registrados: ${leadCounts.total} (lead-1: ${leadCounts.lead1}, lead-2: ${leadCounts.lead2}, aguardando exclusão: ${leadCounts.waitingDelete}, convertidos: ${leadCounts.converted})
+- Agendador de cobranças: ${sched.enabled ? 'Ativo' : 'Pausado'} | Reativação: ${sched.enableReactivation ? 'Ativa' : 'Pausada'} | Promo Cliente: ${sched.enableClientPromo ? 'Ativa' : 'Pausada'} | Último ciclo: ${sched.lastCycleAt || 'ainda não rodou'}
+- AWS EC2: Limite crítico ${usage.aws.ec2OverallPct}% | RAM ${usage.aws.ramUsedMb}/${usage.aws.ramTotalMb}MB (${usage.aws.ramUsedPct}%) | Disco ${usage.aws.diskUsedGb}/${usage.aws.diskTotalGb}GB (${usage.aws.diskUsedPct}%) | Saída ${usage.aws.netOutGb}/${usage.aws.maxFreeNetOutGb}GB (${usage.aws.netOutUsedPct}%) | Horas mês ${usage.aws.hoursElapsedMonth}/${usage.aws.maxFreeHoursMonth}h (${usage.aws.hoursUsedPct}%) | Ref. mês ~US$ ${usage.aws.referencePaidUsdMonth.toFixed(2)}
+- Gemini API: Cota gratuita ${usage.gemini.geminiOverallPct}% | Hoje ${usage.gemini.today.requests}/${usage.gemini.maxFreeRpd} reqs (${usage.gemini.rpdUsedPct}%) | Projeção dia ${usage.gemini.projectedRpdPct}% | Erros 429 hoje: ${usage.gemini.today.errors429 || 0}`;
+
+  const prompt = `Você é a assistente inteligente oficial da EuDorama conversando EXCLUSIVAMENTE com o dono (Orion) no WhatsApp pessoal dele.
+Você domina 100% o funcionamento do sistema eudorama.com (manual completo abaixo) e tem acesso aos dados reais do servidor agora.
+Responda à pergunta do Orion em português do Brasil, de forma clara, direta, útil e bem formatada para WhatsApp (use *negrito* e listas curtas quando ajudar). Não invente funcionalidades ou números fora do manual e dos dados reais.
+
+${EUDORAMA_SYSTEM_KNOWLEDGE}
+
+${liveOpsBlock}
+
+Histórico recente da conversa:
+${historyText}
+
+Pergunta atual do Orion:
+"${userQuestion}"
+
+Responda APENAS JSON válido: {"replyText": string}`;
+
+  const parsed = await callGeminiAdminJson(prompt, 1100);
+  if (parsed?.replyText) {
+    await replySelf(event, String(parsed.replyText));
+    return;
+  }
+
+  await replySelf(
+    event,
+    `Desculpe, tive uma instabilidade momentânea ao montar a resposta. Pode repetir sua pergunta?`
+  );
+}
+
 async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promise<void> {
   if (!getGeminiApiKey() || !event.text) return;
   if (!isSelfChatEvent(event)) return;
@@ -1095,12 +1203,13 @@ Escolha EXATAMENTE uma action:
 - "connect_tv": conectar a TV de uma cliente (Viki ou iQIYI) usando um código de TV (ex: "conecte a cliente Maria no Viki samsung codigo 123456").
 - "calculate_commission": calcular divisão de ganhos/comissão entre Orion e Iohanna sobre apps renovados.
 - "finance_query": qualquer pergunta sobre finanças, lucro líquido, receitas, quanto o Orion/Iohanna tem a receber nos próximos X dias/hoje, vendas do dia, clientes novos, lixeira automática, ou projeção futura.
-- "clarify": se faltar alguma informação importante ou houver dúvida sobre o que o Admin quer.
-- "general_reply": apenas se for uma saudação ou pergunta geral que não se encaixa nas ações acima.
+- "system_knowledge": qualquer pergunta sobre COMO o sistema eudorama.com funciona (cadastro de clientes, contas ativas, credenciais, capacidade/vencimento das contas, financeiro, cobranças, etiquetas, leads, promoções, comprovantes PIX, conexão de TV, infraestrutura AWS/Cloudflare/Supabase/Gemini, consumo da EC2/Gemini, status do agendador ou leads).
+- "clarify": se faltar alguma informação importante para executar uma ação em uma cliente (ex: pediu para adicionar app mas não disse qual cliente).
+- "general_reply": apenas saudações simples (ex: "oi", "bom dia", "obrigado").
 
 Responda APENAS JSON válido:
 {
-  "action": "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "clarify" | "general_reply",
+  "action": "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "clarify" | "general_reply",
   "clientName": string | null,
   "phoneSuffix": string | null,
   "apps": Array<"viki" | "iqiyi" | "wetv" | "kocowa" | "dramabox" | "youku">,
@@ -1128,6 +1237,10 @@ Responda APENAS JSON válido:
     }
     case 'finance_query': {
       await executeFinanceQuery(event, cleanText);
+      return;
+    }
+    case 'system_knowledge': {
+      await executeSystemOrOpsQuery(event, cleanText, historyText);
       return;
     }
     case 'calculate_commission': {
