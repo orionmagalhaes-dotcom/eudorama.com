@@ -335,7 +335,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
     isProtectedAcompanhar?: boolean;
   }>>([]);
   const [leadsLoading, setLeadsLoading] = useState(false);
-  const [leadStageFilter, setLeadStageFilter] = useState<'all' | 'lead-1' | 'lead-2' | 'waiting_delete' | 'chat_deleted' | 'acompanhar'>('all');
+  const [leadStageFilter, setLeadStageFilter] = useState<'all' | 'lead-1' | 'lead-2' | 'waiting_delete' | 'chat_deleted' | 'acompanhar' | 'converted'>('all');
   const [leadSearch, setLeadSearch] = useState('');
 
   // Consumo AWS & Gemini (sem polling pesado, sem chamadas extras de IA)
@@ -1418,7 +1418,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
           {[
             { id: 'queue', label: `📋 Fila (${summary.pending})` },
             { id: 'promotional', label: `🎁 Promocionais (${reactivationSummary.pending})` },
-            { id: 'leads', label: `🎯 Leads - Não Compraram (${leadsList.length})` },
+            { id: 'leads', label: `🎯 Leads (${leadsList.length})` },
             { id: 'usage', label: '📊 Consumo' },
             { id: 'connection', label: serverStatus.state === 'connected' ? '✅ WhatsApp' : '📱 Conectar' },
             { id: 'rules', label: '📏 Regras' },
@@ -1779,6 +1779,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
         const countLead2 = leadsList.filter((l) => l.stage === 'lead-2').length;
         const countWaitingDelete = leadsList.filter((l) => l.stage === 'waiting_delete').length;
         const countDeleted = leadsList.filter((l) => l.stage === 'chat_deleted').length;
+        const countConverted = leadsList.filter((l) => l.stage === 'converted').length;
         const countProtected = leadsList.filter((l) => l.isProtectedAcompanhar).length;
 
         return (
@@ -1787,7 +1788,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h3 className="text-base font-black text-gray-800 dark:text-white flex items-center gap-2">
-                    🎯 Leads - Não Compraram
+                    🎯 Todos os Leads
                   </h3>
                   <p className="text-xs text-gray-500 mt-1">
                     Números que enviaram mensagem e não estão cadastrados (nem ativos nem excluídos). Etiqueta <b>lead-1</b> → 2 dias úteis → Msg 1 + <b>lead-2</b> → 2 dias úteis → Msg 2 → 2 dias → exclusão (respeitando <b>Acompanhar</b>).
@@ -1842,7 +1843,8 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                     { id: 'lead-2', label: `lead-2 (${countLead2})` },
                     { id: 'waiting_delete', label: `Aguardando exclusão (${countWaitingDelete})` },
                     { id: 'acompanhar', label: `Acompanhar (${countProtected})` },
-                    { id: 'chat_deleted', label: `Apagadas (${countDeleted})` }
+                    { id: 'chat_deleted', label: `Apagadas (${countDeleted})` },
+                    { id: 'converted', label: `Convertidos (${countConverted})` }
                   ].map((f) => (
                     <button
                       key={f.id}
@@ -1907,14 +1909,18 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                                     ? 'bg-purple-100 text-purple-700'
                                     : lead.stage === 'waiting_delete'
                                       ? 'bg-amber-100 text-amber-800'
-                                      : 'bg-gray-200 text-gray-700'
+                                      : lead.stage === 'converted'
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-gray-200 text-gray-700'
                               }`}
                             >
                               {lead.stage === 'waiting_delete'
                                 ? 'Aguardando exclusão'
                                 : lead.stage === 'chat_deleted'
                                   ? 'Conversa apagada'
-                                  : lead.stage}
+                                  : lead.stage === 'converted'
+                                    ? 'Convertido (Comprou)'
+                                    : lead.stage}
                             </span>
                             {lead.isProtectedAcompanhar && (
                               <span className="px-2 py-0.5 rounded-lg text-[10px] font-black uppercase bg-emerald-100 text-emerald-800">
