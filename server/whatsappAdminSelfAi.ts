@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { getServerSupabase } from './supabaseServer.ts';
 import {
   getPhoneDigitsVariants,
@@ -26,6 +28,96 @@ import { getSchedulerLogs, getSchedulerState } from './whatsappChargeScheduler.t
 import { getLeadsNotPurchasedList } from './whatsappLeadManager.ts';
 
 const supabase = getServerSupabase();
+const LEARNINGS_FILE = path.resolve(process.cwd(), 'artifacts/admin-ai-learnings.json');
+
+type AdminLearningEntry = {
+  id: string;
+  text: string;
+  createdAt: string;
+};
+
+function loadAdminLearnings(): AdminLearningEntry[] {
+  try {
+    if (!fs.existsSync(LEARNINGS_FILE)) return [];
+    const raw = JSON.parse(fs.readFileSync(LEARNINGS_FILE, 'utf-8'));
+    return Array.isArray(raw) ? raw.filter((x) => x && typeof x.text === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveAdminLearnings(entries: AdminLearningEntry[]) {
+  try {
+    const dir = path.dirname(LEARNINGS_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${LEARNINGS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(entries.slice(-80), null, 2), 'utf-8');
+    fs.renameSync(tmp, LEARNINGS_FILE);
+  } catch { }
+}
+
+function formatLearningsBlock(): string {
+  const items = loadAdminLearnings();
+  if (items.length === 0) return 'Nenhum ensinamento extra salvo ainda.';
+  return items.map((item, i) => `${i + 1}. ${item.text}`).join('\n');
+}
+
+async function executeLearnNote(
+  event: IncomingWhatsAppMessageEvent,
+  mode: 'add' | 'list' | 'remove',
+  text: string | null,
+  rawUserText: string
+) {
+  const items = loadAdminLearnings();
+
+  if (mode === 'list') {
+    if (items.length === 0) {
+      await replySelf(event, 'Ainda não há regras extras salvas por você aqui. Pode me ensinar qualquer regra dizendo, por exemplo: _"aprenda que..."_ ou _"lembre que..."_!');
+      return;
+    }
+    const list = items.map((it, idx) => `*${idx + 1}.* ${it.text}`).join('\n');
+    await replySelf(event, `🧠 *O que você já me ensinou (${items.length}):*\n\n${list}`);
+    return;
+  }
+
+  if (mode === 'remove') {
+    const query = String(text || rawUserText).toLowerCase().trim();
+    const numMatch = query.match(/\b(\d{1,2})\b/);
+    let next = items;
+    if (numMatch) {
+      const idx = parseInt(numMatch[1], 10) - 1;
+      if (idx >= 0 && idx < items.length) {
+        next = items.filter((_, i) => i !== idx);
+      }
+    } else {
+      next = items.filter((it) => !it.text.toLowerCase().includes(query));
+    }
+    if (next.length === items.length) {
+      await replySelf(event, 'Não encontrei qual ensinamento apagar. Diga *"liste o que você aprendeu"* para ver os números.');
+      return;
+    }
+    saveAdminLearnings(next);
+    await replySelf(event, `🗑️ Pronto! Removi da minha memória. Agora tenho *${next.length}* ensinamento(s) salvo(s).`);
+    return;
+  }
+
+  const ruleText = String(text || rawUserText).trim();
+  if (!ruleText) {
+    await replySelf(event, 'O que você quer que eu aprenda? Pode me dizer a regra completa.');
+    return;
+  }
+
+  items.push({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    text: ruleText,
+    createdAt: new Date().toISOString()
+  });
+  saveAdminLearnings(items);
+  await replySelf(
+    event,
+    `🧠 *Aprendido e salvo permanentemente!*\n\n_"${ruleText}"_\n\nVou considerar essa informação em todas as próximas conversas e análises.`
+  );
+}
 
 const CANONICAL_TO_NAME: Record<string, string> = {
   viki: 'Viki Pass',
@@ -1231,7 +1323,8 @@ async function executeDeepTriangulatedQuery(
     .map((l) => `${getBrasiliaDateKey(new Date(l.timestamp))} | ${l.status} | ${l.clientName} (${l.phoneNumber}) | ${l.service} | ${l.stage}`)
     .join('\n');
 
-  const leads = getLeadsNotPurchasedList();
+  const leadsRaw = await getLeadsNotPurchasedList().catch(() => []);
+  const leads = Array.isArray(leadsRaw) ? leadsRaw : [];
   const leadsLines = leads
     .slice(0, 80)
     .map((l) => `${l.name} | ${l.phoneNumber} | ${l.stage} | entrada=${getBrasiliaDateKey(new Date(l.firstMessageAt))}${l.isProtectedAcompanhar ? ' [ACOMPANHAR]' : ''}`)
@@ -1288,6 +1381,9 @@ ${chargeLogsLines || 'nenhum'}
 
 === 8. LEADS (${leads.length}) ===
 ${leadsLines || 'nenhum'}
+
+=== 9. ENSINAMENTOS E REGRAS QUE O ORION ME ENSINOU PELO WHATSAPP ===
+${formatLearningsBlock()}
 
 Histórico recente da conversa:
 ${historyText}
@@ -1378,14 +1474,15 @@ Escolha EXATAMENTE uma action:
 - "get_expiry": consultar quando vence(m) a(s) conta(s)/assinatura(s) de uma cliente.
 - "connect_tv": conectar a TV de uma cliente (Viki ou iQIYI) usando um código de TV (ex: "conecte a cliente Maria no Viki samsung codigo 123456").
 - "calculate_commission": calcular divisão de ganhos/comissão entre Orion e Iohanna sobre apps renovados.
-- "finance_query": qualquer pergunta sobre finanças, lucro líquido, receitas, quanto o Orion/Iohanna tem a receber nos próximos X dias/hoje, vendas do dia, clientes novos, lixeira automática, ou projeção futura.
+- "finance_query": qualquer pergunta sobre finanças, lucro líquido, receitas, quanto o Orion/Iohanna tem a receber nos próximos X dias/hoje, vendas do dia, quem pagou/renovou em uma data (ex: "quem renovou no dia 01/12"), clientes novos, lixeira automática, ou projeção futura.
 - "system_knowledge": qualquer pergunta sobre COMO o sistema eudorama.com funciona (cadastro de clientes, contas ativas, credenciais, capacidade/vencimento das contas, financeiro, cobranças, etiquetas, leads, promoções, comprovantes PIX, conexão de TV, infraestrutura AWS/Cloudflare/Supabase/Gemini, consumo da EC2/Gemini, status do agendador ou leads).
+- "learn_note": quando o Orion estiver te ensinando uma regra, correção, observação ou pedindo para lembrar/anotar/esquecer algo (ex: "aprenda que...", "lembre que...", "toda vez que...", "na verdade...", "a partir de agora...", "liste o que você aprendeu", "esqueça a regra X").
 - "clarify": se faltar alguma informação importante para executar uma ação em uma cliente (ex: pediu para adicionar app mas não disse qual cliente).
 - "general_reply": apenas saudações simples (ex: "oi", "bom dia", "obrigado").
 
 Responda APENAS JSON válido:
 {
-  "action": "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "clarify" | "general_reply",
+  "action": "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "general_reply",
   "clientName": string | null,
   "phoneSuffix": string | null,
   "apps": Array<"viki" | "iqiyi" | "wetv" | "kocowa" | "dramabox" | "youku">,
@@ -1395,6 +1492,8 @@ Responda APENAS JSON válido:
   "isPromotional": boolean,
   "splitPrimary": number | null,
   "splitSecondary": number | null,
+  "learningMode": "add" | "list" | "remove" | null,
+  "learningText": string | null,
   "replyText": string | null
 }`;
 
@@ -1414,6 +1513,10 @@ Responda APENAS JSON válido:
     case 'finance_query':
     case 'system_knowledge': {
       await executeDeepTriangulatedQuery(event, cleanText, historyText);
+      return;
+    }
+    case 'learn_note': {
+      await executeLearnNote(event, parsed.learningMode || 'add', parsed.learningText || null, cleanText);
       return;
     }
     case 'calculate_commission': {
