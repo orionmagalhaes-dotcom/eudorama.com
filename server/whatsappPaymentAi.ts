@@ -4,6 +4,7 @@ import {
   applyMessageLabelByName,
   getPhoneDigitsVariants,
   registerIncomingMessageHandler,
+  removeChatLabelByName,
   replyToGroupMessage,
   sendWhatsAppTextMessage,
   type IncomingWhatsAppMessageEvent
@@ -41,6 +42,59 @@ const CATALOG_16_18_OPTIONS: Array<{ serviceName: string; canonicalKey: string }
   { serviceName: 'Youku', canonicalKey: 'youku' }
 ];
 
+const ALL_STANDARD_APPS: Array<{ serviceName: string; canonicalKey: string; price: number }> = [
+  { serviceName: 'Viki Pass', canonicalKey: 'viki', price: 24.9 },
+  { serviceName: 'IQIYI', canonicalKey: 'iqiyi', price: 19.9 },
+  { serviceName: 'WeTV', canonicalKey: 'wetv', price: 16.9 },
+  { serviceName: 'Kocowa+', canonicalKey: 'kocowa', price: 16.9 },
+  { serviceName: 'DramaBox', canonicalKey: 'dramabox', price: 16.9 },
+  { serviceName: 'Youku', canonicalKey: 'youku', price: 16.9 }
+];
+
+type RecentChatMessage = {
+  fromMe: boolean;
+  text: string;
+  ts: number;
+};
+
+const recentChatContext = new Map<string, RecentChatMessage[]>();
+const CHAT_CONTEXT_MAX_MSGS = 15;
+const CHAT_CONTEXT_TTL_MS = 24 * 60 * 60 * 1000;
+
+function recordChatContextMessage(phoneDigits: string, fromMe: boolean, text: string, ts: number) {
+  const clean = String(text || '').trim();
+  if (!phoneDigits || !clean) return;
+  const list = (recentChatContext.get(phoneDigits) || []).filter((m) => Date.now() - m.ts < CHAT_CONTEXT_TTL_MS);
+  list.push({ fromMe, text: clean.slice(0, 400), ts: ts || Date.now() });
+  recentChatContext.set(phoneDigits, list.slice(-CHAT_CONTEXT_MAX_MSGS));
+}
+
+function formatBrazilianPhone(phoneDigits: string): string {
+  const digits = String(phoneDigits || '').replace(/\D/g, '');
+  const with55 = digits.startsWith('55')
+    ? digits
+    : digits.length === 10 || digits.length === 11
+      ? `55${digits}`
+      : digits;
+  if (with55.startsWith('55') && with55.length === 12) {
+    return `+55 ${with55.slice(2, 4)} ${with55.slice(4, 8)}-${with55.slice(8)}`;
+  }
+  if (with55.startsWith('55') && with55.length === 13) {
+    return `+55 ${with55.slice(2, 4)} ${with55.slice(4, 9)}-${with55.slice(9)}`;
+  }
+  return with55 ? `+${with55}` : phoneDigits;
+}
+
+function formatClientDisplayName(rawName: string): string {
+  const clean = String(rawName || '').replace(/\s+/g, ' ').trim();
+  if (!clean || /^\+?\d[\d\s-]+$/.test(clean)) return 'Cliente WhatsApp';
+  return clean
+    .split(' ')
+    .slice(0, 4)
+    .map((w) => (w.length > 2 ? w[0].toUpperCase() + w.slice(1).toLowerCase() : w.toLowerCase()))
+    .join(' ');
+}
+
 type ClientSubItem = {
   index: number;
   serviceName: string;
@@ -55,6 +109,8 @@ type ClientSubItem = {
 
 type PendingPaymentSelection = {
   clientId: string;
+  isNewClient?: boolean;
+  newClientName?: string;
   jid: string;
   phoneDigits: string;
   amount: number;
@@ -394,27 +450,109 @@ function findMatchingSubsets(items: ClientSubItem[], targetAmount: number, toler
   return matches.map((m) => m.subset);
 }
 
+async function createNewClientRecord(phoneDigits: string, clientName: string): Promise<any> {
+  const formattedPhone = formatBrazilianPhone(phoneDigits);
+  const displayName = formatClientDisplayName(clientName);
+  const { data, error } = await supabase
+    .from('clients')
+    .insert({
+      client_name: displayName,
+      phone_number: formattedPhone,
+      subscriptions: [],
+      duration_months: 1,
+      deleted: false,
+      manual_credentials: {},
+      game_progress: {}
+    })
+    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,game_progress,manual_credentials')
+    .single();
+
+  if (error || !data) {
+    throw new Error(error?.message || 'Erro ao criar novo cliente no Supabase');
+  }
+  console.log(`[Pagamento IA] 🆕 Novo cliente criado: ${data.client_name} (${data.phone_number})`);
+  return data;
+}
+
+async function inferAppsFromConversationContext(
+  phoneDigits: string,
+  amount: number,
+  caption?: string
+): Promise<Array<{ serviceName: string; canonicalKey: string; price: number }>> {
+  const history = (recentChatContext.get(phoneDigits) || []).slice(-12);
+  const transcript = history
+    .map((m) => `${m.fromMe ? 'Atendente' : 'Cliente'}: ${m.text}`)
+    .join('\n');
+  const fullContext = [transcript, caption ? `Legenda do comprovante: ${caption}` : '']
+    .filter(Boolean)
+    .join('\n')
+    .trim();
+
+  if (!fullContext) return [];
+
+  const prompt = `Analise o contexto da conversa abaixo entre uma cliente nova e o atendimento da EuDorama.
+A cliente acabou de enviar um comprovante PIX de R$ ${amount.toFixed(2)}.
+
+Catálogo oficial mensal:
+- Viki Pass (chave: "viki") = R$ 24,90
+- IQIYI (chave: "iqiyi") = R$ 19,90
+- WeTV (chave: "wetv") = R$ 16,90
+- Kocowa+ (chave: "kocowa") = R$ 16,90
+- DramaBox (chave: "dramabox") = R$ 16,90
+- Youku (chave: "youku") = R$ 16,90
+
+Conversa recente:
+${fullContext}
+
+Identifique quais aplicativos a cliente está comprando de acordo com a conversa, cuja soma dos preços oficiais bata com R$ ${amount.toFixed(2)} (tolerância de ± R$ 2,00).
+Se a conversa não deixar claro quais apps foram escolhidos, retorne "apps": [].
+Responda APENAS JSON válido:
+{"apps": Array<"viki" | "iqiyi" | "wetv" | "kocowa" | "dramabox" | "youku">}`;
+
+  const parsed = await callGeminiJson([{ text: prompt }]);
+  const keys: string[] = Array.isArray(parsed?.apps) ? parsed.apps : [];
+  const chosen: Array<{ serviceName: string; canonicalKey: string; price: number }> = [];
+  const seen = new Set<string>();
+
+  for (const k of keys) {
+    const app = ALL_STANDARD_APPS.find((a) => a.canonicalKey === String(k).toLowerCase());
+    if (app && !seen.has(app.canonicalKey)) {
+      seen.add(app.canonicalKey);
+      chosen.push(app);
+    }
+  }
+
+  if (chosen.length === 0) return [];
+  const sum = chosen.reduce((acc, a) => acc + a.price, 0);
+  if (Math.abs(sum - amount) > 2.0) return [];
+  return chosen;
+}
+
 async function handlePendingDisambiguationReply(
   event: IncomingWhatsAppMessageEvent,
-  client: any
+  client: any | null
 ): Promise<boolean> {
   const key = event.jid;
-  const pending = pendingPaymentSelections.get(key) || pendingPaymentSelections.get(client.id);
+  const pending =
+    pendingPaymentSelections.get(key) ||
+    pendingPaymentSelections.get(event.phoneDigits) ||
+    (client?.id ? pendingPaymentSelections.get(client.id) : undefined);
   if (!pending) return false;
 
   if (Date.now() - pending.createdAtMs > 24 * 60 * 60 * 1000) {
     pendingPaymentSelections.delete(key);
-    pendingPaymentSelections.delete(client.id);
+    pendingPaymentSelections.delete(event.phoneDigits);
+    if (client?.id) pendingPaymentSelections.delete(client.id);
     return false;
   }
 
   if (!event.text) return false;
 
   const optionsText = pending.options
-    .map((o, idx) => `${idx + 1} - ${o.serviceName} (vence ${formatExpiryShort(o.expiryDate)})`)
+    .map((o, idx) => `${idx + 1} - ${o.serviceName}${o.isNewAddition ? '' : ` (vence ${formatExpiryShort(o.expiryDate)})`}`)
     .join('\n');
 
-  const prompt = `A cliente está respondendo qual(is) aplicativo(s) deseja renovar com o comprovante enviado.
+  const prompt = `A cliente está respondendo qual(is) aplicativo(s) deseja ativar/renovar com o comprovante enviado.
 Opções disponíveis:
 ${optionsText}
 
@@ -435,15 +573,24 @@ Responda APENAS JSON válido: {"matched": boolean, "selectedNumbers": number[]}`
   if (chosen.length === 0) return false;
 
   pendingPaymentSelections.delete(key);
-  pendingPaymentSelections.delete(client.id);
+  pendingPaymentSelections.delete(event.phoneDigits);
+  if (client?.id) pendingPaymentSelections.delete(client.id);
 
-  const renewed = await renewClientSubscriptions(client, chosen, pending.receiptMessageId, event.jid);
-  await replyPrivate(event, buildFriendlyThankYou(client, renewed, pending.amount));
-  console.log(`[Pagamento IA] ✅ Renovado após confirmação de ${client.client_name}: ${renewed.map((r) => r.serviceName).join(', ')}`);
+  let targetClient = client;
+  if (!targetClient && pending.isNewClient) {
+    targetClient = await createNewClientRecord(pending.phoneDigits, pending.newClientName || event.pushName || 'Cliente WhatsApp');
+    await removeChatLabelByName(event.jid, 'lead-1');
+    await removeChatLabelByName(event.jid, 'lead-2');
+  }
+  if (!targetClient) return false;
+
+  const renewed = await renewClientSubscriptions(targetClient, chosen, pending.receiptMessageId, event.jid);
+  await replyPrivate(event, buildFriendlyThankYou(targetClient, renewed, pending.amount));
+  console.log(`[Pagamento IA] ✅ Ativado/renovado após confirmação de ${targetClient.client_name}: ${renewed.map((r) => r.serviceName).join(', ')}`);
   return true;
 }
 
-async function handleReceiptMedia(event: IncomingWhatsAppMessageEvent, client: any): Promise<boolean> {
+async function handleReceiptMedia(event: IncomingWhatsAppMessageEvent, client: any | null): Promise<boolean> {
   const hasImage = Boolean(event.imageBase64);
   const hasPdf = Boolean(event.documentBase64);
   if (!hasImage && !hasPdf) return false;
@@ -459,9 +606,10 @@ Verifique se é um COMPROVANTE DE PAGAMENTO / PIX enviado para um dos proprietá
 Regras:
 1. Só marque "isValidReceipt": true se for claramente um comprovante de pagamento/transferência/PIX concluído E o recebedor/favorecido for Orion Saimon Magalhães Costa ou Iohanna Brena.
 2. Extraia o valor numérico pago em reais (ex: 24.90, 16.90, 19.90, 44.80).
+3. Extraia "payerName": nome do pagador/remetente mostrado no comprovante, se visível.
 
 Responda APENAS JSON válido:
-{"isValidReceipt": boolean, "recipientName": string | null, "amount": number | null}`;
+{"isValidReceipt": boolean, "recipientName": string | null, "payerName": string | null, "amount": number | null}`;
 
   const mediaPart = hasPdf
     ? { inline_data: { mime_type: 'application/pdf', data: event.documentBase64 } }
@@ -475,7 +623,6 @@ Responda APENAS JSON válido:
   processedReceiptKeys.add(mediaKey);
   const amount = Number(parsed.amount);
   const receiptMessageId = event.rawMessage?.key?.id || undefined;
-  const subs = parseClientSubscriptions(client);
   const now = new Date();
 
   const makeNewSubItem = (serviceName: string, canonicalKey: string, expectedPrice: number): ClientSubItem => ({
@@ -489,6 +636,90 @@ Responda APENAS JSON válido:
     expectedPrice,
     isNewAddition: true
   });
+
+  // ═══════════════════════════════════════════════════
+  // CASO 1: CLIENTE NOVO (ainda não existe em clients)
+  // ═══════════════════════════════════════════════════
+  if (!client) {
+    const newClientName = String(parsed.payerName || event.pushName || 'Cliente WhatsApp').trim();
+    const activateNewClientWithItems = async (items: ClientSubItem[]) => {
+      const created = await createNewClientRecord(event.phoneDigits, newClientName);
+      await removeChatLabelByName(event.jid, 'lead-1');
+      await removeChatLabelByName(event.jid, 'lead-2');
+      const renewed = await renewClientSubscriptions(created, items, receiptMessageId, event.jid);
+      await replyPrivate(event, buildFriendlyThankYou(created, renewed, amount));
+      console.log(`[Pagamento IA] 🆕✅ Cliente novo ativado (${created.phone_number}): ${renewed.map((r) => r.serviceName).join(', ')}`);
+    };
+
+    // Regra 1: R$ 24,00 a R$ 26,00 -> Viki Pass
+    if (amount >= 24 && amount <= 26) {
+      await activateNewClientWithItems([makeNewSubItem('Viki Pass', 'viki', 24.9)]);
+      return true;
+    }
+
+    // Regra 2: R$ 19,00 a R$ 21,00 -> iQIYI
+    if (amount >= 19 && amount <= 21) {
+      await activateNewClientWithItems([makeNewSubItem('IQIYI', 'iqiyi', 19.9)]);
+      return true;
+    }
+
+    // Tenta entender pelo contexto da conversa (funciona para R$ 16–18 e também para combos como Viki + iQIYI, etc.)
+    const contextApps = await inferAppsFromConversationContext(event.phoneDigits, amount, event.text);
+    if (contextApps.length > 0) {
+      await activateNewClientWithItems(
+        contextApps.map((a) => makeNewSubItem(a.serviceName, a.canonicalKey, a.price))
+      );
+      return true;
+    }
+
+    // Regra 3: R$ 16,00 a R$ 18,00 sem contexto claro -> perguntar qual app quer antes de criar
+    if (amount >= 16 && amount <= 18) {
+      const candidates = CATALOG_16_18_OPTIONS.map((opt) => makeNewSubItem(opt.serviceName, opt.canonicalKey, 16.9));
+      pendingPaymentSelections.set(event.jid, {
+        clientId: event.phoneDigits,
+        isNewClient: true,
+        newClientName,
+        jid: event.jid,
+        phoneDigits: event.phoneDigits,
+        amount,
+        receiptMessageId,
+        options: candidates,
+        createdAtMs: Date.now()
+      });
+      const optionsMsg = candidates.map((opt, idx) => `*${idx + 1}* - ${opt.serviceName}`).join('\n');
+      await replyPrivate(
+        event,
+        `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 💜\n\nQual aplicativo nessa faixa de valor você deseja ativar?\n\n${optionsMsg}\n\nÉ só me responder o *número* ou o *nome* do aplicativo para eu já liberar o seu acesso! 😊`
+      );
+      console.log(`[Pagamento IA] 🆕❓ Perguntando app de R$ ${amount} para novo contato ${event.phoneDigits}.`);
+      return true;
+    }
+
+    // Regra 4 (combo exato sem ambiguidade: ex. Viki + iQIYI = R$ 44,80 ± 2)
+    const allCatalogItems = ALL_STANDARD_APPS.map((a) => makeNewSubItem(a.serviceName, a.canonicalKey, a.price));
+    const comboMatches = findMatchingSubsets(allCatalogItems, amount, 2.0);
+    if (comboMatches.length === 1) {
+      await activateNewClientWithItems(comboMatches[0]);
+      return true;
+    }
+
+    // Valor diferente da regra padrão -> NÃO cria usuário, aplica etiqueta "Atenção"
+    await applyChatLabelByName(event.jid, 'Atenção');
+    if (receiptMessageId) {
+      await applyMessageLabelByName(event.jid, receiptMessageId, 'Atenção');
+    }
+    await replyPrivate(
+      event,
+      `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 🌸 Como esse valor está fora do padrão automático, já encaminhei para conferência e liberação manual rapidinho. Muito obrigado! 💜`
+    );
+    console.log(`[Pagamento IA] 🆕⚠️ Novo contato ${event.phoneDigits} com valor fora da regra (R$ ${amount}) → etiqueta "Atenção".`);
+    return true;
+  }
+
+  // ═══════════════════════════════════════════════════
+  // CASO 2: CLIENTE EXISTENTE / EXCLUÍDO
+  // ═══════════════════════════════════════════════════
+  const subs = parseClientSubscriptions(client);
 
   // Regra 1: R$ 24,00 a R$ 26,00 -> Viki Pass
   if (amount >= 24 && amount <= 26) {
@@ -587,11 +818,15 @@ Responda APENAS JSON válido:
 }
 
 async function handlePrivatePaymentEvent(event: IncomingWhatsAppMessageEvent): Promise<void> {
-  if (event.fromMe || !getGeminiApiKey()) return;
   if (!event.phoneDigits) return;
 
+  if (event.text) {
+    recordChatContextMessage(event.phoneDigits, event.fromMe, event.text, event.timestampMs);
+  }
+
+  if (event.fromMe || !getGeminiApiKey()) return;
+
   const client = await findClientByPhone(event.phoneDigits);
-  if (!client) return;
 
   if (event.imageBase64 || event.documentBase64) {
     await handleReceiptMedia(event, client);
