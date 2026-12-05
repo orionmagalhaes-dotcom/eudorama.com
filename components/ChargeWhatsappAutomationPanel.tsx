@@ -1466,22 +1466,26 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                   </div>
 
                   <div className="space-y-3">
-                    <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 flex items-center justify-between text-xs">
+                    <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div>
-                        <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300">Gasto Atual (Free Tier)</div>
+                        <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300">Gasto Real (Free Tier)</div>
                         <div className="text-base font-black text-emerald-800 dark:text-emerald-200">US$ 0,00 / R$ 0,00</div>
                       </div>
                       <div className="text-right">
-                        <div className="text-[10px] font-black uppercase text-gray-500">Máx. Gratuito / Ref. Pago</div>
+                        <div className="text-[10px] font-black uppercase text-gray-500">Teto Grátis / Ref. Se Fosse Pago</div>
                         <div className="font-black text-gray-700 dark:text-gray-200">
-                          {systemUsage.aws?.maxFreeHoursMonth || 750}h + {systemUsage.aws?.maxFreeDiskGb || 30}GB • Ref: ~US$ {(systemUsage.aws?.referencePaidUsdMonth || 0).toFixed(2)}
+                          {systemUsage.aws?.maxFreeHoursMonth || 750}h • {systemUsage.aws?.maxFreeDiskGb || 30}GB • {systemUsage.aws?.maxFreeNetOutGb || 100}GB
+                        </div>
+                        <div className="text-[10px] font-bold text-gray-500">
+                          Ref. pago no mês: ~US$ {(systemUsage.aws?.referencePaidUsdMonth || 0).toFixed(2)}
                         </div>
                       </div>
                     </div>
 
+                    {/* Horas EC2 no Mês */}
                     <div>
                       <div className="flex justify-between text-xs font-bold mb-1">
-                        <span>Horas EC2 no Mês (Máx. Gratuito: {systemUsage.aws?.maxFreeHoursMonth || 750}h)</span>
+                        <span>Horas EC2 no Mês (Máx. Grátis: {systemUsage.aws?.maxFreeHoursMonth || 750}h)</span>
                         <span>{systemUsage.aws?.hoursElapsedMonth || 0}h / {systemUsage.aws?.maxFreeHoursMonth || 750}h ({Math.min(100, Math.round(((systemUsage.aws?.hoursElapsedMonth || 0) / (systemUsage.aws?.maxFreeHoursMonth || 750)) * 100))}%)</span>
                       </div>
                       <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
@@ -1492,9 +1496,48 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                       </div>
                     </div>
 
+                    {/* Tráfego de Saída (Egress) */}
                     <div>
                       <div className="flex justify-between text-xs font-bold mb-1">
-                        <span>Memória RAM (Máx: {systemUsage.aws?.ramTotalMb} MB)</span>
+                        <span>Tráfego Saída Internet (Máx. Grátis: {systemUsage.aws?.maxFreeNetOutGb || 100} GB/mês)</span>
+                        <span>{(systemUsage.aws?.netOutGb || 0).toFixed(2)} GB / {systemUsage.aws?.maxFreeNetOutGb || 100} GB ({Math.min(100, Math.round(((systemUsage.aws?.netOutGb || 0) / (systemUsage.aws?.maxFreeNetOutGb || 100)) * 100))}%)</span>
+                      </div>
+                      <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${((systemUsage.aws?.netOutGb || 0) / (systemUsage.aws?.maxFreeNetOutGb || 100)) > 0.8 ? 'bg-red-500' : 'bg-sky-500'}`}
+                          style={{ width: `${Math.min(100, Math.max(2, Math.round(((systemUsage.aws?.netOutGb || 0) / (systemUsage.aws?.maxFreeNetOutGb || 100)) * 100)))}%` }}
+                        />
+                      </div>
+                      <div className="text-[10px] text-gray-500 mt-1">
+                        Entrada (Ingress): <b>{(systemUsage.aws?.netInGb || 0).toFixed(2)} GB</b> (Grátis e ilimitado na AWS) • Medido desde o último boot
+                      </div>
+                    </div>
+
+                    {/* Disco EBS */}
+                    <div>
+                      <div className="flex justify-between text-xs font-bold mb-1">
+                        <span>Disco EBS Alocado vs Limite Grátis ({systemUsage.aws?.maxFreeDiskGb || 30} GB)</span>
+                        <span>{systemUsage.aws?.diskProvisionedGb || systemUsage.aws?.diskTotalGb} GB alocados ({systemUsage.aws?.diskUsedGb} GB em uso)</span>
+                      </div>
+                      <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden relative">
+                        <div
+                          className="h-full rounded-full bg-indigo-200 dark:bg-indigo-900/70 absolute left-0 top-0"
+                          style={{ width: `${Math.min(100, Math.round((((systemUsage.aws?.diskProvisionedGb || systemUsage.aws?.diskTotalGb || 0)) / (systemUsage.aws?.maxFreeDiskGb || 30)) * 100))}%` }}
+                        />
+                        <div
+                          className={`h-full rounded-full relative z-10 ${(systemUsage.aws?.diskUsedPct || 0) > 85 ? 'bg-red-500' : 'bg-indigo-600'}`}
+                          style={{ width: `${Math.min(100, Math.round(((systemUsage.aws?.diskUsedGb || 0) / (systemUsage.aws?.maxFreeDiskGb || 30)) * 100))}%` }}
+                        />
+                      </div>
+                      <div className="text-[10px] text-gray-500 mt-1">
+                        Barra escura: usado ({systemUsage.aws?.diskUsedGb} GB) • Barra clara: disco alocado ({systemUsage.aws?.diskProvisionedGb || systemUsage.aws?.diskTotalGb} GB / 30 GB grátis)
+                      </div>
+                    </div>
+
+                    {/* Memória RAM */}
+                    <div>
+                      <div className="flex justify-between text-xs font-bold mb-1">
+                        <span>Memória RAM (Instância: {systemUsage.aws?.ramTotalMb} MB)</span>
                         <span>{systemUsage.aws?.ramUsedMb} MB / {systemUsage.aws?.ramTotalMb} MB ({systemUsage.aws?.ramUsedPct}%)</span>
                       </div>
                       <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
@@ -1503,21 +1546,6 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                             (systemUsage.aws?.ramUsedPct || 0) > 85 ? 'bg-red-500' : (systemUsage.aws?.ramUsedPct || 0) > 65 ? 'bg-amber-500' : 'bg-emerald-500'
                           }`}
                           style={{ width: `${Math.min(100, systemUsage.aws?.ramUsedPct || 0)}%` }}
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <div className="flex justify-between text-xs font-bold mb-1">
-                        <span>Disco EBS (Limite Free Tier: 30 GB)</span>
-                        <span>{systemUsage.aws?.diskUsedGb} GB / {systemUsage.aws?.diskTotalGb} GB ({systemUsage.aws?.diskUsedPct}%)</span>
-                      </div>
-                      <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full rounded-full ${
-                            (systemUsage.aws?.diskUsedPct || 0) > 85 ? 'bg-red-500' : 'bg-indigo-500'
-                          }`}
-                          style={{ width: `${Math.min(100, systemUsage.aws?.diskUsedPct || 0)}%` }}
                         />
                       </div>
                     </div>
@@ -1552,33 +1580,96 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                     </span>
                   </div>
 
-                  <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 flex items-center justify-between text-xs">
+                  <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div>
-                      <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300">Gasto Atual (Free Tier)</div>
+                      <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300">Gasto Real (Free Tier)</div>
                       <div className="text-base font-black text-emerald-800 dark:text-emerald-200">US$ 0,00 / R$ 0,00</div>
                     </div>
                     <div className="text-right">
-                      <div className="text-[10px] font-black uppercase text-gray-500">Máx. Gratuito / Ref. Pago Hoje</div>
+                      <div className="text-[10px] font-black uppercase text-gray-500">Teto Grátis / Ref. Se Fosse Pago</div>
                       <div className="font-black text-gray-700 dark:text-gray-200">
-                        {systemUsage.gemini?.maxFreeRpd || 1000} req/dia ({systemUsage.gemini?.maxFreeRpm || 15}/min) • Ref: ~US$ {(systemUsage.gemini?.referencePaidUsdToday || 0).toFixed(4)}
+                        {systemUsage.gemini?.maxFreeRpd || 500} req/dia • {systemUsage.gemini?.maxFreeRpm || 15}/min • {((systemUsage.gemini?.maxFreeTpm || 250000) / 1000)}k tok/min
+                      </div>
+                      <div className="text-[10px] font-bold text-gray-500">
+                        Ref. pago hoje: ~US$ {(systemUsage.gemini?.referencePaidUsdToday || 0).toFixed(5)} • Total: ~US$ {(systemUsage.gemini?.referencePaidUsdTotal || 0).toFixed(5)}
                       </div>
                     </div>
                   </div>
 
+                  {/* RPD */}
                   <div>
                     <div className="flex justify-between text-xs font-bold mb-1">
-                      <span>Requisições Hoje (Máx. Base Free: {systemUsage.gemini?.maxFreeRpd || 1000}/dia)</span>
-                      <span>{systemUsage.gemini?.today?.requests || 0} / {systemUsage.gemini?.maxFreeRpd || 1000} ({Math.min(100, Math.round(((systemUsage.gemini?.today?.requests || 0) / (systemUsage.gemini?.maxFreeRpd || 1000)) * 100))}%)</span>
+                      <span>Requisições Hoje (Máx. Free: {systemUsage.gemini?.maxFreeRpd || 500}/dia)</span>
+                      <span>{systemUsage.gemini?.today?.requests || 0} / {systemUsage.gemini?.maxFreeRpd || 500} ({Math.min(100, Math.round(((systemUsage.gemini?.today?.requests || 0) / (systemUsage.gemini?.maxFreeRpd || 500)) * 100))}%)</span>
                     </div>
                     <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
                       <div
                         className={`h-full rounded-full ${
-                          ((systemUsage.gemini?.today?.requests || 0) / (systemUsage.gemini?.maxFreeRpd || 1000)) > 0.8 ? 'bg-red-500' : 'bg-indigo-500'
+                          ((systemUsage.gemini?.today?.requests || 0) / (systemUsage.gemini?.maxFreeRpd || 500)) > 0.8 ? 'bg-red-500' : 'bg-indigo-500'
                         }`}
-                        style={{ width: `${Math.min(100, Math.round(((systemUsage.gemini?.today?.requests || 0) / (systemUsage.gemini?.maxFreeRpd || 1000)) * 100))}%` }}
+                        style={{ width: `${Math.min(100, Math.max(1, Math.round(((systemUsage.gemini?.today?.requests || 0) / (systemUsage.gemini?.maxFreeRpd || 500)) * 100)))}%` }}
                       />
                     </div>
                   </div>
+
+                  {/* RPM & TPM em Tempo Real */}
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex justify-between text-[11px] font-bold mb-1">
+                        <span>RPM Atual</span>
+                        <span>{systemUsage.gemini?.currentRpm || 0} / {systemUsage.gemini?.maxFreeRpm || 15}</span>
+                      </div>
+                      <div className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-violet-500"
+                          style={{ width: `${Math.min(100, Math.round(((systemUsage.gemini?.currentRpm || 0) / (systemUsage.gemini?.maxFreeRpm || 15)) * 100))}%` }}
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-[11px] font-bold mb-1">
+                        <span>TPM Atual</span>
+                        <span>{(systemUsage.gemini?.currentTpm || 0).toLocaleString('pt-BR')} / {((systemUsage.gemini?.maxFreeTpm || 250000) / 1000)}k</span>
+                      </div>
+                      <div className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-fuchsia-500"
+                          style={{ width: `${Math.min(100, Math.round(((systemUsage.gemini?.currentTpm || 0) / (systemUsage.gemini?.maxFreeTpm || 250000)) * 100))}%` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Gráfico de Barras: Últimos 7 Dias */}
+                  {Array.isArray(systemUsage.gemini?.last7Days) && (
+                    <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700 space-y-2">
+                      <div className="flex items-center justify-between text-[10px] font-black uppercase text-gray-400">
+                        <span>📊 Histórico Últimos 7 Dias (Requisições / Dia)</span>
+                        <span>Teto: {systemUsage.gemini?.maxFreeRpd || 500}/dia</span>
+                      </div>
+                      <div className="flex items-end gap-2 h-20 pt-2">
+                        {(() => {
+                          const days = systemUsage.gemini.last7Days as Array<{ date: string; label: string; requests: number; tokens: number }>;
+                          const maxReq = Math.max(10, ...days.map((d) => d.requests || 0));
+                          return days.map((d) => {
+                            const hPct = d.requests > 0 ? Math.max(12, Math.round((d.requests / maxReq) * 100)) : 4;
+                            return (
+                              <div key={d.date} className="flex-1 flex flex-col items-center justify-end h-full gap-1" title={`${d.label}: ${d.requests} reqs (${d.tokens.toLocaleString('pt-BR')} tokens)`}>
+                                <span className="text-[10px] font-black text-indigo-600 dark:text-indigo-300">{d.requests}</span>
+                                <div className="w-full max-w-[26px] bg-indigo-100 dark:bg-slate-800 rounded-t-md flex items-end h-12 overflow-hidden">
+                                  <div
+                                    className={`w-full rounded-t-md ${d.requests > 0 ? 'bg-indigo-600' : 'bg-gray-300 dark:bg-slate-700'}`}
+                                    style={{ height: `${hPct}%` }}
+                                  />
+                                </div>
+                                <span className="text-[9px] font-bold text-gray-500">{d.label}</span>
+                              </div>
+                            );
+                          });
+                        })()}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
                     <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
@@ -1586,14 +1677,14 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                       <div className="text-lg font-black text-indigo-700 dark:text-indigo-300">{systemUsage.gemini?.today?.requests || 0}</div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
-                      <div className="text-[10px] font-black uppercase text-gray-400">Tokens Hoje</div>
-                      <div className="text-lg font-black text-indigo-700 dark:text-indigo-300">
-                        {((systemUsage.gemini?.today?.promptTokens || 0) + (systemUsage.gemini?.today?.candidatesTokens || 0)).toLocaleString('pt-BR')}
-                      </div>
+                      <div className="text-[10px] font-black uppercase text-gray-400">Total Req.</div>
+                      <div className="text-lg font-black text-gray-800 dark:text-white">{systemUsage.gemini?.totalRequests || 0}</div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
-                      <div className="text-[10px] font-black uppercase text-gray-400">Total Acum.</div>
-                      <div className="text-lg font-black text-gray-800 dark:text-white">{systemUsage.gemini?.totalRequests || 0}</div>
+                      <div className="text-[10px] font-black uppercase text-gray-400">Total Tokens</div>
+                      <div className="text-lg font-black text-indigo-700 dark:text-indigo-300">
+                        {(systemUsage.gemini?.totalTokens || 0).toLocaleString('pt-BR')}
+                      </div>
                     </div>
                     <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
                       <div className="text-[10px] font-black uppercase text-gray-400">Erros 429 Hoje</div>

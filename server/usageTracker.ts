@@ -16,13 +16,22 @@ type DailyStats = {
 
 type PersistedUsage = {
   today: DailyStats;
+  dailyHistory: Array<{
+    date: string;
+    requests: number;
+    tokens: number;
+    errors429: number;
+  }>;
   totalRequests: number;
   totalTokens: number;
+  totalPromptTokens: number;
+  totalCandidatesTokens: number;
   lastCallAt: string | null;
   searchDisabledUntilMs: number;
 };
 
 const USAGE_FILE = path.resolve(process.cwd(), 'artifacts/ai-usage-stats.json');
+const recentMinuteCalls: Array<{ ts: number; tokens: number }> = [];
 
 function getBrasiliaDateKey(): string {
   return new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -46,6 +55,27 @@ function emptyToday(date: string): DailyStats {
 
 let usageState: PersistedUsage | null = null;
 
+function archiveDayToHistory(state: PersistedUsage, day: DailyStats) {
+  if (!day || !day.date) return;
+  const tokens = (day.promptTokens || 0) + (day.candidatesTokens || 0);
+  const existing = state.dailyHistory.find((d) => d.date === day.date);
+  if (existing) {
+    existing.requests = day.requests;
+    existing.tokens = tokens;
+    existing.errors429 = day.errors429;
+  } else {
+    state.dailyHistory.push({
+      date: day.date,
+      requests: day.requests,
+      tokens,
+      errors429: day.errors429
+    });
+  }
+  state.dailyHistory = state.dailyHistory
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .slice(-14);
+}
+
 function loadUsage(): PersistedUsage {
   const todayKey = getBrasiliaDateKey();
   if (!usageState) {
@@ -53,13 +83,21 @@ function loadUsage(): PersistedUsage {
       if (fs.existsSync(USAGE_FILE)) {
         const raw = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf-8'));
         if (raw && typeof raw === 'object') {
+          const hist = Array.isArray(raw.dailyHistory) ? raw.dailyHistory : [];
+          const loadedToday = raw.today?.date === todayKey ? raw.today : emptyToday(todayKey);
           usageState = {
-            today: raw.today?.date === todayKey ? raw.today : emptyToday(todayKey),
+            today: loadedToday,
+            dailyHistory: hist,
             totalRequests: Number(raw.totalRequests || 0),
             totalTokens: Number(raw.totalTokens || 0),
+            totalPromptTokens: Number(raw.totalPromptTokens || raw.today?.promptTokens || 0),
+            totalCandidatesTokens: Number(raw.totalCandidatesTokens || raw.today?.candidatesTokens || 0),
             lastCallAt: raw.lastCallAt || null,
             searchDisabledUntilMs: Number(raw.searchDisabledUntilMs || 0)
           };
+          if (raw.today?.date && raw.today.date !== todayKey) {
+            archiveDayToHistory(usageState, raw.today);
+          }
         }
       }
     } catch {}
@@ -68,12 +106,16 @@ function loadUsage(): PersistedUsage {
   if (!usageState) {
     usageState = {
       today: emptyToday(todayKey),
+      dailyHistory: [],
       totalRequests: 0,
       totalTokens: 0,
+      totalPromptTokens: 0,
+      totalCandidatesTokens: 0,
       lastCallAt: null,
       searchDisabledUntilMs: 0
     };
   } else if (usageState.today.date !== todayKey) {
+    archiveDayToHistory(usageState, usageState.today);
     usageState.today = emptyToday(todayKey);
   }
 
@@ -109,22 +151,35 @@ export function recordGeminiUsage(params: {
   state.today.byFeature[params.feature] = (state.today.byFeature[params.feature] || 0) + 1;
 
   state.totalRequests += 1;
+  state.totalPromptTokens += pTok;
+  state.totalCandidatesTokens += cTok;
   state.totalTokens += pTok + cTok;
   state.lastCallAt = new Date().toISOString();
   if (params.searchDisabledUntilMs) {
     state.searchDisabledUntilMs = params.searchDisabledUntilMs;
   }
+
+  const nowMs = Date.now();
+  recentMinuteCalls.push({ ts: nowMs, tokens: pTok + cTok });
+  while (recentMinuteCalls.length > 0 && nowMs - recentMinuteCalls[0].ts > 60_000) {
+    recentMinuteCalls.shift();
+  }
+
+  archiveDayToHistory(state, state.today);
   saveUsage();
 }
 
 let cachedDiskStats: {
   fetchedAt: number;
   diskTotalGb: number;
+  diskProvisionedGb: number;
   diskUsedGb: number;
   diskUsedPct: number;
   profilesMb: number;
   swapTotalMb: number;
   swapUsedMb: number;
+  netInGb: number;
+  netOutGb: number;
 } | null = null;
 
 function readSystemDiskAndSwapCached() {
@@ -133,11 +188,14 @@ function readSystemDiskAndSwapCached() {
   }
 
   let diskTotalGb = 0;
+  let diskProvisionedGb = 0;
   let diskUsedGb = 0;
   let diskUsedPct = 0;
   let profilesMb = 0;
   let swapTotalMb = 0;
   let swapUsedMb = 0;
+  let netInGb = 0;
+  let netOutGb = 0;
 
   try {
     if (process.platform !== 'win32') {
@@ -148,6 +206,32 @@ function readSystemDiskAndSwapCached() {
         diskUsedGb = Number((Number(parts[2]) / (1024 * 1024)).toFixed(2));
         diskUsedPct = parseInt(parts[4].replace('%', ''), 10) || 0;
       }
+
+      try {
+        const lsblkOut = execSync("lsblk -b -dn -o SIZE,TYPE | awk '$2==\"disk\"{sum+=$1} END{print sum}'", { timeout: 2000 }).toString().trim();
+        const bytes = Number(lsblkOut);
+        if (bytes > 0) {
+          diskProvisionedGb = Number((bytes / (1024 * 1024 * 1024)).toFixed(1));
+        }
+      } catch {}
+      if (!diskProvisionedGb) diskProvisionedGb = Math.ceil(diskTotalGb);
+
+      try {
+        const netRaw = fs.readFileSync('/proc/net/dev', 'utf-8');
+        for (const line of netRaw.split('\n')) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith('Inter-') || trimmed.startsWith('face') || trimmed.startsWith('lo:')) continue;
+          const colonIdx = trimmed.indexOf(':');
+          if (colonIdx === -1) continue;
+          const nums = trimmed.slice(colonIdx + 1).trim().split(/\s+/).map(Number);
+          if (nums.length >= 9) {
+            netInGb += (nums[0] || 0) / (1024 * 1024 * 1024);
+            netOutGb += (nums[8] || 0) / (1024 * 1024 * 1024);
+          }
+        }
+        netInGb = Number(netInGb.toFixed(2));
+        netOutGb = Number(netOutGb.toFixed(2));
+      } catch {}
 
       const freeOut = execSync('free -m | grep -i swap', { timeout: 2000 }).toString().trim();
       const sParts = freeOut.split(/\s+/);
@@ -167,11 +251,14 @@ function readSystemDiskAndSwapCached() {
   cachedDiskStats = {
     fetchedAt: Date.now(),
     diskTotalGb,
+    diskProvisionedGb,
     diskUsedGb,
     diskUsedPct,
     profilesMb,
     swapTotalMb,
-    swapUsedMb
+    swapUsedMb,
+    netInGb,
+    netOutGb
   };
   return cachedDiskStats;
 }
@@ -192,7 +279,17 @@ export function getSystemAndAiUsageSnapshot() {
   );
   const maxFreeHoursMonth = 750;
   const maxFreeDiskGb = 30;
-  const maxFreeRpd = 1000;
+  const maxFreeNetOutGb = 100;
+  const maxFreeRpd = 500;
+  const maxFreeRpm = 15;
+  const maxFreeTpm = 250000;
+
+  const nowMs = Date.now();
+  while (recentMinuteCalls.length > 0 && nowMs - recentMinuteCalls[0].ts > 60_000) {
+    recentMinuteCalls.shift();
+  }
+  const currentRpm = recentMinuteCalls.length;
+  const currentTpm = recentMinuteCalls.reduce((sum, item) => sum + item.tokens, 0);
 
   // Referência de custo caso estivesse fora do Free Tier (apenas informativo; no Free Tier = US$ 0,00)
   const promptTokensToday = gemini.today.promptTokens || 0;
@@ -200,9 +297,38 @@ export function getSystemAndAiUsageSnapshot() {
   const geminiRefUsdToday = Number(
     ((promptTokensToday / 1_000_000) * 0.1 + (outputTokensToday / 1_000_000) * 0.4).toFixed(5)
   );
-  const awsRefUsdMonth = Number(
-    (hoursElapsedMonth * 0.0104 + Math.max(disk.diskTotalGb, 19) * 0.08 * (hoursElapsedMonth / (daysInMonth * 24))).toFixed(2)
+  const geminiRefUsdTotal = Number(
+    (((gemini.totalPromptTokens || 0) / 1_000_000) * 0.1 + ((gemini.totalCandidatesTokens || 0) / 1_000_000) * 0.4).toFixed(5)
   );
+  const awsRefUsdMonth = Number(
+    (hoursElapsedMonth * 0.0104 + Math.max(disk.diskProvisionedGb || disk.diskTotalGb, 20) * 0.08 * (hoursElapsedMonth / (daysInMonth * 24))).toFixed(2)
+  );
+
+  // Monta os últimos 7 dias para o gráfico de barras
+  const last7Days: Array<{ date: string; label: string; requests: number; tokens: number; errors429: number }> = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(Date.now() - 3 * 60 * 60 * 1000 - i * 86400_000);
+    const key = d.toISOString().slice(0, 10);
+    const label = `${key.slice(8, 10)}/${key.slice(5, 7)}`;
+    if (key === gemini.today.date) {
+      last7Days.push({
+        date: key,
+        label,
+        requests: gemini.today.requests,
+        tokens: (gemini.today.promptTokens || 0) + (gemini.today.candidatesTokens || 0),
+        errors429: gemini.today.errors429 || 0
+      });
+    } else {
+      const found = (gemini.dailyHistory || []).find((h) => h.date === key);
+      last7Days.push({
+        date: key,
+        label,
+        requests: found?.requests || 0,
+        tokens: found?.tokens || 0,
+        errors429: found?.errors429 || 0
+      });
+    }
+  }
 
   return {
     collectedAt: new Date().toISOString(),
@@ -217,27 +343,38 @@ export function getSystemAndAiUsageSnapshot() {
       swapTotalMb: disk.swapTotalMb,
       swapUsedMb: disk.swapUsedMb,
       diskTotalGb: disk.diskTotalGb,
+      diskProvisionedGb: disk.diskProvisionedGb,
       diskUsedGb: disk.diskUsedGb,
       diskUsedPct: disk.diskUsedPct,
+      netInGb: disk.netInGb,
+      netOutGb: disk.netOutGb,
       profilesMb: disk.profilesMb,
       cpuLoad1m: Number((loadAvg[0] || 0).toFixed(2)),
       hoursElapsedMonth,
       maxFreeHoursMonth,
       maxFreeDiskGb,
+      maxFreeNetOutGb,
       freeTierCostUsd: 0,
       referencePaidUsdMonth: awsRefUsdMonth
     },
     gemini: {
       model: 'gemini-3.5-flash-lite',
       today: gemini.today,
+      last7Days,
       totalRequests: gemini.totalRequests,
       totalTokens: gemini.totalTokens,
+      totalPromptTokens: gemini.totalPromptTokens,
+      totalCandidatesTokens: gemini.totalCandidatesTokens,
+      currentRpm,
+      currentTpm,
       lastCallAt: gemini.lastCallAt,
       searchActive: Date.now() >= gemini.searchDisabledUntilMs,
       maxFreeRpd,
-      maxFreeRpm: 15,
+      maxFreeRpm,
+      maxFreeTpm,
       freeTierCostUsd: 0,
-      referencePaidUsdToday: geminiRefUsdToday
+      referencePaidUsdToday: geminiRefUsdToday,
+      referencePaidUsdTotal: geminiRefUsdTotal
     }
   };
 }
