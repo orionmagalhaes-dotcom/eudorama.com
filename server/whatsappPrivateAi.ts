@@ -1,5 +1,5 @@
 import { getServerSupabase } from './supabaseServer.ts';
-import { isAuthorizedAdminPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
+import { isAuthorizedAdminPhone, isStudyAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import {
   getPhoneDigitsVariants,
   registerIncomingMessageHandler,
@@ -616,7 +616,7 @@ async function handleCredentialRequestFlow(event: IncomingWhatsAppMessageEvent, 
 
 async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Promise<void> {
   if (event.fromMe || !getGeminiApiKey()) return;
-  if (!event.phoneDigits || isAuthorizedAdminPhone(event.phoneDigits)) return;
+  if (!event.phoneDigits || isAuthorizedAdminPhone(event.phoneDigits) || isStudyAiPhone(event.phoneDigits)) return;
   if (mentionsNonMonthlyPlan(event.text)) {
     console.log(`[Privado IA] 🤫 Assunto referente a conta não mensal (${event.phoneDigits}) — permanecendo em silêncio.`);
     return;

@@ -1,5 +1,5 @@
 import { getServerSupabase } from './supabaseServer.ts';
-import { isAuthorizedAdminPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
+import { isAuthorizedAdminPhone, isStudyAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import {
   applyChatLabelByName,
   applyMessageLabelByName,
@@ -889,7 +889,7 @@ async function handlePrivatePaymentEvent(event: IncomingWhatsAppMessageEvent): P
     recordChatContextMessage(event.phoneDigits, event.fromMe, event.text, event.timestampMs);
   }
 
-  if (event.fromMe || !getGeminiApiKey() || isAuthorizedAdminPhone(event.phoneDigits)) return;
+  if (event.fromMe || !getGeminiApiKey() || isAuthorizedAdminPhone(event.phoneDigits) || isStudyAiPhone(event.phoneDigits)) return;
   if (mentionsNonMonthlyPlan(event.text)) {
     console.log(`[Pagamento IA] 🤫 Mensagem sobre conta não mensal (${event.phoneDigits}) — permanecendo em silêncio.`);
     return;
