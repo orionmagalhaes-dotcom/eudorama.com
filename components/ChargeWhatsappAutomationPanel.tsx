@@ -281,7 +281,7 @@ const colorMap: Record<string, Record<string, string>> = {
 };
 
 export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clients, onClientUpdated }) => {
-  const [activeTab, setActiveTab] = useState<'queue' | 'promotional' | 'leads' | 'connection' | 'rules' | 'test' | 'logs' | 'config'>('queue');
+  const [activeTab, setActiveTab] = useState<'queue' | 'promotional' | 'leads' | 'usage' | 'connection' | 'rules' | 'test' | 'logs' | 'config'>('queue');
   const [stageFilter, setStageFilter] = useState<'all' | 'due' | 'reminder' | 'followup'>('all');
   const [onlyPending, setOnlyPending] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -336,6 +336,23 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
   const [leadsLoading, setLeadsLoading] = useState(false);
   const [leadStageFilter, setLeadStageFilter] = useState<'all' | 'lead-1' | 'lead-2' | 'waiting_delete' | 'chat_deleted' | 'acompanhar'>('all');
   const [leadSearch, setLeadSearch] = useState('');
+
+  // Consumo AWS & Gemini (sem polling pesado, sem chamadas extras de IA)
+  const [systemUsage, setSystemUsage] = useState<any>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
+
+  const fetchSystemUsage = useCallback(async () => {
+    setUsageLoading(true);
+    try {
+      const res = await fetch(getApiUrl('/api/whatsapp/system-usage'));
+      const data = await res.json();
+      if (data?.success) setSystemUsage(data);
+    } catch {
+      // ignore
+    } finally {
+      setUsageLoading(false);
+    }
+  }, []);
 
   const fetchLeadsList = useCallback(async () => {
     setLeadsLoading(true);
@@ -865,6 +882,9 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
       if (activeTab === 'leads') {
         void fetchLeadsList();
       }
+      if (activeTab === 'usage') {
+        void fetchSystemUsage();
+      }
       if (serverStatus.state === 'connecting' || serverStatus.state === 'qr_ready') {
         void fetchQrCode();
       }
@@ -1374,6 +1394,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
             { id: 'queue', label: `📋 Fila (${summary.pending})` },
             { id: 'promotional', label: `🎁 Promocionais (${reactivationSummary.pending})` },
             { id: 'leads', label: `🎯 Leads - Não Compraram (${leadsList.length})` },
+            { id: 'usage', label: '📊 Consumo' },
             { id: 'connection', label: serverStatus.state === 'connected' ? '✅ WhatsApp' : '📱 Conectar' },
             { id: 'rules', label: '📏 Regras' },
             { id: 'test', label: '🧪 Testar' },
@@ -1404,6 +1425,171 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
           </button>
         </div>
       </div>
+
+      {/* ══════════════════════════════════════════
+          ABA: CONSUMO (AWS & GEMINI)
+      ══════════════════════════════════════════ */}
+      {activeTab === 'usage' && (
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 border border-indigo-100 dark:border-slate-800 shadow-sm space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <h3 className="text-base font-black text-gray-800 dark:text-white flex items-center gap-2">
+                  📊 Consumo em Tempo Real (AWS EC2 + Gemini API)
+                </h3>
+                <p className="text-xs text-gray-500 mt-1">
+                  Contadores locais em memória/disco — <b>zero chamadas extras na IA</b> e leitura em cache na EC2 para não consumir recursos.
+                </p>
+              </div>
+              <button
+                onClick={fetchSystemUsage}
+                disabled={usageLoading}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-black uppercase flex items-center gap-1.5"
+              >
+                <RefreshCw size={14} className={usageLoading ? 'animate-spin' : ''} /> Atualizar
+              </button>
+            </div>
+
+            {!systemUsage ? (
+              <div className="text-center py-8 text-xs font-bold text-gray-400">
+                {usageLoading ? 'Carregando métricas...' : 'Clique em Atualizar para carregar as métricas do servidor.'}
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* AWS EC2 */}
+                <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-sm font-black uppercase text-slate-700 dark:text-white">☁️ AWS EC2 (Free Tier)</h4>
+                    <span className="text-[11px] font-bold text-emerald-600">
+                      Uptime: {Math.floor((systemUsage.aws?.uptimeSeconds || 0) / 3600)}h {Math.floor(((systemUsage.aws?.uptimeSeconds || 0) % 3600) / 60)}m
+                    </span>
+                  </div>
+
+                  <div className="space-y-3">
+                    <div>
+                      <div className="flex justify-between text-xs font-bold mb-1">
+                        <span>Memória RAM</span>
+                        <span>{systemUsage.aws?.ramUsedMb} MB / {systemUsage.aws?.ramTotalMb} MB ({systemUsage.aws?.ramUsedPct}%)</span>
+                      </div>
+                      <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${
+                            (systemUsage.aws?.ramUsedPct || 0) > 85 ? 'bg-red-500' : (systemUsage.aws?.ramUsedPct || 0) > 65 ? 'bg-amber-500' : 'bg-emerald-500'
+                          }`}
+                          style={{ width: `${Math.min(100, systemUsage.aws?.ramUsedPct || 0)}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex justify-between text-xs font-bold mb-1">
+                        <span>Disco EBS (Limite Free Tier: 30 GB)</span>
+                        <span>{systemUsage.aws?.diskUsedGb} GB / {systemUsage.aws?.diskTotalGb} GB ({systemUsage.aws?.diskUsedPct}%)</span>
+                      </div>
+                      <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full ${
+                            (systemUsage.aws?.diskUsedPct || 0) > 85 ? 'bg-red-500' : 'bg-indigo-500'
+                          }`}
+                          style={{ width: `${Math.min(100, systemUsage.aws?.diskUsedPct || 0)}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5 pt-1 text-xs">
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                        <div className="text-[10px] font-black uppercase text-gray-400">Swap</div>
+                        <div className="font-black text-gray-800 dark:text-white">{systemUsage.aws?.swapUsedMb} MB / {systemUsage.aws?.swapTotalMb} MB</div>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                        <div className="text-[10px] font-black uppercase text-gray-400">CPU Load (1m)</div>
+                        <div className="font-black text-gray-800 dark:text-white">{systemUsage.aws?.cpuLoad1m}</div>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                        <div className="text-[10px] font-black uppercase text-gray-400">Perfis Navegador</div>
+                        <div className="font-black text-gray-800 dark:text-white">{systemUsage.aws?.profilesMb} MB</div>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                        <div className="text-[10px] font-black uppercase text-gray-400">Motor Node RSS</div>
+                        <div className="font-black text-gray-800 dark:text-white">{systemUsage.aws?.processRssMb} MB</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* GEMINI API */}
+                <div className="p-5 rounded-2xl bg-indigo-50/50 dark:bg-slate-800/70 border border-indigo-100 dark:border-slate-700 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-sm font-black uppercase text-indigo-700 dark:text-indigo-300">✨ Gemini API ({systemUsage.gemini?.model})</h4>
+                    <span className={`px-2 py-0.5 rounded-lg text-[10px] font-black uppercase ${systemUsage.gemini?.searchActive ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
+                      {systemUsage.gemini?.searchActive ? 'Busca Web Ativa' : 'Busca Web Pausada (24h)'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                    <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
+                      <div className="text-[10px] font-black uppercase text-gray-400">Req. Hoje</div>
+                      <div className="text-lg font-black text-indigo-700 dark:text-indigo-300">{systemUsage.gemini?.today?.requests || 0}</div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
+                      <div className="text-[10px] font-black uppercase text-gray-400">Tokens Hoje</div>
+                      <div className="text-lg font-black text-indigo-700 dark:text-indigo-300">
+                        {((systemUsage.gemini?.today?.promptTokens || 0) + (systemUsage.gemini?.today?.candidatesTokens || 0)).toLocaleString('pt-BR')}
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
+                      <div className="text-[10px] font-black uppercase text-gray-400">Total Acum.</div>
+                      <div className="text-lg font-black text-gray-800 dark:text-white">{systemUsage.gemini?.totalRequests || 0}</div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
+                      <div className="text-[10px] font-black uppercase text-gray-400">Erros 429 Hoje</div>
+                      <div className={`text-lg font-black ${(systemUsage.gemini?.today?.errors429 || 0) > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                        {systemUsage.gemini?.today?.errors429 || 0}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 text-xs">
+                    <div className="text-[10px] font-black uppercase text-gray-400">Uso de Hoje por Função</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="flex justify-between p-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
+                        <span>👥 Grupo (Dúvidas/Fotos)</span>
+                        <b>{systemUsage.gemini?.today?.byFeature?.grupo || 0}</b>
+                      </div>
+                      <div className="flex justify-between p-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
+                        <span>📺 TV por Foto</span>
+                        <b>{systemUsage.gemini?.today?.byFeature?.privado_tv || 0}</b>
+                      </div>
+                      <div className="flex justify-between p-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
+                        <span>🔑 Pedido de Acesso</span>
+                        <b>{systemUsage.gemini?.today?.byFeature?.privado_credenciais || 0}</b>
+                      </div>
+                      <div className="flex justify-between p-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700">
+                        <span>💸 Comprovante PIX</span>
+                        <b>{systemUsage.gemini?.today?.byFeature?.privado_pix || 0}</b>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-gray-500">
+                    <span>
+                      Última chamada: {systemUsage.gemini?.lastCallAt ? new Date(systemUsage.gemini.lastCallAt).toLocaleString('pt-BR') : 'Nenhuma registrada'}
+                    </span>
+                    <a
+                      href="https://ai.dev/rate-limit"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-indigo-600 font-bold hover:underline flex items-center gap-1"
+                    >
+                      <ExternalLink size={12} /> Ver cota oficial Google AI
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* ══════════════════════════════════════════
           ABA: LEADS - NÃO COMPRARAM

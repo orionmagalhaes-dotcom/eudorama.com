@@ -3,6 +3,7 @@ import {
   replyToGroupMessage,
   type IncomingGroupMentionEvent
 } from './whatsappService.ts';
+import { recordGeminiUsage } from './usageTracker.ts';
 
 const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const COOLDOWN_MS = 15 * 1000;
@@ -69,6 +70,15 @@ async function callGemini(params: {
   });
 
   const data: any = await res.json().catch(() => ({}));
+  recordGeminiUsage({
+    feature: 'grupo',
+    promptTokens: data?.usageMetadata?.promptTokenCount,
+    candidatesTokens: data?.usageMetadata?.candidatesTokenCount,
+    is429: res.status === 429,
+    searchDisabledUntilMs: !res.ok && params.useSearch && (res.status === 429 || res.status === 403 || res.status === 400)
+      ? Date.now() + 24 * 60 * 60 * 1000
+      : undefined
+  });
   if (!res.ok) {
     return {
       ok: false,

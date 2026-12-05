@@ -9,6 +9,7 @@ import {
   type IncomingWhatsAppMessageEvent
 } from './whatsappService.ts';
 import { getServicePrice } from '../services/pricingConfig.ts';
+import { recordGeminiUsage } from './usageTracker.ts';
 
 const SUPABASE_URL =
   process.env.SUPABASE_URL ||
@@ -194,8 +195,14 @@ async function callGeminiJson(parts: any[]): Promise<any | null> {
     })
   });
 
-  if (!res.ok) return null;
   const data: any = await res.json().catch(() => ({}));
+  recordGeminiUsage({
+    feature: 'privado_pix',
+    promptTokens: data?.usageMetadata?.promptTokenCount,
+    candidatesTokens: data?.usageMetadata?.candidatesTokenCount,
+    is429: res.status === 429
+  });
+  if (!res.ok) return null;
   const rawText = (data?.candidates?.[0]?.content?.parts || []).map((p: any) => p?.text || '').join('').trim();
   if (!rawText) return null;
   try {

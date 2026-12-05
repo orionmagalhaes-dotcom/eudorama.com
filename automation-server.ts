@@ -51,6 +51,7 @@ import {
 import { initWhatsAppGroupAi } from './server/whatsappGroupAi.ts';
 import { initWhatsAppPrivateAi } from './server/whatsappPrivateAi.ts';
 import { initWhatsAppPaymentAi } from './server/whatsappPaymentAi.ts';
+import { getSystemAndAiUsageSnapshot } from './server/usageTracker.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const MOTOR_TOKEN = String(
@@ -524,6 +525,16 @@ const server = createServer(async (req, res) => {
       sendJson(res, 200, { success: true, ...result });
     } catch (e: any) {
       sendJson(res, 500, { success: false, message: e?.message || 'Erro ao executar ciclo de leads' });
+    }
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/whatsapp/system-usage') {
+    try {
+      const usage = getSystemAndAiUsageSnapshot();
+      sendJson(res, 200, { success: true, ...usage });
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao consultar consumo' });
     }
     return;
   }
