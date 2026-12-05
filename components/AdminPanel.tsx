@@ -16,6 +16,7 @@ import {
 import {
     getAllClients,
     saveClientToDB,
+    deleteClientPermanently,
     resetAllClientPasswords,
     hardDeleteAllClients,
     getHistoryLogs,
@@ -2437,6 +2438,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         setLoading(false);
     };
 
+    const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<ClientDBRow | null>(null);
+    const [deletingPermanent, setDeletingPermanent] = useState(false);
+
+    const handleConfirmPermanentDelete = async () => {
+        if (!permanentDeleteTarget?.id) return;
+        setDeletingPermanent(true);
+        const { success, msg } = await deleteClientPermanently(permanentDeleteTarget.id);
+        setDeletingPermanent(false);
+        if (success) {
+            if (clientModalOpen && clientForm.id === permanentDeleteTarget.id) {
+                setClientModalOpen(false);
+            }
+            setPermanentDeleteTarget(null);
+            loadData();
+        } else {
+            alert("Erro ao excluir permanentemente: " + msg);
+        }
+    };
+
     const handleSaveCred = async () => {
         if (!credForm.email || !credForm.password) return;
         setLoading(true);
@@ -3808,12 +3828,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                     );
                                                 })()}
                                             </div>
-                                            <div className="flex gap-2">
+                                            <div className="flex flex-wrap gap-2">
                                                 <button onClick={() => { setClientForm({ ...client, subscriptions: normalizeSubscriptions(client.subscriptions, client.duration_months) }); setClientModalOpen(true); }} className="px-4 py-3 rounded-xl bg-purple-100 text-purple-700 font-black text-xs uppercase hover:bg-purple-200 transition-all flex items-center gap-2" title="Ver Detalhes">
                                                     <Eye size={16} /> Ver
                                                 </button>
                                                 <button onClick={() => handleRestoreClient(client)} className="px-4 py-3 rounded-xl bg-indigo-100 text-indigo-700 font-black text-xs uppercase hover:bg-indigo-600 hover:text-white transition-all flex items-center gap-2" title="Restaurar">
                                                     <Undo2 size={16} /> Restaurar
+                                                </button>
+                                                <button onClick={() => setPermanentDeleteTarget(client)} className="px-4 py-3 rounded-xl bg-red-100 text-red-700 font-black text-xs uppercase hover:bg-red-600 hover:text-white transition-all flex items-center gap-2" title="Apagar Permanentemente">
+                                                    <Trash2 size={16} /> Excluir
                                                 </button>
                                             </div>
                                         </div>
@@ -4742,6 +4765,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                 />
                             </div>
                             <button onClick={handleSaveClient} disabled={savingClient} className="w-full bg-indigo-600 text-white font-black py-5 rounded-3xl shadow-xl mt-6 active:scale-95 transition-transform">{savingClient ? <Loader2 className="w-6 h-6 animate-spin mx-auto" /> : 'Salvar Alterações'}</button>
+                            {clientForm.id && (
+                                <button
+                                    type="button"
+                                    onClick={() => setPermanentDeleteTarget(clientForm as ClientDBRow)}
+                                    className="w-full bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-900/50 hover:bg-red-600 hover:text-white font-black py-3.5 rounded-2xl text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2"
+                                >
+                                    <Trash2 size={16} /> Apagar Cliente Permanentemente
+                                </button>
+                            )}
                         </div>
                     </div>
                 </div>
@@ -4751,6 +4783,59 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             {credModalOpen && (
                 <div className="fixed inset-0 z-[100] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
                     <div className="bg-white dark:bg-slate-900 w-full max-w-sm rounded-[2.5rem] p-8 shadow-2xl relative border border-indigo-100"><div className="flex justify-between items-center mb-8"><h3 className="font-black text-xl text-gray-900 dark:text-white leading-none">{credForm.id ? 'Editar Conta' : 'Nova Conta'}</h3><button onClick={() => setCredModalOpen(false)} className="p-2.5 bg-gray-100 dark:bg-slate-800 rounded-full text-gray-400"><X size={24} /></button></div><div className="space-y-5"><div className="space-y-2"><label className="text-xs font-black uppercase text-indigo-400 ml-1">Serviço</label><select className="w-full bg-indigo-50 dark:bg-slate-800 p-4 rounded-2xl font-bold text-lg outline-none border border-indigo-100" value={credForm.service} onChange={e => setCredForm({ ...credForm, service: e.target.value })}>{SERVICES.map(s => <option key={s} value={s}>{s}</option>)}</select></div><div className="space-y-2"><label className="text-xs font-black uppercase text-indigo-400 ml-1">E-mail / Login</label><input className="w-full bg-indigo-50 dark:bg-slate-800 p-4 rounded-2xl font-bold text-lg outline-none border border-indigo-100" value={credForm.email} onChange={e => setCredForm({ ...credForm, email: e.target.value })} placeholder="email@exemplo.com" /></div><div className="space-y-2"><label className="text-xs font-black uppercase text-indigo-400 ml-1">Senha</label><input className="w-full bg-indigo-50 dark:bg-slate-800 p-4 rounded-2xl font-bold text-lg outline-none border border-indigo-100" value={credForm.password} onChange={e => setCredForm({ ...credForm, password: e.target.value })} placeholder="******" /></div><div className="space-y-2"><label className="text-xs font-black uppercase text-indigo-400 ml-1">Data de Publicação</label><input type="datetime-local" className="w-full bg-indigo-50 dark:bg-slate-800 p-4 rounded-2xl font-bold text-lg outline-none border border-indigo-100" value={toLocalInput(credForm.publishedAt || new Date().toISOString())} onChange={e => setCredForm({ ...credForm, publishedAt: new Date(e.target.value).toISOString() })} /></div><button onClick={handleSaveCred} disabled={loading} className="w-full bg-indigo-600 text-white font-black py-5 rounded-3xl shadow-xl mt-6 active:scale-95 transition-transform">{loading ? <Loader2 className="animate-spin w-6 h-6 mx-auto" /> : 'Salvar Dados'}</button></div></div>
+                </div>
+            )}
+
+            {/* MODAL CONFIRMAÇÃO EXCLUSÃO PERMANENTE */}
+            {permanentDeleteTarget && (
+                <div className="fixed inset-0 z-[120] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+                    <div className="bg-white dark:bg-slate-900 w-full max-w-md rounded-[2.5rem] p-7 shadow-2xl border-2 border-red-200 dark:border-red-900/50 space-y-5">
+                        <div className="flex items-center gap-3">
+                            <div className="p-3 bg-red-100 dark:bg-red-900/40 text-red-600 rounded-2xl">
+                                <Trash2 size={24} />
+                            </div>
+                            <div>
+                                <h3 className="text-lg font-black text-gray-900 dark:text-white leading-tight">
+                                    Você realmente deseja excluir?
+                                </h3>
+                                <p className="text-xs font-bold text-red-500 uppercase tracking-wider mt-0.5">
+                                    Exclusão Permanente do Banco de Dados
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="p-4 rounded-2xl bg-red-50 dark:bg-red-950/30 border border-red-100 dark:border-red-900/40 text-xs space-y-1">
+                            <p className="font-black text-gray-800 dark:text-white text-sm">
+                                {permanentDeleteTarget.client_name || 'Sem Nome'}
+                            </p>
+                            <p className="font-bold text-gray-600 dark:text-gray-300">
+                                WhatsApp: {permanentDeleteTarget.phone_number}
+                            </p>
+                            <p className="text-red-600 dark:text-red-400 font-bold pt-1">
+                                Atenção: esta ação apagará o cliente definitivamente do sistema e não poderá ser desfeita.
+                            </p>
+                        </div>
+
+                        <div className="flex gap-3 pt-1">
+                            <button
+                                type="button"
+                                disabled={deletingPermanent}
+                                onClick={() => setPermanentDeleteTarget(null)}
+                                className="flex-1 py-3.5 rounded-2xl bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-gray-200 font-black text-xs uppercase hover:bg-gray-200 transition-all"
+                            >
+                                Cancelar
+                            </button>
+                            <button
+                                type="button"
+                                disabled={deletingPermanent}
+                                onClick={handleConfirmPermanentDelete}
+                                className="flex-1 py-3.5 rounded-2xl bg-red-600 hover:bg-red-700 text-white font-black text-xs uppercase shadow-lg shadow-red-600/20 transition-all flex items-center justify-center gap-2"
+                            >
+                                {deletingPermanent ? <Loader2 size={16} className="animate-spin" /> : <Trash2 size={16} />}
+                                Sim, Excluir
+                            </button>
+                        </div>
+                    </div>
                 </div>
             )}
         </div>
