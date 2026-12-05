@@ -298,7 +298,8 @@ async function renewClientSubscriptions(
       // Se venceu há mais de 15 dias, renova a partir de hoje; caso contrário, mantém o ciclo somando 30 dias
       const nextStart = daysSinceExpiry > 15 ? now : currentExpiry;
       const nextIso = nextStart.toISOString();
-      subs[item.index] = `${serviceName}|${nextIso}|0|${months}||${nextIso}`;
+      const paidAtIso = now.toISOString();
+      subs[item.index] = `${serviceName}|${nextIso}|0|${months}||${paidAtIso}`;
       newExpiry = calculateExpiry(nextIso, months);
     }
 
@@ -446,6 +447,16 @@ async function finalizePaymentReplyAndNotify(
   }
 
   await replyPrivate(event, buildFriendlyThankYou(client, renewedItems, amount));
+
+  // Registra no history_logs para rastreabilidade exata por data/app/valor
+  try {
+    const appList = renewedItems.map((r) => r.serviceName).join(', ');
+    await supabase.from('history_logs').insert({
+      action: isNewClient ? 'Assinatura Adicionada' : 'Assinatura Renovada',
+      details: `${client.client_name || 'Cliente'} (${client.phone_number || event.phoneDigits}) - Apps: ${appList} - Valor: R$ ${amount.toFixed(2).replace('.', ',')}`
+    });
+  } catch { }
+
   void notifyAdminPaymentSplit({
     clientName: client.client_name || 'Dorameira',
     phoneNumber: client.phone_number || event.phoneDigits,

@@ -978,7 +978,124 @@ async function buildLiveFinanceSnapshot() {
     rec15d: sumWindow(0, 15),
     rec30d: sumWindow(0, 30),
     recOverdue: sumWindow(-5, -1),
-    sumWindow
+    sumWindow,
+    allClients,
+    logs
+  };
+}
+
+function parseRequestedDateKey(question: string): { dateKey: string; label: string } | null {
+  const q = question.toLowerCase();
+  const todaySp = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  const currentYear = todaySp.getUTCFullYear();
+
+  const fullMatch = q.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{2,4})\b/);
+  if (fullMatch) {
+    const dd = fullMatch[1].padStart(2, '0');
+    const mm = fullMatch[2].padStart(2, '0');
+    const yyyy = fullMatch[3].length === 2 ? `20${fullMatch[3]}` : fullMatch[3];
+    return { dateKey: `${yyyy}-${mm}-${dd}`, label: `${dd}/${mm}/${yyyy}` };
+  }
+
+  const shortMatch = q.match(/\b(\d{1,2})\/(\d{1,2})\b/);
+  if (shortMatch) {
+    const dd = shortMatch[1].padStart(2, '0');
+    const mm = shortMatch[2].padStart(2, '0');
+    return { dateKey: `${currentYear}-${mm}-${dd}`, label: `${dd}/${mm}/${currentYear}` };
+  }
+
+  if (/\banteontem\b/.test(q)) {
+    const d = new Date(Date.now() - 2 * 86400_000);
+    const key = getBrasiliaDateKey(d);
+    return { dateKey: key, label: `${key.slice(8, 10)}/${key.slice(5, 7)}/${key.slice(0, 4)} (anteontem)` };
+  }
+  if (/\bontem\b/.test(q)) {
+    const d = new Date(Date.now() - 86400_000);
+    const key = getBrasiliaDateKey(d);
+    return { dateKey: key, label: `${key.slice(8, 10)}/${key.slice(5, 7)}/${key.slice(0, 4)} (ontem)` };
+  }
+  if (/\bhoje\b/.test(q)) {
+    const key = getBrasiliaDateKey();
+    return { dateKey: key, label: `${key.slice(8, 10)}/${key.slice(5, 7)}/${key.slice(0, 4)} (hoje)` };
+  }
+
+  return null;
+}
+
+async function getPaymentsSummaryForDate(targetDateKey: string, allClients: any[], recentLogs: any[]) {
+  // Se a data pedida for mais antiga que 30 dias, busca os logs daquela data específica no Supabase
+  let logsToUse = recentLogs;
+  const targetMs = new Date(`${targetDateKey}T12:00:00-03:00`).getTime();
+  if (!Number.isNaN(targetMs) && Date.now() - targetMs > 29 * 86400_000) {
+    const startUtc = new Date(`${targetDateKey}T00:00:00-03:00`).toISOString();
+    const endUtc = new Date(`${targetDateKey}T23:59:59-03:00`).toISOString();
+    const { data } = await supabase
+      .from('history_logs')
+      .select('action,details,created_at')
+      .gte('created_at', startUtc)
+      .lte('created_at', endUtc);
+    if (Array.isArray(data)) logsToUse = data;
+  }
+
+  const payersByClient = new Map<string, { name: string; phone: string; apps: Set<string>; estGross: number; estOrion: number }>();
+  const appCounts: Record<string, number> = {};
+
+  for (const client of allClients) {
+    const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+    for (const s of subs) {
+      const p = s.split('|');
+      const sName = CANONICAL_TO_NAME[getCanonicalServiceKey(p[0])] || p[0];
+      const startDate = p[1] || '';
+      const duration = Math.max(1, parseInt(p[3] || String(client.duration_months || 1)) || 1);
+      const paidAt = p[5] || '';
+
+      const startMatch = startDate && !Number.isNaN(new Date(startDate).getTime()) && getBrasiliaDateKey(new Date(startDate)) === targetDateKey;
+      const paidAtMatch = paidAt && !Number.isNaN(new Date(paidAt).getTime()) && getBrasiliaDateKey(new Date(paidAt)) === targetDateKey;
+
+      if (startMatch || paidAtMatch) {
+        const key = String(client.id || client.phone_number);
+        const existing = payersByClient.get(key) || {
+          name: client.client_name || 'Sem nome',
+          phone: client.phone_number || '',
+          apps: new Set<string>(),
+          estGross: 0,
+          estOrion: 0
+        };
+        if (!existing.apps.has(sName)) {
+          existing.apps.add(sName);
+          const price = getServicePrice(sName, 1);
+          const split = getRevenueSplit(sName);
+          existing.estGross += price;
+          existing.estOrion += Number((price * split.orion).toFixed(2));
+          appCounts[sName] = (appCounts[sName] || 0) + 1;
+        }
+        payersByClient.set(key, existing);
+      }
+    }
+  }
+
+  const matchingLogs: string[] = [];
+  for (const log of logsToUse) {
+    if (!log?.created_at) continue;
+    if (getBrasiliaDateKey(new Date(log.created_at)) !== targetDateKey) continue;
+    const act = String(log.action || '');
+    if (/assinatura|renov|pagamento|adicionad/i.test(act)) {
+      matchingLogs.push(`[${act}] ${String(log.details || '').slice(0, 140)}`);
+    }
+  }
+
+  const payersList = Array.from(payersByClient.values());
+  const totalGross = Number(payersList.reduce((acc, p) => acc + p.estGross, 0).toFixed(2));
+  const totalOrion = Number(payersList.reduce((acc, p) => acc + p.estOrion, 0).toFixed(2));
+
+  return {
+    uniquePayersCount: payersList.length,
+    totalAppsCount: Object.values(appCounts).reduce((a, b) => a + b, 0),
+    appCounts,
+    totalGross,
+    totalOrion,
+    payersPreview: payersList.slice(0, 25).map((p) => `${p.name} (${p.phone}): ${Array.from(p.apps).join(', ')}`),
+    matchingLogs: matchingLogs.slice(0, 20)
   };
 }
 
@@ -991,6 +1108,21 @@ async function executeFinanceQuery(event: IncomingWhatsAppMessageEvent, userQues
   const customDaysMatch = userQuestion.match(/(?:pr[oó]ximos?|nos?\s+pr[oó]ximos?|em)\s+(\d{1,2})\s*dias?/i);
   const customDays = customDaysMatch ? Math.min(30, Math.max(1, parseInt(customDaysMatch[1], 10))) : null;
   const customWin = customDays ? s.sumWindow(0, customDays) : null;
+
+  const requestedDate = parseRequestedDateKey(userQuestion);
+  const datePaymentSummary = requestedDate
+    ? await getPaymentsSummaryForDate(requestedDate.dateKey, s.allClients, s.logs)
+    : null;
+
+  const datePaymentBlock =
+    requestedDate && datePaymentSummary
+      ? `\n- REGISTRO ESPECÍFICO DO DIA ${requestedDate.label}:
+  * Pessoas que pagaram/renovaram (base de assinaturas): ${datePaymentSummary.uniquePayersCount} pessoa(s) | Total de apps: ${datePaymentSummary.totalAppsCount}
+  * Apps pagos nessa data: ${Object.entries(datePaymentSummary.appCounts).map(([a, c]) => `${a}: ${c}`).join(', ') || 'nenhum registrado'}
+  * Valor estimado (tabela): Bruto ${fmtBrl(datePaymentSummary.totalGross)} | Orion ${fmtBrl(datePaymentSummary.totalOrion)}
+  * Lista de pagantes/apps: ${datePaymentSummary.payersPreview.length ? '\n    - ' + datePaymentSummary.payersPreview.join('\n    - ') : 'nenhum'}
+  * Logs de histórico nessa data (${datePaymentSummary.matchingLogs.length}): ${datePaymentSummary.matchingLogs.length ? '\n    - ' + datePaymentSummary.matchingLogs.join('\n    - ') : 'nenhum'}`
+      : '';
 
   const rec7Preview = s.rec7d.items
     .slice(0, 15)
@@ -1024,7 +1156,7 @@ ${customWin ? `  * Janela pedida (próximos ${customDays} dias): ${customWin.cou
 - Detalhe vencimentos próximos 7 dias:
 ${rec7Preview || '  * Nenhum vencimento nos próximos 7 dias.'}
 - Lixeira automática (sem pagamento): Hoje = ${s.autoTrashedToday.length} | 7d = ${s.autoTrashed7d.length} | 30d = ${s.autoTrashed30dCount}
-- Projeção de lucro futuro (saldo líquido 30d = ${s.netGrowth30d >= 0 ? '+' : ''}${s.netGrowth30d} contas/mês): 1m = ${fmtBrl(s.proj1Month)} | 3m = ${fmtBrl(s.proj3Months)} | 6m = ${fmtBrl(s.proj6Months)}
+- Projeção de lucro futuro (saldo líquido 30d = ${s.netGrowth30d >= 0 ? '+' : ''}${s.netGrowth30d} contas/mês): 1m = ${fmtBrl(s.proj1Month)} | 3m = ${fmtBrl(s.proj3Months)} | 6m = ${fmtBrl(s.proj6Months)}${datePaymentBlock}
 
 JSON: {"replyText": string}`;
 
