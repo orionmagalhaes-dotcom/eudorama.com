@@ -763,15 +763,22 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
               const docLen = Number(docMsg.fileLength || 0);
               const mime = String(docMsg.mimetype || '').toLowerCase();
               const fileName = String(docMsg.fileName || '');
-              if (docLen <= MAX_MEDIA_BYTES && (mime.includes('pdf') || /\.pdf$/i.test(fileName))) {
+              const isPdf = mime.includes('pdf') || /\.pdf$/i.test(fileName);
+              const isImageDoc = mime.startsWith('image/') || /\.(jpe?g|png|webp|gif)$/i.test(fileName);
+              if (docLen <= MAX_MEDIA_BYTES && (isPdf || isImageDoc)) {
                 const targetMsg = msgContent?.documentWithCaptionMessage?.message
                   ? ({ ...msg, message: msgContent.documentWithCaptionMessage.message } as proto.IWebMessageInfo)
                   : msg;
                 const buf = await downloadMediaMessage(targetMsg, 'buffer', {}).catch(() => null);
                 if (buf && Buffer.isBuffer(buf)) {
-                  documentBase64 = buf.toString('base64');
-                  documentMimeType = 'application/pdf';
-                  documentFileName = fileName || 'comprovante.pdf';
+                  if (isPdf) {
+                    documentBase64 = buf.toString('base64');
+                    documentMimeType = 'application/pdf';
+                    documentFileName = fileName || 'documento.pdf';
+                  } else if (!imageBase64) {
+                    imageBase64 = buf.toString('base64');
+                    imageMimeType = mime || 'image/jpeg';
+                  }
                 }
               }
             }
