@@ -486,6 +486,37 @@ async function executeAddOrRenewApps(
   );
 }
 
+async function executeMoveToTrash(event: IncomingWhatsAppMessageEvent, client: any) {
+  if (client.deleted) {
+    await replySelf(event, `A cliente *${client.client_name || 'Sem nome'}* (${client.phone_number}) já está na *Lixeira*.`);
+    return;
+  }
+
+  const nextProgress = {
+    ...(client.game_progress || {}),
+    _manual_deleted: true,
+    _deleted_at: new Date().toISOString()
+  };
+
+  const { error } = await supabase
+    .from('clients')
+    .update({
+      deleted: true,
+      game_progress: nextProgress
+    })
+    .eq('id', client.id);
+
+  if (error) {
+    await replySelf(event, `❌ Erro ao mover para a lixeira: ${error.message}`);
+    return;
+  }
+
+  await replySelf(
+    event,
+    `🗑️ Cliente *${client.client_name || 'Sem nome'}* (${client.phone_number}) movida para a *Lixeira* com sucesso!`
+  );
+}
+
 async function executeRemoveApps(event: IncomingWhatsAppMessageEvent, client: any, apps: string[]) {
   const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
   const removeKeys = new Set(apps.map((a) => getCanonicalServiceKey(a)));
@@ -748,7 +779,7 @@ async function buildLiveFinanceSnapshot() {
   const [{ data: clientsData }, { data: credsData }, { data: historyData }] = await Promise.all([
     supabase
       .from('clients')
-      .select('id,client_name,phone_number,subscriptions,duration_months,deleted,purchase_date,game_progress'),
+      .select('id,client_name,phone_number,subscriptions,duration_months,deleted,purchase_date,created_at,game_progress'),
     supabase
       .from('credentials')
       .select('id,service,is_visible'),
@@ -775,13 +806,40 @@ async function buildLiveFinanceSnapshot() {
   const byApp: Record<string, { count: number; revenue: number }> = {};
 
   let soldTodayCount = 0;
+  let soldTodayGross = 0;
+  let soldTodayOrion = 0;
+  let soldTodayIohanna = 0;
   let newClientsToday = 0;
+  const newClientsTodayNames: string[] = [];
   let newClients7d = 0;
   let newClients30d = 0;
 
   const autoTrashedToday: string[] = [];
   const autoTrashed7d: string[] = [];
   let autoTrashed30dCount = 0;
+
+  type ReceivableItem = {
+    daysLeft: number;
+    expiryStr: string;
+    clientName: string;
+    phoneNumber: string;
+    serviceName: string;
+    gross: number;
+    orion: number;
+    iohanna: number;
+  };
+  const upcomingItems: ReceivableItem[] = [];
+
+  const isPromo3mSub = (progress: any, serviceName: string, duration: number, expiry: Date): boolean => {
+    const promoRaw = progress?._promo_3m_plan;
+    if (!promoRaw || duration !== 1) return false;
+    const s = serviceName.toLowerCase();
+    if (!s.includes('viki') && !s.includes('kocowa') && !s.includes('wetv')) return false;
+    const startedAt = new Date(promoRaw.startedAt || promoRaw.started_at || 0);
+    if (Number.isNaN(startedAt.getTime())) return false;
+    const diffDays = Math.round((expiry.getTime() - startedAt.getTime()) / 86400_000);
+    return diffDays >= 0 && diffDays <= 75;
+  };
 
   for (const client of allClients) {
     const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
@@ -805,41 +863,89 @@ async function buildLiveFinanceSnapshot() {
     for (const s of subs) {
       const p = s.split('|');
       const sName = CANONICAL_TO_NAME[getCanonicalServiceKey(p[0])] || p[0];
-      const startDate = p[1] || client.purchase_date;
-      const duration = parseInt(p[3] || String(client.duration_months || 1)) || 1;
+      const startDate = p[1] || client.purchase_date || client.created_at;
+      const duration = Math.max(1, parseInt(p[3] || String(client.duration_months || 1)) || 1);
 
       const startMs = new Date(startDate).getTime();
+      const fullPrice = getServicePrice(sName, duration);
+      const monthlyPrice = Number((fullPrice / duration).toFixed(2));
+      const expiry = calculateExpiry(startDate, duration);
+      const daysLeft = getDaysRemaining(expiry);
+      const promoActive = isPromo3mSub(client.game_progress, sName, duration, expiry);
+      const split = promoActive ? { orion: 0.7, iohanna: 0.3 } : getRevenueSplit(sName);
+
       if (!Number.isNaN(startMs)) {
         if (startMs < earliestStartMs) earliestStartMs = startMs;
         if (getBrasiliaDateKey(new Date(startMs)) === todayKey) {
           soldTodayCount++;
+          soldTodayGross += fullPrice;
+          soldTodayOrion += Number((fullPrice * split.orion).toFixed(2));
+          soldTodayIohanna += Number((fullPrice * split.iohanna).toFixed(2));
         }
       }
 
-      if (duration !== 1) continue;
-      const price = getServicePrice(sName, 1);
-      const daysLeft = getDaysRemaining(calculateExpiry(startDate, 1));
       if (!byApp[sName]) byApp[sName] = { count: 0, revenue: 0 };
 
       if (daysLeft >= 0) {
-        grossRevenue += price;
+        grossRevenue += monthlyPrice;
         activeSubCount++;
         byApp[sName].count++;
-        byApp[sName].revenue += price;
-        const split = getRevenueSplit(sName);
-        orionRevenue += price * split.orion;
-        iohannaRevenue += price * split.iohanna;
+        byApp[sName].revenue += monthlyPrice;
+        orionRevenue += monthlyPrice * split.orion;
+        iohannaRevenue += monthlyPrice * split.iohanna;
       } else {
-        pendingRevenue += price;
+        pendingRevenue += fullPrice;
+      }
+
+      if (daysLeft >= -5 && daysLeft <= 30) {
+        const renewalPrice = getServicePrice(sName, duration);
+        const oVal = Number((renewalPrice * split.orion).toFixed(2));
+        const iVal = Number((renewalPrice - oVal).toFixed(2));
+        upcomingItems.push({
+          daysLeft,
+          expiryStr: expiry.toLocaleDateString('pt-BR'),
+          clientName: client.client_name || 'Sem nome',
+          phoneNumber: client.phone_number || '',
+          serviceName: sName,
+          gross: renewalPrice,
+          orion: oVal,
+          iohanna: iVal
+        });
       }
     }
 
-    if (earliestStartMs < Infinity) {
-      if (getBrasiliaDateKey(new Date(earliestStartMs)) === todayKey) newClientsToday++;
-      if (earliestStartMs >= sevenDaysAgoMs) newClients7d++;
-      if (earliestStartMs >= thirtyDaysAgoMs) newClients30d++;
+    const createdMs = client.created_at ? new Date(client.created_at).getTime() : NaN;
+    const purchaseMs = client.purchase_date ? new Date(client.purchase_date).getTime() : NaN;
+    const clientOriginMs = !Number.isNaN(createdMs)
+      ? createdMs
+      : !Number.isNaN(purchaseMs)
+        ? purchaseMs
+        : earliestStartMs;
+
+    if (Number.isFinite(clientOriginMs) && clientOriginMs < Infinity) {
+      if (getBrasiliaDateKey(new Date(clientOriginMs)) === todayKey) {
+        newClientsToday++;
+        if (newClientsTodayNames.length < 10) {
+          newClientsTodayNames.push(`${client.client_name || 'Sem nome'} (${client.phone_number})`);
+        }
+      }
+      if (clientOriginMs >= sevenDaysAgoMs) newClients7d++;
+      if (clientOriginMs >= thirtyDaysAgoMs) newClients30d++;
     }
   }
+
+  upcomingItems.sort((a, b) => a.daysLeft - b.daysLeft);
+
+  const sumWindow = (minDay: number, maxDay: number) => {
+    const filtered = upcomingItems.filter((i) => i.daysLeft >= minDay && i.daysLeft <= maxDay);
+    return {
+      count: filtered.length,
+      gross: Number(filtered.reduce((acc, i) => acc + i.gross, 0).toFixed(2)),
+      orion: Number(filtered.reduce((acc, i) => acc + i.orion, 0).toFixed(2)),
+      iohanna: Number(filtered.reduce((acc, i) => acc + i.iohanna, 0).toFixed(2)),
+      items: filtered
+    };
+  };
 
   let totalAccountCosts = 0;
   let orionCosts = 0;
@@ -886,7 +992,11 @@ async function buildLiveFinanceSnapshot() {
     iohannaProfitNoAds,
     byApp,
     soldTodayCount: Math.max(soldTodayCount, logsSalesToday),
+    soldTodayGross,
+    soldTodayOrion,
+    soldTodayIohanna,
     newClientsToday,
+    newClientsTodayNames,
     newClients7d,
     newClients30d,
     autoTrashedToday,
@@ -896,7 +1006,13 @@ async function buildLiveFinanceSnapshot() {
     netGrowth30d,
     proj1Month: netProfitNoAds + monthlyGrowthRevenue,
     proj3Months: netProfitNoAds + monthlyGrowthRevenue * 3,
-    proj6Months: netProfitNoAds + monthlyGrowthRevenue * 6
+    proj6Months: netProfitNoAds + monthlyGrowthRevenue * 6,
+    recToday: sumWindow(0, 0),
+    rec7d: sumWindow(0, 7),
+    rec15d: sumWindow(0, 15),
+    rec30d: sumWindow(0, 30),
+    recOverdue: sumWindow(-5, -1),
+    sumWindow
   };
 }
 
@@ -906,36 +1022,45 @@ async function executeFinanceQuery(event: IncomingWhatsAppMessageEvent, userQues
     .map(([app, info]) => `- ${app}: ${info.count} assinaturas (${fmtBrl(info.revenue)})`)
     .join('\n');
 
-  const prompt = `Você é o assistente financeiro privado da EuDorama respondendo ao dono no WhatsApp.
-Responda à pergunta do Admin de forma clara, direta, em português do Brasil, usando EXCLUSIVAMENTE os dados reais abaixo (não invente números).
-Formate com negrito WhatsApp (*texto*) e emojis leves.
+  const customDaysMatch = userQuestion.match(/(?:pr[oó]ximos?|nos?\s+pr[oó]ximos?|em)\s+(\d{1,2})\s*dias?/i);
+  const customDays = customDaysMatch ? Math.min(30, Math.max(1, parseInt(customDaysMatch[1], 10))) : null;
+  const customWin = customDays ? s.sumWindow(0, customDays) : null;
 
-Pergunta do Admin: "${userQuestion}"
+  const rec7Preview = s.rec7d.items
+    .slice(0, 15)
+    .map((i) => `  * ${i.expiryStr} (${i.daysLeft === 0 ? 'hoje' : `em ${i.daysLeft}d`}): ${i.clientName} - ${i.serviceName} | Bruto ${fmtBrl(i.gross)} (Orion ${fmtBrl(i.orion)} / Iohanna ${fmtBrl(i.iohanna)})`)
+    .join('\n');
 
-DADOS REAIS ATUAIS DO SISTEMA (hoje = ${getBrasiliaDateKey()}):
-- Clientes ativos: ${s.activeClientsCount} | Na lixeira: ${s.trashedClientsCount}
-- Assinaturas mensais ativas (em dia): ${s.activeSubCount} | Ticket médio: ${fmtBrl(s.avgTicket)}
-- Receita Bruta Ativa: ${fmtBrl(s.grossRevenue)} (Pendente/em carência: ${fmtBrl(s.pendingRevenue)})
-- Custo mensal das contas (Viki/iQIYI): ${fmtBrl(s.totalAccountCosts)}
-- Lucro Líquido Atual (sem anúncios locais do navegador): ${fmtBrl(s.netProfitNoAds)}
+  const prompt = `Assistente financeiro privado da EuDorama respondendo ao dono (Orion) no WhatsApp.
+Responda em PT-BR usando EXCLUSIVAMENTE os dados reais abaixo (não invente números). Use *negrito* e emojis leves.
+
+Pergunta do Orion: "${userQuestion}"
+
+DADOS REAIS ATUAIS (hoje = ${getBrasiliaDateKey()}):
+- Clientes ativos: ${s.activeClientsCount} | Lixeira: ${s.trashedClientsCount}
+- Assinaturas ativas (em dia): ${s.activeSubCount} | Ticket médio: ${fmtBrl(s.avgTicket)}
+- Receita Mensal Bruta Ativa: ${fmtBrl(s.grossRevenue)} (Vencidas em carência: ${fmtBrl(s.pendingRevenue)})
+- Custo mensal das contas: ${fmtBrl(s.totalAccountCosts)}
+- Lucro Líquido Mensal Atual (sem anúncios): ${fmtBrl(s.netProfitNoAds)}
   * Orion: Receita ${fmtBrl(s.orionRevenue)} - Custos ${fmtBrl(s.orionCosts)} = *${fmtBrl(s.orionProfitNoAds)}*
   * Iohanna: Receita ${fmtBrl(s.iohannaRevenue)} - Custos ${fmtBrl(s.iohannaCosts)} = *${fmtBrl(s.iohannaProfitNoAds)}*
-- Detalhamento por app:
+- Por app:
 ${appBreakdownText}
-- Vendas / Renovações hoje: ${s.soldTodayCount} conta(s)
-- Clientes novos: Hoje = ${s.newClientsToday} | Últimos 7 dias = ${s.newClients7d} | Últimos 30 dias = ${s.newClients30d}
-- Movidos automaticamente para lixeira (sem pagamento):
-  * Hoje: ${s.autoTrashedToday.length} (${s.autoTrashedToday.join(', ') || 'nenhum'})
-  * Últimos 7 dias: ${s.autoTrashed7d.length} (${s.autoTrashed7d.slice(0, 8).join(', ') || 'nenhum'})
-  * Últimos 30 dias: ${s.autoTrashed30dCount}
-- Perspectiva de lucro futuro (saldo líquido de entradas vs saídas nos últimos 30 dias = ${s.netGrowth30d >= 0 ? '+' : ''}${s.netGrowth30d} contas/mês):
-  * Próximo mês (1 mês): ${fmtBrl(s.proj1Month)}
-  * Em 3 meses: ${fmtBrl(s.proj3Months)}
-  * Em 6 meses: ${fmtBrl(s.proj6Months)}
+- Vendas/Renovações hoje: ${s.soldTodayCount} conta(s) | Bruto hoje: ${fmtBrl(s.soldTodayGross)} (Orion: ${fmtBrl(s.soldTodayOrion)} | Iohanna: ${fmtBrl(s.soldTodayIohanna)})
+- Clientes novos: Hoje = ${s.newClientsToday}${s.newClientsTodayNames.length ? ` (${s.newClientsTodayNames.join(', ')})` : ''} | 7 dias = ${s.newClients7d} | 30 dias = ${s.newClients30d}
+- A RECEBER (renovações previstas com divisão Orion/Iohanna já calculada):
+  * Hoje: ${s.recToday.count} conta(s) | Bruto ${fmtBrl(s.recToday.gross)} | *Orion: ${fmtBrl(s.recToday.orion)}* | Iohanna: ${fmtBrl(s.recToday.iohanna)}
+  * Próximos 7 dias: ${s.rec7d.count} conta(s) | Bruto ${fmtBrl(s.rec7d.gross)} | *Orion: ${fmtBrl(s.rec7d.orion)}* | Iohanna: ${fmtBrl(s.rec7d.iohanna)}
+  * Próximos 15 dias: ${s.rec15d.count} conta(s) | Bruto ${fmtBrl(s.rec15d.gross)} | *Orion: ${fmtBrl(s.rec15d.orion)}* | Iohanna: ${fmtBrl(s.rec15d.iohanna)}
+  * Próximos 30 dias: ${s.rec30d.count} conta(s) | Bruto ${fmtBrl(s.rec30d.gross)} | *Orion: ${fmtBrl(s.rec30d.orion)}* | Iohanna: ${fmtBrl(s.rec30d.iohanna)}
+  * Já vencidos (-5d a -1d, em cobrança): ${s.recOverdue.count} conta(s) | Bruto ${fmtBrl(s.recOverdue.gross)} | *Orion: ${fmtBrl(s.recOverdue.orion)}* | Iohanna: ${fmtBrl(s.recOverdue.iohanna)}
+${customWin ? `  * Janela pedida (próximos ${customDays} dias): ${customWin.count} conta(s) | Bruto ${fmtBrl(customWin.gross)} | *Orion: ${fmtBrl(customWin.orion)}* | Iohanna: ${fmtBrl(customWin.iohanna)}` : ''}
+- Detalhe vencimentos próximos 7 dias:
+${rec7Preview || '  * Nenhum vencimento nos próximos 7 dias.'}
+- Lixeira automática (sem pagamento): Hoje = ${s.autoTrashedToday.length} | 7d = ${s.autoTrashed7d.length} | 30d = ${s.autoTrashed30dCount}
+- Projeção de lucro futuro (saldo líquido 30d = ${s.netGrowth30d >= 0 ? '+' : ''}${s.netGrowth30d} contas/mês): 1m = ${fmtBrl(s.proj1Month)} | 3m = ${fmtBrl(s.proj3Months)} | 6m = ${fmtBrl(s.proj6Months)}
 
-Observação: se mencionar lucro líquido, lembre brevemente que o gasto de anúncios fica apenas no navegador do painel (aqui considera receita menos custos das contas).
-
-Responda APENAS JSON válido: {"replyText": string}`;
+JSON: {"replyText": string}`;
 
   const parsed = await callGeminiAdminJson(prompt);
   if (parsed?.replyText) {
@@ -945,7 +1070,7 @@ Responda APENAS JSON válido: {"replyText": string}`;
 
   await replySelf(
     event,
-    `📊 *Resumo Financeiro Atual*\n\n• Receita Bruta Ativa: *${fmtBrl(s.grossRevenue)}*\n• Custos das Contas: *${fmtBrl(s.totalAccountCosts)}*\n• Lucro Líquido (sem anúncios): *${fmtBrl(s.netProfitNoAds)}*\n• Vendas hoje: *${s.soldTodayCount}* | Novos hoje: *${s.newClientsToday}*\n• Lixeira automática hoje: *${s.autoTrashedToday.length}*`
+    `📊 *Resumo Financeiro Atual*\n\n• Receita Bruta Ativa: *${fmtBrl(s.grossRevenue)}*\n• Lucro Líquido (sem anúncios): *${fmtBrl(s.netProfitNoAds)}*\n• A receber nos próximos 7 dias: Bruto *${fmtBrl(s.rec7d.gross)}* | *Orion: ${fmtBrl(s.rec7d.orion)}* (${s.rec7d.count} contas)\n• Vendas hoje: *${s.soldTodayCount}* | Novos hoje: *${s.newClientsToday}*`
   );
 }
 
@@ -1004,17 +1129,18 @@ Escolha EXATAMENTE uma action:
 - "add_app": adicionar/ativar app(s) na conta de uma cliente.
 - "renew_app": renovar app(s) existente(s) na conta de uma cliente.
 - "remove_app": remover app(s) da conta de uma cliente.
+- "move_to_trash": mover uma cliente para a lixeira (ex: "mande a Maria para a lixeira", "coloca a cliente final 1234 na lixeira").
 - "get_credential": consultar e-mail/senha de credencial(is) de uma cliente.
 - "get_expiry": consultar quando vence(m) a(s) conta(s)/assinatura(s) de uma cliente.
 - "connect_tv": conectar a TV de uma cliente (Viki ou iQIYI) usando um código de TV (ex: "conecte a cliente Maria no Viki samsung codigo 123456").
 - "calculate_commission": calcular divisão de ganhos/comissão entre Orion e Iohanna sobre apps renovados.
-- "finance_query": qualquer pergunta sobre finanças, lucro líquido, receitas, custos, vendas do dia, clientes novos, pessoas movidas automaticamente para a lixeira por falta de pagamento, ou perspectiva de lucro futuro.
+- "finance_query": qualquer pergunta sobre finanças, lucro líquido, receitas, quanto o Orion/Iohanna tem a receber nos próximos X dias/hoje, vendas do dia, clientes novos, lixeira automática, ou projeção futura.
 - "clarify": se faltar alguma informação importante ou houver dúvida sobre o que o Admin quer.
 - "general_reply": apenas se for uma saudação ou pergunta geral que não se encaixa nas ações acima.
 
 Responda APENAS JSON válido:
 {
-  "action": "add_app" | "renew_app" | "remove_app" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "clarify" | "general_reply",
+  "action": "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "clarify" | "general_reply",
   "clientName": string | null,
   "phoneSuffix": string | null,
   "apps": Array<"viki" | "iqiyi" | "wetv" | "kocowa" | "dramabox" | "youku">,
@@ -1101,6 +1227,12 @@ Responda APENAS JSON válido:
         return;
       }
       await executeRemoveApps(event, client, apps);
+      return;
+    }
+    case 'move_to_trash': {
+      const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
+      if (!client) return;
+      await executeMoveToTrash(event, client);
       return;
     }
   }

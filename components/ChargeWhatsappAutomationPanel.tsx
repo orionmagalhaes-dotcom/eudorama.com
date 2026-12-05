@@ -1491,6 +1491,30 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                   </div>
 
                   <div className="space-y-3">
+                    {/* Medidor Geral EC2: 100% = risco de ficar sem / cobrança */}
+                    {(() => {
+                      const pct = systemUsage.aws?.ec2OverallPct ?? Math.min(100, Math.max(
+                        Math.round(((systemUsage.aws?.hoursElapsedMonth || 0) / (systemUsage.aws?.maxFreeHoursMonth || 750)) * 100),
+                        Math.round(((systemUsage.aws?.netOutGb || 0) / (systemUsage.aws?.maxFreeNetOutGb || 100)) * 100),
+                        systemUsage.aws?.diskUsedPct || 0,
+                        systemUsage.aws?.ramUsedPct || 0
+                      ));
+                      return (
+                        <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-1.5">
+                          <div className="flex items-center justify-between text-xs font-black">
+                            <span className="text-slate-700 dark:text-slate-200">⚡ Limite Crítico EC2 (100% = esgota / cobra)</span>
+                            <span className={pct >= 85 ? 'text-red-600' : pct >= 65 ? 'text-amber-600' : 'text-emerald-600'}>{pct}% usado</span>
+                          </div>
+                          <div className="w-full h-3 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                            <div
+                              className={`h-full rounded-full transition-all ${pct >= 85 ? 'bg-red-500' : pct >= 65 ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                              style={{ width: `${Math.min(100, Math.max(2, pct))}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 flex flex-wrap items-center justify-between gap-2 text-xs">
                       <div>
                         <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300">Gasto Real (Free Tier)</div>
@@ -1541,8 +1565,8 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                     {/* Disco EBS */}
                     <div>
                       <div className="flex justify-between text-xs font-bold mb-1">
-                        <span>Disco EBS Alocado vs Limite Grátis ({systemUsage.aws?.maxFreeDiskGb || 30} GB)</span>
-                        <span>{systemUsage.aws?.diskProvisionedGb || systemUsage.aws?.diskTotalGb} GB alocados ({systemUsage.aws?.diskUsedGb} GB em uso)</span>
+                        <span>Disco EBS ({systemUsage.aws?.diskUsedPct || 0}% em uso • {systemUsage.aws?.diskProvisionedPct ?? Math.min(100, Math.round((((systemUsage.aws?.diskProvisionedGb || systemUsage.aws?.diskTotalGb || 0)) / (systemUsage.aws?.maxFreeDiskGb || 30)) * 100))}% do limite grátis)</span>
+                        <span>{systemUsage.aws?.diskUsedGb} GB / {systemUsage.aws?.diskTotalGb} GB</span>
                       </div>
                       <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden relative">
                         <div
@@ -1605,6 +1629,30 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                     </span>
                   </div>
 
+                  {/* Medidor Geral Gemini: 100% = cota esgotada */}
+                  {(() => {
+                    const pct = systemUsage.gemini?.geminiOverallPct ?? Math.min(100, Math.round(((systemUsage.gemini?.today?.requests || 0) / (systemUsage.gemini?.maxFreeRpd || 500)) * 100));
+                    const projPct = systemUsage.gemini?.projectedRpdPct ?? pct;
+                    return (
+                      <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700 space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-black">
+                          <span className="text-indigo-700 dark:text-indigo-300">⚡ Uso da Cota Gratuita (100% = fica sem IA)</span>
+                          <span className={pct >= 85 ? 'text-red-600' : pct >= 65 ? 'text-amber-600' : 'text-indigo-600'}>{pct}% usado</span>
+                        </div>
+                        <div className="w-full h-3 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all ${pct >= 85 ? 'bg-red-500' : pct >= 65 ? 'bg-amber-500' : 'bg-indigo-600'}`}
+                            style={{ width: `${Math.min(100, Math.max(2, pct))}%` }}
+                          />
+                        </div>
+                        <div className="text-[10px] text-gray-500 flex justify-between">
+                          <span>Ritmo projetado até fim do dia: <b>{projPct}%</b> ({systemUsage.gemini?.projectedDailyRequests ?? (systemUsage.gemini?.today?.requests || 0)} reqs/dia)</span>
+                          <span>429 hoje: <b>{systemUsage.gemini?.today?.errors429 || 0}</b></span>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div>
                       <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300">Gasto Real (Free Tier)</div>
@@ -1642,7 +1690,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                     <div>
                       <div className="flex justify-between text-[11px] font-bold mb-1">
                         <span>RPM Atual</span>
-                        <span>{systemUsage.gemini?.currentRpm || 0} / {systemUsage.gemini?.maxFreeRpm || 15}</span>
+                        <span>{systemUsage.gemini?.currentRpm || 0} / {systemUsage.gemini?.maxFreeRpm || 15} ({systemUsage.gemini?.rpmUsedPct ?? Math.min(100, Math.round(((systemUsage.gemini?.currentRpm || 0) / (systemUsage.gemini?.maxFreeRpm || 15)) * 100))}%)</span>
                       </div>
                       <div className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
                         <div
@@ -1654,7 +1702,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                     <div>
                       <div className="flex justify-between text-[11px] font-bold mb-1">
                         <span>TPM Atual</span>
-                        <span>{(systemUsage.gemini?.currentTpm || 0).toLocaleString('pt-BR')} / {((systemUsage.gemini?.maxFreeTpm || 250000) / 1000)}k</span>
+                        <span>{(systemUsage.gemini?.currentTpm || 0).toLocaleString('pt-BR')} / {((systemUsage.gemini?.maxFreeTpm || 250000) / 1000)}k ({systemUsage.gemini?.tpmUsedPct ?? Math.min(100, Math.round(((systemUsage.gemini?.currentTpm || 0) / (systemUsage.gemini?.maxFreeTpm || 250000)) * 100))}%)</span>
                       </div>
                       <div className="w-full h-2 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
                         <div
