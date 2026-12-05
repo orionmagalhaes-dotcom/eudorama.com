@@ -6,6 +6,9 @@ type SessionEntry = {
   browser: any;
   context: any;
   profileDir: string;
+  lastUsedAt: number;
+  inUse: boolean;
+  idleTimer?: NodeJS.Timeout;
 };
 
 export type TvSessionLease = SessionEntry & {
@@ -15,6 +18,51 @@ export type TvSessionLease = SessionEntry & {
 
 const sessions = new Map<string, SessionEntry>();
 const sessionTails = new Map<string, Promise<void>>();
+const SESSION_IDLE_TTL_MS = 10 * 60 * 1000; // Fecha Chromium após 10 min ocioso para economizar RAM/CPU na EC2
+const MAX_CACHED_SESSIONS = 2;
+
+const closeSessionEntry = async (key: string, entry: SessionEntry) => {
+  if (entry.idleTimer) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
+  }
+  sessions.delete(key);
+  try {
+    await entry.context?.close?.();
+  } catch { }
+  try {
+    await entry.browser?.close?.();
+  } catch { }
+};
+
+const scheduleIdleClose = (key: string, entry: SessionEntry) => {
+  if (entry.idleTimer) {
+    clearTimeout(entry.idleTimer);
+  }
+  entry.idleTimer = setTimeout(() => {
+    const current = sessions.get(key);
+    if (current === entry && !entry.inUse) {
+      void closeSessionEntry(key, entry);
+    }
+  }, SESSION_IDLE_TTL_MS);
+  entry.idleTimer.unref?.();
+};
+
+const evictOldestIdleIfNeeded = async () => {
+  while (sessions.size >= MAX_CACHED_SESSIONS) {
+    let oldestKey: string | null = null;
+    let oldestEntry: SessionEntry | null = null;
+    for (const [k, v] of sessions.entries()) {
+      if (v.inUse) continue;
+      if (!oldestEntry || v.lastUsedAt < oldestEntry.lastUsedAt) {
+        oldestKey = k;
+        oldestEntry = v;
+      }
+    }
+    if (!oldestKey || !oldestEntry) break;
+    await closeSessionEntry(oldestKey, oldestEntry);
+  }
+};
 
 const profileKey = (service: 'iqiyi' | 'viki', credentialEmail: string): string => {
   const normalizedEmail = String(credentialEmail || '').trim().toLowerCase();
@@ -46,21 +94,41 @@ export const acquireTvSession = async (
     const reused = Boolean(entry);
 
     if (!entry) {
-      entry = await createVikiPatchrightContext(
+      await evictOldestIdleIfNeeded();
+      const created = await createVikiPatchrightContext(
         chromium,
         devices,
         proxy,
         profileKey(service, credentialEmail),
         { forcePersistentProfile: true }
       );
+      entry = {
+        ...created,
+        lastUsedAt: Date.now(),
+        inUse: true
+      };
       sessions.set(key, entry);
-      entry.context.once?.('close', () => sessions.delete(key));
+      entry.context.once?.('close', () => {
+        if (entry?.idleTimer) clearTimeout(entry.idleTimer);
+        if (sessions.get(key) === entry) sessions.delete(key);
+      });
+    } else {
+      if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = undefined;
+      }
+      entry.inUse = true;
+      entry.lastUsedAt = Date.now();
     }
 
+    const activeEntry = entry;
     return {
-      ...entry,
+      ...activeEntry,
       reused,
       release: () => {
+        activeEntry.inUse = false;
+        activeEntry.lastUsedAt = Date.now();
+        scheduleIdleClose(key, activeEntry);
         releaseLock?.();
         if (sessionTails.get(key) === currentTail) sessionTails.delete(key);
       }

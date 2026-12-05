@@ -536,35 +536,23 @@ async function inferAppsFromConversationContext(
   amount: number,
   caption?: string
 ): Promise<Array<{ serviceName: string; canonicalKey: string; price: number }>> {
-  const history = (recentChatContext.get(phoneDigits) || []).slice(-12);
+  const history = (recentChatContext.get(phoneDigits) || []).slice(-8);
   const transcript = history
-    .map((m) => `${m.fromMe ? 'Atendente' : 'Cliente'}: ${m.text}`)
+    .map((m) => `${m.fromMe ? 'Atendente' : 'Cliente'}: ${String(m.text || '').slice(0, 180)}`)
     .join('\n');
-  const fullContext = [transcript, caption ? `Legenda do comprovante: ${caption}` : '']
+  const fullContext = [transcript, caption ? `Legenda: ${caption.slice(0, 180)}` : '']
     .filter(Boolean)
     .join('\n')
     .trim();
 
   if (!fullContext) return [];
 
-  const prompt = `Analise o contexto da conversa abaixo entre uma cliente nova e o atendimento da EuDorama.
-A cliente acabou de enviar um comprovante PIX de R$ ${amount.toFixed(2)}.
-
-Catálogo oficial mensal:
-- Viki Pass (chave: "viki") = R$ 24,90
-- IQIYI (chave: "iqiyi") = R$ 19,90
-- WeTV (chave: "wetv") = R$ 16,90
-- Kocowa+ (chave: "kocowa") = R$ 16,90
-- DramaBox (chave: "dramabox") = R$ 16,90
-- Youku (chave: "youku") = R$ 16,90
-
-Conversa recente:
+  const prompt = `Cliente nova enviou PIX de R$ ${amount.toFixed(2)}.
+Catálogo mensal: viki=24.90, iqiyi=19.90, wetv=16.90, kocowa=16.90, dramabox=16.90, youku=16.90.
+Conversa:
 ${fullContext}
-
-Identifique quais aplicativos a cliente está comprando de acordo com a conversa, cuja soma dos preços oficiais bata com R$ ${amount.toFixed(2)} (tolerância de ± R$ 2,00).
-Se a conversa não deixar claro quais apps foram escolhidos, retorne "apps": [].
-Responda APENAS JSON válido:
-{"apps": Array<"viki" | "iqiyi" | "wetv" | "kocowa" | "dramabox" | "youku">}`;
+Identifique os apps escolhidos cuja soma bata com R$ ${amount.toFixed(2)} (±2.00). Se incerto, retorne [].
+JSON: {"apps": Array<"viki"|"iqiyi"|"wetv"|"kocowa"|"dramabox"|"youku">}`;
 
   const parsed = await callGeminiJson([{ text: prompt }]);
   const keys: string[] = Array.isArray(parsed?.apps) ? parsed.apps : [];
@@ -650,23 +638,26 @@ Responda APENAS JSON válido: {"matched": boolean, "selectedNumbers": number[]}`
 async function handleReceiptMedia(event: IncomingWhatsAppMessageEvent, client: any | null): Promise<boolean> {
   const hasImage = Boolean(event.imageBase64);
   const hasPdf = Boolean(event.documentBase64);
-  if (!hasImage && !hasPdf) return false;
+  if ((!hasImage && !hasPdf) || event.mediaHandled) return false;
+
+  const captionLower = String(event.text || '').toLowerCase();
+  if (
+    hasImage &&
+    captionLower &&
+    /\b(tv|c[oó]digo|conectar|viki|iqiyi|samsung|lg|tela)\b/i.test(captionLower) &&
+    !/\b(pix|comprovante|paguei|pago|transfer[eê]ncia|recibo|pagamento|r\$)\b/i.test(captionLower)
+  ) {
+    return false;
+  }
 
   const mediaKey = `${event.jid}:${event.rawMessage?.key?.id || event.timestampMs}`;
   if (processedReceiptKeys.has(mediaKey)) return true;
 
-  const prompt = `Analise este arquivo (imagem ou PDF) enviado por uma cliente no WhatsApp.
-Verifique se é um COMPROVANTE DE PAGAMENTO / PIX enviado para um dos proprietários autorizados:
-- "Orion Saimon Magalhães Costa" (ou variações como Orion Saimon, Orion Magalhaes)
-- "Iohanna Brena" (ou variações com Iohanna)
-
-Regras:
-1. Só marque "isValidReceipt": true se for claramente um comprovante de pagamento/transferência/PIX concluído E o recebedor/favorecido for Orion Saimon Magalhães Costa ou Iohanna Brena.
-2. Extraia o valor numérico pago em reais (ex: 24.90, 16.90, 19.90, 44.80).
-3. Extraia "payerName": nome do pagador/remetente mostrado no comprovante, se visível.
-
-Responda APENAS JSON válido:
-{"isValidReceipt": boolean, "recipientName": string | null, "payerName": string | null, "amount": number | null}`;
+  const prompt = `Analise este arquivo (imagem/print ou PDF) enviado no WhatsApp.
+1. "isValidReceipt": true SOMENTE se for comprovante de pagamento/PIX/transferência concluído E o recebedor/favorecido for "Orion Saimon Magalhães Costa" (ou Orion Saimon/Magalhaes) ou "Iohanna Brena" (ou Iohanna).
+2. "amount": valor numérico pago em reais (ex: 24.90).
+3. "payerName": nome do pagador/remetente, se visível.
+JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": string|null, "amount": number|null}`;
 
   const mediaPart = hasPdf
     ? { inline_data: { mime_type: 'application/pdf', data: event.documentBase64 } }
@@ -677,6 +668,7 @@ Responda APENAS JSON válido:
     return false;
   }
 
+  event.mediaHandled = true;
   processedReceiptKeys.add(mediaKey);
   const amount = Number(parsed.amount);
   const receiptMessageId = event.rawMessage?.key?.id || undefined;
