@@ -18,8 +18,19 @@ export type TvSessionLease = SessionEntry & {
 
 const sessions = new Map<string, SessionEntry>();
 const sessionTails = new Map<string, Promise<void>>();
-const SESSION_IDLE_TTL_MS = 10 * 60 * 1000; // Fecha Chromium após 10 min ocioso para economizar RAM/CPU na EC2
+const SESSION_IDLE_TTL_MS = 15 * 60 * 1000; // Mantém sessão quente por 15 min para respostas rápidas, fechando depois para liberar RAM
 const MAX_CACHED_SESSIONS = 2;
+
+const isSessionAlive = (entry: SessionEntry | undefined): boolean => {
+  if (!entry) return false;
+  try {
+    if (entry.browser?.isConnected && !entry.browser.isConnected()) return false;
+    const pages = entry.context?.pages?.();
+    return Array.isArray(pages);
+  } catch {
+    return false;
+  }
+};
 
 const closeSessionEntry = async (key: string, entry: SessionEntry) => {
   if (entry.idleTimer) {
@@ -91,6 +102,10 @@ export const acquireTvSession = async (
 
   try {
     let entry = sessions.get(key);
+    if (entry && !isSessionAlive(entry)) {
+      await closeSessionEntry(key, entry);
+      entry = undefined;
+    }
     const reused = Boolean(entry);
 
     if (!entry) {

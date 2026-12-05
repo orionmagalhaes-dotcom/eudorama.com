@@ -3,9 +3,8 @@ import {
   replyToGroupMessage,
   type IncomingGroupMentionEvent
 } from './whatsappService.ts';
-import { recordGeminiUsage } from './usageTracker.ts';
+import { callGeminiWithFallback, getGeminiApiKey } from './geminiClient.ts';
 
-const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const COOLDOWN_MS = 15 * 1000;
 const senderCooldowns = new Map<string, number>();
 let searchDisabledUntilMs = 0;
@@ -15,10 +14,6 @@ const SYSTEM_INSTRUCTION = `Assistente da EuDorama no grupo de WhatsApp das dora
 - Se enviarem foto perguntando qual dorama é: indique o título mais provável (PT/EN/original), resumo curto sem spoilers e apps onde costuma estar (Viki, iQIYI, Kocowa, WeTV, Youku, DramaBox). Se incerto, diga as possibilidades sem inventar.
 - Ajude com sinopses, elenco, continuações e uso dos apps. Nunca invente senhas, preços ou dados de acesso; para suporte individual, oriente chamar no privado.`;
 
-function getGeminiApiKey(): string {
-  return String(process.env.API_GEMINI || process.env.GEMINI_API_KEY || '').trim();
-}
-
 async function callGemini(params: {
   text: string;
   senderName: string;
@@ -26,9 +21,6 @@ async function callGemini(params: {
   imageMimeType?: string;
   useSearch: boolean;
 }): Promise<{ ok: boolean; status: number; reply?: string; error?: string }> {
-  const apiKey = getGeminiApiKey();
-  if (!apiKey) return { ok: false, status: 0, error: 'API_GEMINI não configurada' };
-
   const parts: any[] = [
     {
       text: `Cliente no grupo (${params.senderName}) perguntou: ${params.text}`
@@ -44,57 +36,19 @@ async function callGemini(params: {
     });
   }
 
-  const body: any = {
-    system_instruction: {
-      parts: [{ text: SYSTEM_INSTRUCTION }]
-    },
-    contents: [{ role: 'user', parts }],
-    generationConfig: {
-      temperature: 0.4,
-      maxOutputTokens: 550
-    }
-  };
-
-  if (params.useSearch) {
-    body.tools = [{ google_search: {} }];
-  }
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
-
-  const data: any = await res.json().catch(() => ({}));
-  recordGeminiUsage({
+  const res = await callGeminiWithFallback({
     feature: 'grupo',
-    promptTokens: data?.usageMetadata?.promptTokenCount,
-    candidatesTokens: data?.usageMetadata?.candidatesTokenCount,
-    is429: res.status === 429,
-    searchDisabledUntilMs: !res.ok && params.useSearch && (res.status === 429 || res.status === 403 || res.status === 400)
-      ? Date.now() + 24 * 60 * 60 * 1000
-      : undefined
+    parts,
+    systemInstruction: SYSTEM_INSTRUCTION,
+    temperature: 0.4,
+    maxOutputTokens: 550,
+    useSearch: params.useSearch
   });
+
   if (!res.ok) {
-    return {
-      ok: false,
-      status: res.status,
-      error: data?.error?.message || `HTTP ${res.status}`
-    };
+    return { ok: false, status: res.status, error: res.error };
   }
-
-  const candidateParts = data?.candidates?.[0]?.content?.parts || [];
-  const replyText = candidateParts
-    .map((p: any) => p?.text || '')
-    .join('')
-    .trim();
-
-  if (!replyText) {
-    return { ok: false, status: res.status, error: 'Resposta vazia do Gemini' };
-  }
-
-  return { ok: true, status: res.status, reply: replyText };
+  return { ok: true, status: res.status, reply: res.text };
 }
 
 async function handleGroupMention(event: IncomingGroupMentionEvent): Promise<void> {
@@ -119,7 +73,7 @@ async function handleGroupMention(event: IncomingGroupMentionEvent): Promise<voi
   });
 
   if (trySearch && !result.ok && (result.status === 429 || result.status === 403 || result.status === 400)) {
-    searchDisabledUntilMs = Date.now() + 24 * 60 * 60 * 1000;
+    searchDisabledUntilMs = Date.now() + 2 * 60 * 60 * 1000;
     result = await callGemini({
       text: event.text,
       senderName: event.senderName,
