@@ -263,11 +263,24 @@ function readSystemDiskAndSwapCached() {
   return cachedDiskStats;
 }
 
+function readLinuxMemAvailableMb(totalRamMb: number): number | null {
+  try {
+    if (process.platform !== 'linux') return null;
+    const raw = fs.readFileSync('/proc/meminfo', 'utf-8');
+    const match = raw.match(/^MemAvailable:\s+(\d+)\s+kB/m);
+    if (match) {
+      return Math.min(totalRamMb, Math.round(Number(match[1]) / 1024));
+    }
+  } catch {}
+  return null;
+}
+
 export function getSystemAndAiUsageSnapshot() {
   const gemini = loadUsage();
   const disk = readSystemDiskAndSwapCached();
   const totalRamMb = Math.round(os.totalmem() / 1024 / 1024);
-  const freeRamMb = Math.round(os.freemem() / 1024 / 1024);
+  const availRamMb = readLinuxMemAvailableMb(totalRamMb);
+  const freeRamMb = availRamMb !== null ? availRamMb : Math.round(os.freemem() / 1024 / 1024);
   const usedRamMb = Math.max(0, totalRamMb - freeRamMb);
   const memUsage = process.memoryUsage();
   const loadAvg = os.loadavg();
@@ -290,6 +303,28 @@ export function getSystemAndAiUsageSnapshot() {
   }
   const currentRpm = recentMinuteCalls.length;
   const currentTpm = recentMinuteCalls.reduce((sum, item) => sum + item.tokens, 0);
+
+  const ramUsedPct = totalRamMb > 0 ? Math.min(100, Math.round((usedRamMb / totalRamMb) * 100)) : 0;
+  const hoursUsedPct = Math.min(100, Math.round((hoursElapsedMonth / maxFreeHoursMonth) * 100));
+  const netOutUsedPct = Math.min(100, Math.round((disk.netOutGb / maxFreeNetOutGb) * 100));
+  const diskProvisionedPct = Math.min(
+    100,
+    Math.round(((disk.diskProvisionedGb || disk.diskTotalGb || 0) / maxFreeDiskGb) * 100)
+  );
+  // 100% = limite crítico onde a EC2 começa a cobrar (tráfego/horas/EBS) ou trava (disco/RAM cheios)
+  const ec2OverallPct = Math.min(100, Math.max(hoursUsedPct, netOutUsedPct, disk.diskUsedPct, ramUsedPct));
+
+  const rpdUsedPct = Math.min(100, Number(((gemini.today.requests / maxFreeRpd) * 100).toFixed(1)));
+  const rpmUsedPct = Math.min(100, Math.round((currentRpm / maxFreeRpm) * 100));
+  const tpmUsedPct = Math.min(100, Number(((currentTpm / maxFreeTpm) * 100).toFixed(1)));
+  const brNow = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  const dayProgress = Math.max(0.08, (brNow.getUTCHours() + brNow.getUTCMinutes() / 60) / 24);
+  const projectedDailyRequests = Math.round(gemini.today.requests / dayProgress);
+  const projectedRpdPct = Math.min(100, Math.round((projectedDailyRequests / maxFreeRpd) * 100));
+  const geminiOverallPct =
+    (gemini.today.errors429 || 0) > 0 && rpdUsedPct >= 90
+      ? 100
+      : Math.min(100, Number(Math.max(rpdUsedPct, rpmUsedPct, tpmUsedPct).toFixed(1)));
 
   // Referência de custo caso estivesse fora do Free Tier (apenas informativo; no Free Tier = US$ 0,00)
   const promptTokensToday = gemini.today.promptTokens || 0;
@@ -339,7 +374,11 @@ export function getSystemAndAiUsageSnapshot() {
       processRssMb: Math.round(memUsage.rss / 1024 / 1024),
       ramTotalMb: totalRamMb,
       ramUsedMb: usedRamMb,
-      ramUsedPct: totalRamMb > 0 ? Math.round((usedRamMb / totalRamMb) * 100) : 0,
+      ramUsedPct,
+      hoursUsedPct,
+      netOutUsedPct,
+      diskProvisionedPct,
+      ec2OverallPct,
       swapTotalMb: disk.swapTotalMb,
       swapUsedMb: disk.swapUsedMb,
       diskTotalGb: disk.diskTotalGb,
@@ -367,6 +406,12 @@ export function getSystemAndAiUsageSnapshot() {
       totalCandidatesTokens: gemini.totalCandidatesTokens,
       currentRpm,
       currentTpm,
+      rpdUsedPct,
+      rpmUsedPct,
+      tpmUsedPct,
+      projectedDailyRequests,
+      projectedRpdPct,
+      geminiOverallPct,
       lastCallAt: gemini.lastCallAt,
       searchActive: Date.now() >= gemini.searchDisabledUntilMs,
       maxFreeRpd,
