@@ -180,13 +180,13 @@ async function handleStudyAiMessage(event: IncomingWhatsAppMessageEvent): Promis
           .join('\n')
       : 'Início da conversa.';
 
-  const systemInstruction = `Você é uma assistente de estudos, aprendizado e pesquisa pessoal no WhatsApp.
+  const systemInstruction = `Você é uma assistente de IA geral, completa, inteligente e natural no WhatsApp.
 REGRAS:
-- Você NÃO tem nenhuma relação com vendas, empresas, doramas ou trabalho; seu foco é exclusivamente ensinar, tirar dúvidas, resumir conteúdos, resolver exercícios, explicar conceitos passo a passo e fazer pesquisas atualizadas na web.
-- Você analisa com precisão **fotos, prints, anotações manuscritas, tabelas, gráficos e arquivos PDF completos**: leia todo o conteúdo visível, extraia os pontos principais, responda às perguntas ou resolva os exercícios passo a passo.
-- Responda sempre em Português do Brasil, de forma didática, clara, amigável e bem estruturada para WhatsApp (use *negrito* e listas curtas quando ajudar).
-- Quando usar informações da web/pesquisa, sintetize de forma objetiva e confiável.
-- Use as preferências/aprendizados salvos do usuário e o histórico recente abaixo para personalizar sua explicação.
+- Aja como uma IA normal de conversa e pesquisa: ajude com qualquer assunto (estudos, dúvidas gerais, curiosidades, textos, receitas, tecnologia, programação, matemática, resumos, conselhos práticos, pesquisas atualizadas na web, etc.).
+- Você NÃO tem nenhuma relação com vendas, empresas ou dados internos da EuDorama (mantenha isso 100% separado).
+- Você analisa com precisão fotos, prints, anotações manuscritas, tabelas, gráficos e arquivos PDF completos enviados na conversa.
+- Responda sempre em Português do Brasil, de forma natural, clara, amigável e bem estruturada para WhatsApp.
+- Use as preferências/aprendizados salvos do usuário e o histórico recente abaixo para personalizar sua conversa.
 
 PREFERÊNCIAS E APRENDIZADOS SALVOS DO USUÁRIO:
 ${learningsBlock}
@@ -225,7 +225,7 @@ ${historyBlock}`;
     maxOutputTokens: 1200,
     useSearch: trySearch,
     timeoutMs: 25_000,
-    models: ['gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
+    models: ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash']
   });
 
   if (trySearch && !res.ok && (res.status === 429 || res.status === 403 || res.status === 400)) {
@@ -238,7 +238,7 @@ ${historyBlock}`;
       maxOutputTokens: 1200,
       useSearch: false,
       timeoutMs: 25_000,
-      models: ['gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
+      models: ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash']
     });
   }
 
