@@ -355,8 +355,8 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
     }
   }, []);
 
-  const fetchLeadsList = useCallback(async () => {
-    setLeadsLoading(true);
+  const fetchLeadsList = useCallback(async (showLoading = true) => {
+    if (showLoading) setLeadsLoading(true);
     try {
       const res = await fetch(getApiUrl('/api/whatsapp/leads'));
       const data = await res.json();
@@ -366,7 +366,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
     } catch {
       // ignore
     } finally {
-      setLeadsLoading(false);
+      if (showLoading) setLeadsLoading(false);
     }
   }, []);
 
@@ -378,7 +378,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
       if (data?.success) {
         alert(`✅ Verificação de leads concluída! Msg 1 (lead-1→2): ${data.step1Sent || 0} | Msg 2: ${data.step2Sent || 0} | Apagadas: ${data.deleted || 0}`);
       }
-      await fetchLeadsList();
+      await fetchLeadsList(false);
     } catch (e: any) {
       alert('Erro ao executar ciclo de leads: ' + e?.message);
     } finally {
@@ -905,7 +905,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
         void fetchClientPromoStatus();
       }
       if (activeTab === 'leads') {
-        void fetchLeadsList();
+        void fetchLeadsList(false);
       }
       if (activeTab === 'usage') {
         void fetchSystemUsage();

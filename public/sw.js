@@ -1,4 +1,4 @@
-const CACHE_NAME = 'eudorama-pwa-v2026-03-04';
+const CACHE_NAME = 'eudorama-pwa-v2026-12-05';
 const OFFLINE_FALLBACK_URL = '/';
 
 self.addEventListener('install', (event) => {
