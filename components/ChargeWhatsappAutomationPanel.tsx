@@ -341,6 +341,14 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
   // Consumo AWS & Gemini (sem polling pesado, sem chamadas extras de IA)
   const [systemUsage, setSystemUsage] = useState<any>(null);
   const [usageLoading, setUsageLoading] = useState(false);
+  const [awsCreditTotalUsd, setAwsCreditTotalUsd] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('eudorama_aws_credit_total_usd'));
+    return Number.isFinite(saved) && saved > 0 ? saved : 100;
+  });
+  const [awsPriorUsedUsd, setAwsPriorUsedUsd] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('eudorama_aws_prior_used_usd'));
+    return Number.isFinite(saved) && saved >= 0 ? saved : 0;
+  });
 
   const fetchSystemUsage = useCallback(async () => {
     setUsageLoading(true);
@@ -1515,20 +1523,71 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                       );
                     })()}
 
-                    <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div>
-                        <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300">Gasto Real (Free Tier)</div>
-                        <div className="text-base font-black text-emerald-800 dark:text-emerald-200">US$ 0,00 / R$ 0,00</div>
-                      </div>
-                      <div className="text-right">
-                        <div className="text-[10px] font-black uppercase text-gray-500">Teto Grátis / Ref. Se Fosse Pago</div>
-                        <div className="font-black text-gray-700 dark:text-gray-200">
-                          {systemUsage.aws?.maxFreeHoursMonth || 750}h • {systemUsage.aws?.maxFreeDiskGb || 30}GB • {systemUsage.aws?.maxFreeNetOutGb || 100}GB
-                        </div>
-                        <div className="text-[10px] font-bold text-gray-500">
-                          Ref. pago no mês: ~US$ {(systemUsage.aws?.referencePaidUsdMonth || 0).toFixed(2)}
-                        </div>
-                      </div>
+                    <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 space-y-2.5 text-xs">
+                      {(() => {
+                        const monthUsd = Number(systemUsage.aws?.referencePaidUsdMonth || 0);
+                        const totalUsedUsd = Number((awsPriorUsedUsd + monthUsd).toFixed(2));
+                        const remainingUsd = Math.max(0, Number((awsCreditTotalUsd - totalUsedUsd).toFixed(2)));
+                        const creditUsedPct = awsCreditTotalUsd > 0 ? Math.min(100, Math.round((totalUsedUsd / awsCreditTotalUsd) * 100)) : 0;
+                        return (
+                          <>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300">Crédito AWS (Estimativa em Dólar)</div>
+                                <div className="text-sm font-black text-emerald-900 dark:text-emerald-100">
+                                  Usado: ~US$ {totalUsedUsd.toFixed(2)} • Restante: ~US$ {remainingUsd.toFixed(2)}
+                                </div>
+                                <div className="text-[10px] font-bold text-gray-500">
+                                  Só este mês: ~US$ {monthUsd.toFixed(2)} • Previsão mês cheio: ~US$ 9,40 ({creditUsedPct}% do crédito de US$ {awsCreditTotalUsd})
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1">
+                                {[100, 200].map((preset) => (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    onClick={() => {
+                                      setAwsCreditTotalUsd(preset);
+                                      localStorage.setItem('eudorama_aws_credit_total_usd', String(preset));
+                                    }}
+                                    className={`px-2 py-1 rounded-lg text-[10px] font-black border ${
+                                      awsCreditTotalUsd === preset
+                                        ? 'bg-emerald-600 text-white border-emerald-600'
+                                        : 'bg-white dark:bg-slate-900 text-gray-600 dark:text-gray-300 border-emerald-200 dark:border-slate-700'
+                                    }`}
+                                  >
+                                    US$ {preset}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <div className="w-full h-2 bg-emerald-200/70 dark:bg-slate-700 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${creditUsedPct >= 85 ? 'bg-red-500' : creditUsedPct >= 65 ? 'bg-amber-500' : 'bg-emerald-600'}`}
+                                style={{ width: `${Math.min(100, Math.max(2, creditUsedPct))}%` }}
+                              />
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-gray-500">
+                              <span>Sem API de Billing da AWS (estimativa local por hora + EBS).</span>
+                              <label className="flex items-center gap-1 font-bold">
+                                Já gasto antes (US$):
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step={0.5}
+                                  value={awsPriorUsedUsd}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value) || 0);
+                                    setAwsPriorUsedUsd(val);
+                                    localStorage.setItem('eudorama_aws_prior_used_usd', String(val));
+                                  }}
+                                  className="w-14 px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-emerald-200 dark:border-slate-700 text-right font-black text-gray-700 dark:text-gray-200"
+                                />
+                              </label>
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
 
                     {/* Horas EC2 no Mês */}
