@@ -185,6 +185,25 @@ export function getSystemAndAiUsageSnapshot() {
   const memUsage = process.memoryUsage();
   const loadAvg = os.loadavg();
 
+  const now = new Date();
+  const daysInMonth = new Date(now.getUTCFullYear(), now.getUTCMonth() + 1, 0).getUTCDate();
+  const hoursElapsedMonth = Math.round(
+    (now.getUTCDate() - 1) * 24 + now.getUTCHours() + now.getUTCMinutes() / 60
+  );
+  const maxFreeHoursMonth = 750;
+  const maxFreeDiskGb = 30;
+  const maxFreeRpd = 1000;
+
+  // Referência de custo caso estivesse fora do Free Tier (apenas informativo; no Free Tier = US$ 0,00)
+  const promptTokensToday = gemini.today.promptTokens || 0;
+  const outputTokensToday = gemini.today.candidatesTokens || 0;
+  const geminiRefUsdToday = Number(
+    ((promptTokensToday / 1_000_000) * 0.1 + (outputTokensToday / 1_000_000) * 0.4).toFixed(5)
+  );
+  const awsRefUsdMonth = Number(
+    (hoursElapsedMonth * 0.0104 + Math.max(disk.diskTotalGb, 19) * 0.08 * (hoursElapsedMonth / (daysInMonth * 24))).toFixed(2)
+  );
+
   return {
     collectedAt: new Date().toISOString(),
     aws: {
@@ -201,7 +220,12 @@ export function getSystemAndAiUsageSnapshot() {
       diskUsedGb: disk.diskUsedGb,
       diskUsedPct: disk.diskUsedPct,
       profilesMb: disk.profilesMb,
-      cpuLoad1m: Number((loadAvg[0] || 0).toFixed(2))
+      cpuLoad1m: Number((loadAvg[0] || 0).toFixed(2)),
+      hoursElapsedMonth,
+      maxFreeHoursMonth,
+      maxFreeDiskGb,
+      freeTierCostUsd: 0,
+      referencePaidUsdMonth: awsRefUsdMonth
     },
     gemini: {
       model: 'gemini-3.5-flash-lite',
@@ -209,7 +233,11 @@ export function getSystemAndAiUsageSnapshot() {
       totalRequests: gemini.totalRequests,
       totalTokens: gemini.totalTokens,
       lastCallAt: gemini.lastCallAt,
-      searchActive: Date.now() >= gemini.searchDisabledUntilMs
+      searchActive: Date.now() >= gemini.searchDisabledUntilMs,
+      maxFreeRpd,
+      maxFreeRpm: 15,
+      freeTierCostUsd: 0,
+      referencePaidUsdToday: geminiRefUsdToday
     }
   };
 }

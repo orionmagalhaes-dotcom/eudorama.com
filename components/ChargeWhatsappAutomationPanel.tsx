@@ -1466,9 +1466,35 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                   </div>
 
                   <div className="space-y-3">
+                    <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 flex items-center justify-between text-xs">
+                      <div>
+                        <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300">Gasto Atual (Free Tier)</div>
+                        <div className="text-base font-black text-emerald-800 dark:text-emerald-200">US$ 0,00 / R$ 0,00</div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[10px] font-black uppercase text-gray-500">Máx. Gratuito / Ref. Pago</div>
+                        <div className="font-black text-gray-700 dark:text-gray-200">
+                          {systemUsage.aws?.maxFreeHoursMonth || 750}h + {systemUsage.aws?.maxFreeDiskGb || 30}GB • Ref: ~US$ {(systemUsage.aws?.referencePaidUsdMonth || 0).toFixed(2)}
+                        </div>
+                      </div>
+                    </div>
+
                     <div>
                       <div className="flex justify-between text-xs font-bold mb-1">
-                        <span>Memória RAM</span>
+                        <span>Horas EC2 no Mês (Máx. Gratuito: {systemUsage.aws?.maxFreeHoursMonth || 750}h)</span>
+                        <span>{systemUsage.aws?.hoursElapsedMonth || 0}h / {systemUsage.aws?.maxFreeHoursMonth || 750}h ({Math.min(100, Math.round(((systemUsage.aws?.hoursElapsedMonth || 0) / (systemUsage.aws?.maxFreeHoursMonth || 750)) * 100))}%)</span>
+                      </div>
+                      <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-emerald-500"
+                          style={{ width: `${Math.min(100, Math.round(((systemUsage.aws?.hoursElapsedMonth || 0) / (systemUsage.aws?.maxFreeHoursMonth || 750)) * 100))}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex justify-between text-xs font-bold mb-1">
+                        <span>Memória RAM (Máx: {systemUsage.aws?.ramTotalMb} MB)</span>
                         <span>{systemUsage.aws?.ramUsedMb} MB / {systemUsage.aws?.ramTotalMb} MB ({systemUsage.aws?.ramUsedPct}%)</span>
                       </div>
                       <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
@@ -1524,6 +1550,34 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                     <span className={`px-2 py-0.5 rounded-lg text-[10px] font-black uppercase ${systemUsage.gemini?.searchActive ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
                       {systemUsage.gemini?.searchActive ? 'Busca Web Ativa' : 'Busca Web Pausada (24h)'}
                     </span>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-900/20 border border-emerald-200 dark:border-emerald-800/50 flex items-center justify-between text-xs">
+                    <div>
+                      <div className="text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300">Gasto Atual (Free Tier)</div>
+                      <div className="text-base font-black text-emerald-800 dark:text-emerald-200">US$ 0,00 / R$ 0,00</div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[10px] font-black uppercase text-gray-500">Máx. Gratuito / Ref. Pago Hoje</div>
+                      <div className="font-black text-gray-700 dark:text-gray-200">
+                        {systemUsage.gemini?.maxFreeRpd || 1000} req/dia ({systemUsage.gemini?.maxFreeRpm || 15}/min) • Ref: ~US$ {(systemUsage.gemini?.referencePaidUsdToday || 0).toFixed(4)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="flex justify-between text-xs font-bold mb-1">
+                      <span>Requisições Hoje (Máx. Base Free: {systemUsage.gemini?.maxFreeRpd || 1000}/dia)</span>
+                      <span>{systemUsage.gemini?.today?.requests || 0} / {systemUsage.gemini?.maxFreeRpd || 1000} ({Math.min(100, Math.round(((systemUsage.gemini?.today?.requests || 0) / (systemUsage.gemini?.maxFreeRpd || 1000)) * 100))}%)</span>
+                    </div>
+                    <div className="w-full h-2.5 bg-gray-200 dark:bg-slate-700 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${
+                          ((systemUsage.gemini?.today?.requests || 0) / (systemUsage.gemini?.maxFreeRpd || 1000)) > 0.8 ? 'bg-red-500' : 'bg-indigo-500'
+                        }`}
+                        style={{ width: `${Math.min(100, Math.round(((systemUsage.gemini?.today?.requests || 0) / (systemUsage.gemini?.maxFreeRpd || 1000)) * 100))}%` }}
+                      />
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
