@@ -255,14 +255,13 @@ export async function removeChatLabelByName(jidOrPhone: string, labelName: strin
   if (!sock || currentStatus !== 'connected' || !jidOrPhone || !labelName) return;
   try {
     const targetNorm = normalizeLabelName(labelName);
-    let labelId: string | null = null;
+    const matchingLabelIds = new Set<string>();
     for (const l of labelsById.values()) {
       if (!l.deleted && normalizeLabelName(l.name) === targetNorm) {
-        labelId = l.id;
-        break;
+        matchingLabelIds.add(String(l.id));
       }
     }
-    if (!labelId) return;
+    if (matchingLabelIds.size === 0) return;
 
     const inputStr = String(jidOrPhone || '').trim();
     const phoneVariants = getPhoneDigitsVariants(inputStr);
@@ -292,7 +291,7 @@ export async function removeChatLabelByName(jidOrPhone: string, labelName: strin
       if (sepIdx <= 0) continue;
       const chatId = assocKey.slice(0, sepIdx);
       const assocLabelId = assocKey.slice(sepIdx + 2);
-      if (assocLabelId !== labelId) continue;
+      if (!matchingLabelIds.has(assocLabelId)) continue;
 
       if (chatId === inputStr) {
         candidateChatIds.add(chatId);
@@ -313,17 +312,19 @@ export async function removeChatLabelByName(jidOrPhone: string, labelName: strin
 
     let changed = false;
     for (const chatId of candidateChatIds) {
-      try {
-        await sock.removeChatLabel(chatId, labelId);
-      } catch { }
-      const key = `${chatId}::${labelId}`;
-      const set = chatLabelAssociations.get(key);
-      if (set) {
-        set.delete('chat');
-        if (set.size === 0) chatLabelAssociations.delete(key);
-        changed = true;
+      for (const labelId of matchingLabelIds) {
+        try {
+          await sock.removeChatLabel(chatId, labelId);
+        } catch { }
+        const key = `${chatId}::${labelId}`;
+        const set = chatLabelAssociations.get(key);
+        if (set) {
+          set.delete('chat');
+          if (set.size === 0) chatLabelAssociations.delete(key);
+          changed = true;
+        }
       }
-      console.log(`[WhatsApp Server] 🏷️ Etiqueta "${labelName}" (ID: ${labelId}) removida de ${chatId}`);
+      console.log(`[WhatsApp Server] 🏷️ Etiqueta "${labelName}" removida de ${chatId}`);
     }
     if (changed) {
       saveChatLabelsToFile();

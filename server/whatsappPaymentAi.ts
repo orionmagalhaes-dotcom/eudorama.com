@@ -426,10 +426,11 @@ async function renewClientSubscriptions(
   });
 
   if (!hasUnpaidDueOrSoon) {
-    if (hasChatOrMessageLabel(targetJid, 'Cobrança')) {
+    const phoneRef = client.phone_number || targetJid;
+    if (hasChatOrMessageLabel(targetJid, 'Cobrança') || hasChatOrMessageLabel(phoneRef, 'Cobrança')) {
       await removeChatLabelByName(targetJid, 'Cobrança');
     }
-    if (hasChatOrMessageLabel(targetJid, 'Cobranças')) {
+    if (hasChatOrMessageLabel(targetJid, 'Cobranças') || hasChatOrMessageLabel(phoneRef, 'Cobranças')) {
       await removeChatLabelByName(targetJid, 'Cobranças');
     }
   }
@@ -466,13 +467,31 @@ async function finalizePaymentReplyAndNotify(
   amount: number,
   isNewClient: boolean
 ) {
+  const isPromotional = isPromotionalPayment(client, renewedItems, amount);
+  const gp = client?.game_progress || {};
+  const boughtPromo =
+    isPromotional ||
+    Boolean(gp._promo_3m_plan) ||
+    Boolean(gp._client_promo_plan?.sentAt) ||
+    Boolean(gp._reactivation_plan?.startedAt) ||
+    renewedItems.some((r) => r.isNewAddition);
+
+  if (boughtPromo) {
+    const ref = event.jid || client.phone_number;
+    for (const promoLabel of ['Promoção', 'Promoção Cliente', 'promo cliente']) {
+      if (hasChatOrMessageLabel(ref, promoLabel) || (client.phone_number && hasChatOrMessageLabel(client.phone_number, promoLabel))) {
+        await removeChatLabelByName(ref, promoLabel);
+      }
+    }
+  }
+
   await replyPrivate(event, buildFriendlyThankYou(client, renewedItems, amount));
   void notifyAdminPaymentSplit({
     clientName: client.client_name || 'Dorameira',
     phoneNumber: client.phone_number || event.phoneDigits,
     amount,
     isNewClient,
-    isPromotional: isPromotionalPayment(client, renewedItems, amount),
+    isPromotional,
     items: renewedItems
   });
 }
