@@ -1,7 +1,13 @@
 import { createClient } from '@supabase/supabase-js';
 import path from 'path';
 import fs from 'fs';
-import { sendWhatsAppTextMessage, deleteWhatsAppChat, getWhatsAppStatus } from './whatsappService.ts';
+import {
+  sendWhatsAppTextMessage,
+  deleteWhatsAppChat,
+  getWhatsAppStatus,
+  hasChatOrMessageLabel,
+  removeChatLabelByName
+} from './whatsappService.ts';
 import { getServicePrice } from '../services/pricingConfig.ts';
 import { ClientDBRow } from '../types.ts';
 
@@ -1457,6 +1463,60 @@ export function getReactivationStatus(): ReactivationCampaignStatus {
   };
 }
 
+// Verifica clientes ativos com etiqueta "Cobrança"/"Cobranças": se não houver mais nenhum app vencido ou <= 5 dias, remove a etiqueta.
+export async function cleanupPaidChargeLabels(): Promise<number> {
+  const wsStatus = getWhatsAppStatus();
+  if (wsStatus.state !== 'connected') return 0;
+
+  const { data: clients, error } = await supabase
+    .from('clients')
+    .select('id, phone_number, client_name, subscriptions, duration_months')
+    .eq('deleted', false);
+
+  if (error || !clients) return 0;
+
+  let removedCount = 0;
+  const nowMs = Date.now();
+
+  for (const client of clients as ClientDBRow[]) {
+    if (!client.phone_number) continue;
+    const hasCobranca = hasChatOrMessageLabel(client.phone_number, 'Cobrança');
+    const hasCobrancas = hasChatOrMessageLabel(client.phone_number, 'Cobranças');
+    if (!hasCobranca && !hasCobrancas) continue;
+
+    const subs = normalizeSubscriptions(client.subscriptions);
+    const hasUnpaidDueOrSoon = subs.some((sub) => {
+      const parts = sub.split('|');
+      const serviceName = String(parts[0] || '').trim();
+      const startDateStr = String(parts[1] || '').trim();
+      if (!serviceName || !startDateStr) return false;
+      const duration = parseInt(parts[3] || String(client.duration_months || 1)) || 1;
+      const toleranceStr = String(parts[4] || '').trim();
+      if (toleranceStr) {
+        const tolDate = new Date(toleranceStr);
+        if (!Number.isNaN(tolDate.getTime())) {
+          tolDate.setHours(23, 59, 59, 999);
+          if (tolDate.getTime() >= nowMs) return false;
+        }
+      }
+      const expiry = calculateExpiry(startDateStr, duration);
+      const daysRemaining = getDaysRemaining(expiry);
+      return daysRemaining <= 5;
+    });
+
+    if (!hasUnpaidDueOrSoon) {
+      if (hasCobranca) await removeChatLabelByName(client.phone_number, 'Cobrança');
+      if (hasCobrancas) await removeChatLabelByName(client.phone_number, 'Cobranças');
+      removedCount += 1;
+      console.log(
+        `[Scheduler] 🏷️ Etiqueta de cobrança removida de ${client.client_name || client.phone_number} (todas as assinaturas em dia > 5 dias).`
+      );
+    }
+  }
+
+  return removedCount;
+}
+
 // Executa o ciclo completo de cobrança no servidor
 export async function runDailyChargeCycle(manualTrigger: boolean = false): Promise<{
   success: boolean;
@@ -1497,6 +1557,7 @@ export async function runDailyChargeCycle(manualTrigger: boolean = false): Promi
   let skipped = 0;
 
   try {
+    await cleanupPaidChargeLabels();
     const queue = await getChargeQueue();
     const pendingItems = queue.filter((item) => {
       if (item.alreadySentToday) return false;
