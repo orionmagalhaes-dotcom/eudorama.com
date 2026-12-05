@@ -3,6 +3,7 @@ import {
   applyChatLabelByName,
   applyMessageLabelByName,
   getPhoneDigitsVariants,
+  hasChatOrMessageLabel,
   registerIncomingMessageHandler,
   removeChatLabelByName,
   replyToGroupMessage,
@@ -403,6 +404,33 @@ async function renewClientSubscriptions(
     await applyChatLabelByName(targetJid, labelName);
     if (receiptMessageId) {
       await applyMessageLabelByName(targetJid, receiptMessageId, labelName);
+    }
+  }
+
+  // Verifica se ainda restou algum app vencido ou a <= 5 dias de vencer; se não, remove etiqueta Cobrança/Cobranças
+  const hasUnpaidDueOrSoon = subs.some((s) => {
+    const p = s.split('|');
+    const start = p[1] || '';
+    const dur = parseInt(p[3] || String(client.duration_months || 1)) || 1;
+    const tol = p[4] || '';
+    if (tol) {
+      const tolDate = new Date(tol);
+      if (!Number.isNaN(tolDate.getTime())) {
+        tolDate.setHours(23, 59, 59, 999);
+        if (tolDate.getTime() >= Date.now()) return false;
+      }
+    }
+    const exp = calculateExpiry(start, dur);
+    const days = getDaysRemaining(exp);
+    return days <= 5;
+  });
+
+  if (!hasUnpaidDueOrSoon) {
+    if (hasChatOrMessageLabel(targetJid, 'Cobrança')) {
+      await removeChatLabelByName(targetJid, 'Cobrança');
+    }
+    if (hasChatOrMessageLabel(targetJid, 'Cobranças')) {
+      await removeChatLabelByName(targetJid, 'Cobranças');
     }
   }
 

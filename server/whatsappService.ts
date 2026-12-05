@@ -239,8 +239,8 @@ export async function applyChatLabelByName(jid: string, labelName: string) {
   }
 }
 
-export async function removeChatLabelByName(jid: string, labelName: string) {
-  if (!sock || currentStatus !== 'connected' || !jid || !labelName) return;
+export async function removeChatLabelByName(jidOrPhone: string, labelName: string) {
+  if (!sock || currentStatus !== 'connected' || !jidOrPhone || !labelName) return;
   try {
     const targetNorm = normalizeLabelName(labelName);
     let labelId: string | null = null;
@@ -252,17 +252,72 @@ export async function removeChatLabelByName(jid: string, labelName: string) {
     }
     if (!labelId) return;
 
-    await sock.removeChatLabel(jid, labelId);
-    const key = `${jid}::${labelId}`;
-    const set = chatLabelAssociations.get(key);
-    if (set) {
-      set.delete('chat');
-      if (set.size === 0) chatLabelAssociations.delete(key);
+    const inputStr = String(jidOrPhone || '').trim();
+    const phoneVariants = getPhoneDigitsVariants(inputStr);
+    const allMatchDigits = new Set<string>(phoneVariants);
+    if (inputStr.endsWith('@lid')) {
+      const lidDigits = inputStr.split('@')[0].split(':')[0].replace(/\D/g, '');
+      const resolvedPn = resolveLidToPhoneDigits(lidDigits);
+      if (resolvedPn) getPhoneDigitsVariants(resolvedPn).forEach((v) => allMatchDigits.add(v));
+    } else {
+      for (const pv of phoneVariants) {
+        const mappedLid = resolvePhoneToLidDigits(pv);
+        if (mappedLid) allMatchDigits.add(mappedLid);
+      }
+    }
+
+    const candidateChatIds = new Set<string>();
+    if (inputStr.includes('@')) {
+      candidateChatIds.add(inputStr);
+    } else {
+      const fallbackJid = formatPhoneToJid(inputStr);
+      if (fallbackJid) candidateChatIds.add(fallbackJid);
+    }
+
+    for (const [assocKey, targets] of chatLabelAssociations.entries()) {
+      if (targets.size === 0) continue;
+      const sepIdx = assocKey.lastIndexOf('::');
+      if (sepIdx <= 0) continue;
+      const chatId = assocKey.slice(0, sepIdx);
+      const assocLabelId = assocKey.slice(sepIdx + 2);
+      if (assocLabelId !== labelId) continue;
+
+      if (chatId === inputStr) {
+        candidateChatIds.add(chatId);
+        continue;
+      }
+      const chatDigits = chatId.split('@')[0].split(':')[0].replace(/\D/g, '');
+      if (chatDigits && allMatchDigits.has(chatDigits)) {
+        candidateChatIds.add(chatId);
+        continue;
+      }
+      if (chatId.endsWith('@lid') && chatDigits) {
+        const resolvedPn = resolveLidToPhoneDigits(chatDigits);
+        if (resolvedPn && getPhoneDigitsVariants(resolvedPn).some((v) => allMatchDigits.has(v))) {
+          candidateChatIds.add(chatId);
+        }
+      }
+    }
+
+    let changed = false;
+    for (const chatId of candidateChatIds) {
+      try {
+        await sock.removeChatLabel(chatId, labelId);
+      } catch { }
+      const key = `${chatId}::${labelId}`;
+      const set = chatLabelAssociations.get(key);
+      if (set) {
+        set.delete('chat');
+        if (set.size === 0) chatLabelAssociations.delete(key);
+        changed = true;
+      }
+      console.log(`[WhatsApp Server] 🏷️ Etiqueta "${labelName}" (ID: ${labelId}) removida de ${chatId}`);
+    }
+    if (changed) {
       saveChatLabelsToFile();
     }
-    console.log(`[WhatsApp Server] 🏷️ Etiqueta "${labelName}" (ID: ${labelId}) removida de ${jid}`);
   } catch (err: any) {
-    console.warn(`[WhatsApp Server] Falha ao remover etiqueta "${labelName}" de ${jid}:`, err?.message || err);
+    console.warn(`[WhatsApp Server] Falha ao remover etiqueta "${labelName}" de ${jidOrPhone}:`, err?.message || err);
   }
 }
 
