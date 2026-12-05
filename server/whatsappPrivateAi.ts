@@ -1,4 +1,5 @@
 import { getServerSupabase } from './supabaseServer.ts';
+import { isAuthorizedAdminPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import {
   getPhoneDigitsVariants,
   registerIncomingMessageHandler,
@@ -615,10 +616,21 @@ async function handleCredentialRequestFlow(event: IncomingWhatsAppMessageEvent, 
 
 async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Promise<void> {
   if (event.fromMe || !getGeminiApiKey()) return;
-  if (!event.phoneDigits) return;
+  if (!event.phoneDigits || isAuthorizedAdminPhone(event.phoneDigits)) return;
+  if (mentionsNonMonthlyPlan(event.text)) {
+    console.log(`[Privado IA] 🤫 Assunto referente a conta não mensal (${event.phoneDigits}) — permanecendo em silêncio.`);
+    return;
+  }
 
   const client = await findActiveClientByPhone(event.phoneDigits);
   if (!client) return; // Não é cliente ativo (segue apenas o fluxo de leads)
+
+  // Se o cliente possui APENAS assinaturas não mensais (duration > 1), a IA permanece em silêncio
+  const rawSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+  if (rawSubs.length > 0 && rawSubs.every((s) => (parseInt(s.split('|')[3] || String(client.duration_months || 1)) || 1) > 1)) {
+    console.log(`[Privado IA] 🤫 Cliente ${client.client_name} possui apenas contas não mensais — permanecendo em silêncio.`);
+    return;
+  }
 
   if (event.imageBase64) {
     const handledPhoto = await handleTvPhotoFlow(event, client);

@@ -1,4 +1,5 @@
 import { getServerSupabase } from './supabaseServer.ts';
+import { isAuthorizedAdminPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import {
   applyChatLabelByName,
   applyMessageLabelByName,
@@ -856,8 +857,8 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
     return true;
   }
 
-  // Regra 4: Valor somado de vários apps (ex: Viki + iQIYI + Kocowa) com margem de ±R$ 2,00
-  const matchingSubsets = findMatchingSubsets(subs, amount, 2.0);
+  // Regra 4: Valor somado de vários apps mensais (ex: Viki + iQIYI + Kocowa) com margem de ±R$ 2,00
+  const matchingSubsets = findMatchingSubsets(subs.filter((s) => s.duration === 1), amount, 2.0);
   if (matchingSubsets.length > 0) {
     const bestSubset = matchingSubsets[0];
     const renewed = await renewClientSubscriptions(client, bestSubset, receiptMessageId, event.jid);
@@ -888,9 +889,20 @@ async function handlePrivatePaymentEvent(event: IncomingWhatsAppMessageEvent): P
     recordChatContextMessage(event.phoneDigits, event.fromMe, event.text, event.timestampMs);
   }
 
-  if (event.fromMe || !getGeminiApiKey()) return;
+  if (event.fromMe || !getGeminiApiKey() || isAuthorizedAdminPhone(event.phoneDigits)) return;
+  if (mentionsNonMonthlyPlan(event.text)) {
+    console.log(`[Pagamento IA] 🤫 Mensagem sobre conta não mensal (${event.phoneDigits}) — permanecendo em silêncio.`);
+    return;
+  }
 
   const client = await findClientByPhone(event.phoneDigits);
+  if (client) {
+    const subs = parseClientSubscriptions(client);
+    if (subs.length > 0 && subs.every((s) => s.duration > 1)) {
+      console.log(`[Pagamento IA] 🤫 Cliente ${client.client_name} possui apenas contas não mensais — permanecendo em silêncio.`);
+      return;
+    }
+  }
 
   if (event.imageBase64 || event.documentBase64) {
     await handleReceiptMedia(event, client);

@@ -4,6 +4,7 @@ import {
   type IncomingGroupMentionEvent
 } from './whatsappService.ts';
 import { callGeminiWithFallback, getGeminiApiKey } from './geminiClient.ts';
+import { mentionsNonMonthlyPlan } from './adminAccess.ts';
 
 const COOLDOWN_MS = 15 * 1000;
 const senderCooldowns = new Map<string, number>();
@@ -53,6 +54,10 @@ async function callGemini(params: {
 
 async function handleGroupMention(event: IncomingGroupMentionEvent): Promise<void> {
   if (!getGeminiApiKey()) return;
+  if (mentionsNonMonthlyPlan(event.text)) {
+    console.log(`[Grupo IA] 🤫 Pergunta sobre conta não mensal — permanecendo em silêncio.`);
+    return;
+  }
 
   const cooldownKey = `${event.groupJid}::${event.senderJid}`;
   const lastAt = senderCooldowns.get(cooldownKey) || 0;
