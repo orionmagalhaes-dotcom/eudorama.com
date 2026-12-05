@@ -8,6 +8,7 @@ import {
 } from './whatsappService.ts';
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
+import { recordGeminiUsage, type GeminiFeatureKey } from './usageTracker.ts';
 
 const SUPABASE_URL =
   process.env.SUPABASE_URL ||
@@ -180,7 +181,7 @@ async function getActiveServicesAndCredentialsForClient(client: any): Promise<
   return result;
 }
 
-async function callGeminiJson(parts: any[]): Promise<any | null> {
+async function callGeminiJson(parts: any[], feature: GeminiFeatureKey): Promise<any | null> {
   const apiKey = getGeminiApiKey();
   if (!apiKey) return null;
 
@@ -198,8 +199,14 @@ async function callGeminiJson(parts: any[]): Promise<any | null> {
     })
   });
 
-  if (!res.ok) return null;
   const data: any = await res.json().catch(() => ({}));
+  recordGeminiUsage({
+    feature,
+    promptTokens: data?.usageMetadata?.promptTokenCount,
+    candidatesTokens: data?.usageMetadata?.candidatesTokenCount,
+    is429: res.status === 429
+  });
+  if (!res.ok) return null;
   const rawText = (data?.candidates?.[0]?.content?.parts || []).map((p: any) => p?.text || '').join('').trim();
   if (!rawText) return null;
   try {
@@ -253,7 +260,7 @@ Responda APENAS JSON válido neste formato:
         data: event.imageBase64
       }
     }
-  ]);
+  ], 'privado_tv');
 
   if (!parsed?.isTvCodeScreen || !parsed?.app || !parsed?.tvCode) return false;
 
@@ -362,7 +369,7 @@ async function handleCredentialRequestFlow(event: IncomingWhatsAppMessageEvent, 
 A cliente está pedindo o e-mail e/ou a senha (login/acesso) da conta dela?
 Responda APENAS JSON válido: {"wantsCredentials": boolean}`;
 
-  const parsed = await callGeminiJson([{ text: prompt }]);
+  const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais');
   if (!parsed?.wantsCredentials) return false;
 
   const creds = await getActiveServicesAndCredentialsForClient(client);
