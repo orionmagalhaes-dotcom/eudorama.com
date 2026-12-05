@@ -410,7 +410,19 @@ function buildFriendlyThankYou(client: any, renewedItems: RenewedSubWithCred[], 
     return `✅ *${item.serviceName}* — novo vencimento: *${formatExpiryShort(item.expiryDate)}*${credInfo}`;
   });
 
-  return `Pagamento de *${amountFmt}* confirmado com sucesso, ${firstName}! 🎉💜\n\nSua conta já foi atualizada automaticamente e aqui estão seus dados de acesso:\n\n${lines.join('\n\n')}\n\nMuito obrigado pela confiança e preferência de sempre! Qualquer coisa é só me chamar por aqui. Bom dorama! 🌸🍿✨`;
+  const ownedKeys = new Set<string>([
+    ...parseClientSubscriptions(client).map((s) => s.canonicalKey),
+    ...renewedItems.map((r) => r.canonicalKey)
+  ]);
+  const missingApps = ALL_STANDARD_APPS.filter((a) => !ownedKeys.has(a.canonicalKey));
+  const subtleUpsell =
+    missingApps.length > 0
+      ? `\n\n✨ _Caso algum dia tenha interesse em conhecer outros apps que ainda não estão na sua conta (sem compromisso):_\n${missingApps
+          .map((a) => `• ${a.serviceName} — R$ ${getServicePrice(a.serviceName, 1).toFixed(2).replace('.', ',')}/mês`)
+          .join('\n')}`
+      : '';
+
+  return `Pagamento de *${amountFmt}* confirmado com sucesso, ${firstName}! 🎉💜\n\nSua conta já foi atualizada automaticamente e aqui estão seus dados de acesso:\n\n${lines.join('\n\n')}\n\nMuito obrigado pela confiança e preferência de sempre! Qualquer coisa é só me chamar por aqui. Bom dorama! 🌸🍿✨${subtleUpsell}`;
 }
 
 function isPromotionalPayment(client: any, renewedItems: RenewedSubWithCred[], amount: number): boolean {
