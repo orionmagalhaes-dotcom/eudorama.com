@@ -188,6 +188,7 @@ export async function notifyAdminPaymentSplit(params: {
   amount: number;
   isNewClient: boolean;
   isPromotional: boolean;
+  recipientName?: string | null;
   items: Array<{ serviceName: string; canonicalKey: string; expectedPrice: number }>;
 }) {
   try {
@@ -195,7 +196,14 @@ export async function notifyAdminPaymentSplit(params: {
     const myPhone = String(status.userPhone || '').replace(/\D/g, '');
     if (status.state !== 'connected' || !myPhone) return;
 
-    const { clientName, phoneNumber, amount, isNewClient, isPromotional, items } = params;
+    const { clientName, phoneNumber, amount, isNewClient, isPromotional, recipientName, items } = params;
+    const recipientLabel = recipientName
+      ? /iohanna/i.test(recipientName)
+        ? 'Iohanna Brena'
+        : /orion/i.test(recipientName)
+          ? 'Orion Saimon'
+          : recipientName
+      : 'Não identificado no comprovante';
     const totalExpected = items.reduce((acc, i) => acc + (i.expectedPrice || getServicePrice(i.serviceName, 1)), 0);
 
     let orionTotal = 0;
@@ -218,6 +226,7 @@ export async function notifyAdminPaymentSplit(params: {
       `💰 *Pagamento Confirmado!* (${isNewClient ? 'Cliente Novo' : 'Renovação'})`,
       `👤 *Cliente:* ${clientName || 'Sem nome'} (${phoneNumber})`,
       `💵 *Valor pago:* *${fmtBrl(amount)}*`,
+      `🏦 *Recebido por:* *${recipientLabel}*`,
       `🏷️ *Regra:* ${isPromotional ? 'Promocional (70% Orion / 30% Iohanna)' : 'Padrão por app'}`,
       ``,
       ...itemLines,
