@@ -1,17 +1,26 @@
 import { getPhoneDigitsVariants } from './whatsappService.ts';
 
 const EXTRA_AUTHORIZED_ADMIN_PHONES = ['558586294793'];
+const STUDY_AI_PHONES = ['558894850344'];
 
-export function isAuthorizedAdminPhone(phoneDigits: string): boolean {
+function matchesAnyPhone(phoneDigits: string, list: string[]): boolean {
   const digits = String(phoneDigits || '').replace(/\D/g, '');
   if (!digits) return false;
   const incomingVariants = new Set(getPhoneDigitsVariants(digits));
-  for (const adminPhone of EXTRA_AUTHORIZED_ADMIN_PHONES) {
-    if (getPhoneDigitsVariants(adminPhone).some((v) => incomingVariants.has(v))) {
+  for (const target of list) {
+    if (getPhoneDigitsVariants(target).some((v) => incomingVariants.has(v))) {
       return true;
     }
   }
   return false;
+}
+
+export function isAuthorizedAdminPhone(phoneDigits: string): boolean {
+  return matchesAnyPhone(phoneDigits, EXTRA_AUTHORIZED_ADMIN_PHONES);
+}
+
+export function isStudyAiPhone(phoneDigits: string): boolean {
+  return matchesAnyPhone(phoneDigits, STUDY_AI_PHONES);
 }
 
 export function mentionsNonMonthlyPlan(text?: string | null): boolean {

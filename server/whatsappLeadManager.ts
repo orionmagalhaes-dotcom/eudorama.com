@@ -1,5 +1,5 @@
 import { getServerSupabase } from './supabaseServer.ts';
-import { isAuthorizedAdminPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
+import { isAuthorizedAdminPhone, isStudyAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import path from 'path';
 import fs from 'fs';
 import {
@@ -184,7 +184,7 @@ export function markLeadAsConverted(phoneDigits: string, jid: string) {
 }
 
 async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent): Promise<void> {
-  if (!event.fromMe && isAuthorizedAdminPhone(event.phoneDigits)) return;
+  if (!event.fromMe && (isAuthorizedAdminPhone(event.phoneDigits) || isStudyAiPhone(event.phoneDigits))) return;
   loadLeadsFromFile();
   const clientVariants = await getAllClientPhoneVariants();
   const knownClient = isKnownClientPhone(event.phoneDigits, clientVariants);
