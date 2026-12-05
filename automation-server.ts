@@ -52,6 +52,7 @@ import {
 import { initWhatsAppGroupAi } from './server/whatsappGroupAi.ts';
 import { initWhatsAppPrivateAi } from './server/whatsappPrivateAi.ts';
 import { initWhatsAppPaymentAi } from './server/whatsappPaymentAi.ts';
+import { initWhatsAppAdminSelfAi } from './server/whatsappAdminSelfAi.ts';
 import { getSystemAndAiUsageSnapshot } from './server/usageTracker.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -644,6 +645,7 @@ server.listen(PORT, '0.0.0.0', () => {
   initWhatsAppGroupAi();
   initWhatsAppPrivateAi();
   initWhatsAppPaymentAi();
+  initWhatsAppAdminSelfAi();
   void connectWhatsApp();
 
   // Inicia o agendador de cobranças e a verificação diária de leads (1x por dia após 15h Brasília)

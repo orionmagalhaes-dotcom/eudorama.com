@@ -328,7 +328,7 @@ export async function replyToGroupMessage(
   groupJid: string,
   text: string,
   quotedMessage?: proto.IWebMessageInfo
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; error?: string; messageId?: string }> {
   if (!sock || currentStatus !== 'connected') {
     return { success: false, error: 'WhatsApp não conectado.' };
   }
@@ -339,7 +339,7 @@ export async function replyToGroupMessage(
       quotedMessage ? { quoted: quotedMessage } : undefined
     );
     storeSentMessage(sent?.key?.id, sent?.message);
-    return { success: true };
+    return { success: true, messageId: sent?.key?.id || undefined };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Falha ao responder no grupo.' };
   }
