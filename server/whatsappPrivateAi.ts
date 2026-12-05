@@ -8,7 +8,8 @@ import {
 } from './whatsappService.ts';
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
-import { recordGeminiUsage, type GeminiFeatureKey } from './usageTracker.ts';
+import { callGeminiWithFallback } from './geminiClient.ts';
+import { type GeminiFeatureKey } from './usageTracker.ts';
 
 const SUPABASE_URL =
   process.env.SUPABASE_URL ||
@@ -20,7 +21,6 @@ const SUPABASE_ANON_KEY =
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1oaW9ybXpwY3Rmb3lqYnJteGZ6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjU4NTkwNjUsImV4cCI6MjA4MTQzNTA2NX0.y5rfFm0XHsieEZ2fCDH6tq5sZI7mqo8V_tYbbkKWroQ';
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-const GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 const TV_URL_BY_MODEL: Record<VikiTvModel, string> = {
   samsung: 'https://www.viki.com/samsungtv',
@@ -193,44 +193,14 @@ async function getActiveServicesAndCredentialsForClient(client: any): Promise<
 }
 
 async function callGeminiJson(parts: any[], feature: GeminiFeatureKey): Promise<any | null> {
-  const apiKey = getGeminiApiKey();
-  if (!apiKey) return null;
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts }],
-      generationConfig: {
-        temperature: 0.1,
-        maxOutputTokens: 300,
-        responseMimeType: 'application/json'
-      }
-    })
-  });
-
-  const data: any = await res.json().catch(() => ({}));
-  recordGeminiUsage({
+  const res = await callGeminiWithFallback({
     feature,
-    promptTokens: data?.usageMetadata?.promptTokenCount,
-    candidatesTokens: data?.usageMetadata?.candidatesTokenCount,
-    is429: res.status === 429
+    parts,
+    temperature: 0.1,
+    maxOutputTokens: 300,
+    jsonMode: true
   });
-  if (!res.ok) return null;
-  const rawText = (data?.candidates?.[0]?.content?.parts || []).map((p: any) => p?.text || '').join('').trim();
-  if (!rawText) return null;
-  try {
-    return JSON.parse(rawText);
-  } catch {
-    const match = rawText.match(/\{[\s\S]*\}/);
-    if (!match) return null;
-    try {
-      return JSON.parse(match[0]);
-    } catch {
-      return null;
-    }
-  }
+  return res.ok ? res.json ?? null : null;
 }
 
 async function replyPrivate(event: IncomingWhatsAppMessageEvent, text: string) {
