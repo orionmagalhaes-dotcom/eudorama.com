@@ -84,7 +84,7 @@ let leadsLoaded = false;
 let leadCycleRunning = false;
 
 let cachedClientPhoneSet: { variants: Set<string>; fetchedAt: number } | null = null;
-const CLIENT_PHONE_CACHE_MS = 60 * 1000;
+const CLIENT_PHONE_CACHE_MS = 10 * 1000;
 
 function loadLeadsFromFile() {
   if (leadsLoaded) return;
@@ -180,6 +180,17 @@ function findLeadByEvent(phoneDigits: string, jid: string): WhatsAppLeadRecord |
   return null;
 }
 
+export function markLeadAsConverted(phoneDigits: string, jid: string) {
+  loadLeadsFromFile();
+  const existing = findLeadByEvent(phoneDigits, jid);
+  if (existing && existing.stage !== 'converted') {
+    existing.stage = 'converted';
+    existing.updatedAt = new Date().toISOString();
+    leadsMap.set(existing.id, existing);
+    saveLeadsToFile();
+  }
+}
+
 async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent): Promise<void> {
   loadLeadsFromFile();
   const clientVariants = await getAllClientPhoneVariants();
@@ -213,8 +224,8 @@ async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent):
   }
 
   // Incoming message (!fromMe) from a number NOT in active or deleted clients
-  if (!existingLead) {
-    const leadId = normalizeLeadPhone(event.phoneDigits, event.jid);
+  if (!existingLead || existingLead.stage === 'converted' || existingLead.stage === 'chat_deleted') {
+    const leadId = existingLead?.id || normalizeLeadPhone(event.phoneDigits, event.jid);
     const record: WhatsAppLeadRecord = {
       id: leadId,
       phoneNumber: event.phoneDigits || leadId,

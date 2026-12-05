@@ -11,6 +11,7 @@ import {
 } from './whatsappService.ts';
 import { getServicePrice } from '../services/pricingConfig.ts';
 import { recordGeminiUsage } from './usageTracker.ts';
+import { markLeadAsConverted } from './whatsappLeadManager.ts';
 
 const SUPABASE_URL =
   process.env.SUPABASE_URL ||
@@ -395,6 +396,7 @@ async function renewClientSubscriptions(
 
   // Aplicar etiquetas de pagamento (ex.: 'Pago viki', 'Pago IQIYI', 'Pago Kocowa', etc.)
   const targetJid = jid || `${client.phone_number}@s.whatsapp.net`;
+  markLeadAsConverted(String(client.phone_number || '').replace(/\D/g, ''), targetJid);
   for (const item of renewedItems) {
     const labelName = PAID_LABEL_BY_APP[item.canonicalKey] || `Pago ${item.serviceName}`;
     await applyChatLabelByName(targetJid, labelName);
