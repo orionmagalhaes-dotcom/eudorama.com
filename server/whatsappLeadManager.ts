@@ -404,3 +404,34 @@ export async function getLeadsNotPurchasedList(): Promise<
 
   return list.sort((a, b) => new Date(b.lastIncomingAt).getTime() - new Date(a.lastIncomingAt).getTime());
 }
+
+/**
+ * Remove um lead do registro (persistido em artifacts/whatsapp-leads.json na máquina do motor).
+ * Aceita o id, o jid ou o número (com ou sem máscara). Retorna true se removeu algo.
+ */
+export function deleteLeadById(leadId: string): boolean {
+  loadLeadsFromFile();
+  const rawId = String(leadId || '').trim();
+  if (!rawId) return false;
+
+  let target = leadsMap.get(rawId) || null;
+  if (!target) {
+    const digits = rawId.replace(/\D/g, '');
+    for (const lead of leadsMap.values()) {
+      if (
+        lead.id === rawId ||
+        lead.jid === rawId ||
+        lead.phoneNumber === rawId ||
+        (digits.length > 0 && lead.phoneNumber.replace(/\D/g, '') === digits)
+      ) {
+        target = lead;
+        break;
+      }
+    }
+  }
+
+  if (!target) return false;
+  leadsMap.delete(target.id);
+  saveLeadsToFile();
+  return true;
+}
