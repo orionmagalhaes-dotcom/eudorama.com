@@ -746,8 +746,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             allClients.forEach(client => {
                 const subs = normalizeSubscriptions(client.subscriptions, client.duration_months);
 
-                // LOGIC 1: RESTORE TRASHED CLIENTS WITH ACTIVE SUBS
+                // LOGIC 1: RESTORE TRASHED CLIENTS WITH ACTIVE SUBS (apenas se NÃO foi exclusão manual)
                 if (client.deleted) {
+                    if (client.game_progress?._manual_deleted) {
+                        return; // Cliente movido manualmente para a lixeira não deve ser auto-restaurado
+                    }
                     const hasActiveSub = subs.some(s => {
                         const parts = s.split('|');
                         const startDate = parts[1] || client.purchase_date;
@@ -2416,7 +2419,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         setLoading(true);
         const nextProgress = {
             ...(client.game_progress || {}),
-            _deleted_at: client.game_progress?._deleted_at || new Date().toISOString()
+            _deleted_at: client.game_progress?._deleted_at || new Date().toISOString(),
+            _manual_deleted: true
         };
         const { success, msg } = await saveClientToDB({ ...client, deleted: true, game_progress: nextProgress });
         if (success) {
@@ -2429,7 +2433,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
 
     const handleRestoreClient = async (client: ClientDBRow) => {
         setLoading(true);
-        const { success, msg } = await saveClientToDB({ ...client, deleted: false });
+        const nextProgress = { ...(client.game_progress || {}) };
+        delete (nextProgress as any)._manual_deleted;
+        delete (nextProgress as any)._deleted_at;
+        const { success, msg } = await saveClientToDB({ ...client, deleted: false, game_progress: nextProgress });
         if (success) {
             loadData();
         } else {
