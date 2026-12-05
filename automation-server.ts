@@ -46,7 +46,8 @@ import {
 import {
   initWhatsAppLeadListener,
   runLeadAutomationCycle,
-  getLeadsNotPurchasedList
+  getLeadsNotPurchasedList,
+  deleteLeadById
 } from './server/whatsappLeadManager.ts';
 import { initWhatsAppGroupAi } from './server/whatsappGroupAi.ts';
 import { initWhatsAppPrivateAi } from './server/whatsappPrivateAi.ts';
@@ -525,6 +526,25 @@ const server = createServer(async (req, res) => {
       sendJson(res, 200, { success: true, ...result });
     } catch (e: any) {
       sendJson(res, 500, { success: false, message: e?.message || 'Erro ao executar ciclo de leads' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/leads/delete') {
+    try {
+      const data = await readJsonBody(req);
+      const id = String(data.id || '').trim();
+      if (!id) {
+        sendJson(res, 400, { success: false, message: 'id do lead é obrigatório' });
+        return;
+      }
+      const removed = deleteLeadById(id);
+      sendJson(res, removed ? 200 : 404, {
+        success: removed,
+        message: removed ? 'Lead excluído' : 'Lead não encontrado'
+      });
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao excluir lead' });
     }
     return;
   }

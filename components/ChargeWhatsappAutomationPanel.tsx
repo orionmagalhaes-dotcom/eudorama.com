@@ -28,7 +28,8 @@ import {
   Heart,
   Gift,
   Bell,
-  AlertTriangle
+  AlertTriangle,
+  Trash2
 } from 'lucide-react';
 
 export type ChargePanelProps = {
@@ -382,6 +383,30 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
       alert('Erro ao executar ciclo de leads: ' + e?.message);
     } finally {
       setLeadsLoading(false);
+    }
+  };
+
+  const [deletingLeadId, setDeletingLeadId] = useState<string | null>(null);
+
+  const handleDeleteLead = async (lead: { id: string; name: string; phoneNumber: string }) => {
+    if (!confirm(`Excluir o lead ${lead.name || ''} (+${lead.phoneNumber})?\n\nEle será removido do registro na EC2.`)) return;
+    setDeletingLeadId(lead.id);
+    try {
+      const res = await fetch(getApiUrl('/api/whatsapp/leads/delete'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: lead.id })
+      });
+      const data: any = await res.json().catch(() => ({}));
+      if (data?.success) {
+        setLeadsList((prev) => prev.filter((l) => l.id !== lead.id));
+      } else {
+        alert('Não foi possível excluir: ' + (data?.message || 'lead não encontrado'));
+      }
+    } catch (e: any) {
+      alert('Erro ao excluir lead: ' + e?.message);
+    } finally {
+      setDeletingLeadId(null);
     }
   };
   const [reactivationLoading, setReactivationLoading] = useState(false);
@@ -1910,16 +1935,27 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                           </div>
                         </div>
 
-                        {/^\d{10,15}$/.test(lead.phoneNumber) && (
-                          <a
-                            href={`https://wa.me/${lead.phoneNumber}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-black uppercase flex items-center gap-1.5 self-start sm:self-center shrink-0"
+                        <div className="flex items-center gap-2 self-start sm:self-center shrink-0">
+                          {/^\d{10,15}$/.test(lead.phoneNumber) && (
+                            <a
+                              href={`https://wa.me/${lead.phoneNumber}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-black uppercase flex items-center gap-1.5"
+                            >
+                              <ExternalLink size={13} /> Abrir WhatsApp
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteLead(lead)}
+                            disabled={deletingLeadId === lead.id}
+                            title="Excluir lead do registro"
+                            className="px-3 py-2 rounded-xl bg-red-50 hover:bg-red-100 disabled:opacity-50 text-red-700 text-xs font-black uppercase flex items-center gap-1.5"
                           >
-                            <ExternalLink size={13} /> Abrir WhatsApp
-                          </a>
-                        )}
+                            <Trash2 size={13} /> {deletingLeadId === lead.id ? 'Excluindo...' : 'Excluir'}
+                          </button>
+                        </div>
                       </div>
                     );
                   })
