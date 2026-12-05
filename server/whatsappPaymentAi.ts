@@ -33,6 +33,13 @@ const PAID_LABEL_BY_APP: Record<string, string> = {
 
 const TIER_16_18_APPS = new Set(['kocowa', 'wetv', 'youku', 'dramabox']);
 
+const CATALOG_16_18_OPTIONS: Array<{ serviceName: string; canonicalKey: string }> = [
+  { serviceName: 'WeTV', canonicalKey: 'wetv' },
+  { serviceName: 'Kocowa+', canonicalKey: 'kocowa' },
+  { serviceName: 'DramaBox', canonicalKey: 'dramabox' },
+  { serviceName: 'Youku', canonicalKey: 'youku' }
+];
+
 type ClientSubItem = {
   index: number;
   serviceName: string;
@@ -42,6 +49,7 @@ type ClientSubItem = {
   expiryDate: Date;
   daysRemaining: number;
   expectedPrice: number;
+  isNewAddition?: boolean;
 };
 
 type PendingPaymentSelection = {
@@ -52,6 +60,11 @@ type PendingPaymentSelection = {
   receiptMessageId?: string;
   options: ClientSubItem[];
   createdAtMs: number;
+};
+
+type RenewedSubWithCred = ClientSubItem & {
+  email?: string;
+  password?: string;
 };
 
 const pendingPaymentSelections = new Map<string, PendingPaymentSelection>();
@@ -113,7 +126,7 @@ async function findClientByPhone(phoneDigits: string): Promise<any | null> {
   const variants = new Set(getPhoneDigitsVariants(phoneDigits));
   const { data, error } = await supabase
     .from('clients')
-    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,game_progress')
+    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,game_progress,manual_credentials')
     .order('deleted', { ascending: true });
   if (error || !Array.isArray(data)) return null;
 
@@ -124,6 +137,19 @@ async function findClientByPhone(phoneDigits: string): Promise<any | null> {
       return getPhoneDigitsVariants(p).some((v) => variants.has(v));
     }) || null
   );
+}
+
+function getAssignedCredId(manualCreds: Record<string, string> | null | undefined, serviceName: string): string | null {
+  if (!manualCreds || typeof manualCreds !== 'object' || !serviceName) return null;
+  const clean = serviceName.split('|')[0].trim();
+  const canonical = getCanonicalServiceKey(clean);
+  if (manualCreds[clean]) return manualCreds[clean];
+  if (manualCreds[canonical]) return manualCreds[canonical];
+  for (const [key, credId] of Object.entries(manualCreds)) {
+    if (!credId) continue;
+    if (key.toLowerCase() === clean.toLowerCase() || getCanonicalServiceKey(key) === canonical) return credId;
+  }
+  return null;
 }
 
 function parseClientSubscriptions(client: any): ClientSubItem[] {
@@ -204,31 +230,85 @@ async function renewClientSubscriptions(
   itemsToRenew: ClientSubItem[],
   receiptMessageId?: string,
   jid?: string
-): Promise<ClientSubItem[]> {
+): Promise<RenewedSubWithCred[]> {
   const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
   const progress = { ...(client.game_progress || {}) };
   const entries = progress._charge_whatsapp_entries && typeof progress._charge_whatsapp_entries === 'object'
     ? { ...progress._charge_whatsapp_entries }
     : {};
+  const nextManual: Record<string, string> = { ...(client.manual_credentials || {}) };
+
+  const { data: credsData } = await supabase
+    .from('credentials')
+    .select('id,service,email,password,published_at,is_visible')
+    .eq('is_visible', true);
+  const allCreds = (credsData || []).filter((c: any) => !String(c.email || '').toLowerCase().includes('demo'));
+
+  const { data: allClientsData } = await supabase
+    .from('clients')
+    .select('id,deleted,manual_credentials,subscriptions,duration_months')
+    .eq('deleted', false);
+  const activeClients = Array.isArray(allClientsData) ? allClientsData : [];
 
   const now = new Date();
-  const renewedItems: ClientSubItem[] = [];
+  const renewedItems: RenewedSubWithCred[] = [];
 
   for (const item of itemsToRenew) {
-    if (!subs[item.index]) continue;
-    const parts = subs[item.index].split('|');
-    const serviceName = parts[0];
-    const months = parseInt(parts[3] || '1') || 1;
-    const currentExpiry = calculateExpiry(parts[1], months);
-    const daysSinceExpiry = -getDaysRemaining(currentExpiry);
+    let serviceName = item.serviceName;
+    let months = item.duration || 1;
+    let newExpiry: Date;
 
-    // Se venceu há mais de 15 dias, renova a partir de hoje; caso contrário, mantém o ciclo somando 30 dias
-    const nextStart = daysSinceExpiry > 15 ? now : currentExpiry;
-    const nextIso = nextStart.toISOString();
-    subs[item.index] = `${serviceName}|${nextIso}|0|${months}||${nextIso}`;
+    if (item.isNewAddition || item.index < 0 || !subs[item.index]) {
+      const nowIso = now.toISOString();
+      subs.push(`${serviceName}|${nowIso}|0|${months}||${nowIso}`);
+      newExpiry = calculateExpiry(nowIso, months);
+    } else {
+      const parts = subs[item.index].split('|');
+      serviceName = parts[0];
+      months = parseInt(parts[3] || '1') || 1;
+      const currentExpiry = calculateExpiry(parts[1], months);
+      const daysSinceExpiry = -getDaysRemaining(currentExpiry);
 
-    const newExpiry = calculateExpiry(nextIso, months);
-    renewedItems.push({ ...item, expiryDate: newExpiry });
+      // Se venceu há mais de 15 dias, renova a partir de hoje; caso contrário, mantém o ciclo somando 30 dias
+      const nextStart = daysSinceExpiry > 15 ? now : currentExpiry;
+      const nextIso = nextStart.toISOString();
+      subs[item.index] = `${serviceName}|${nextIso}|0|${months}||${nextIso}`;
+      newExpiry = calculateExpiry(nextIso, months);
+    }
+
+    // Resolve ou atribui a credencial com menos clientes ativos
+    const serviceCreds = allCreds.filter((c: any) => getCanonicalServiceKey(c.service) === item.canonicalKey);
+    const existingCredId = getAssignedCredId(nextManual, serviceName);
+    let chosenCred = existingCredId ? serviceCreds.find((c: any) => c.id === existingCredId) : null;
+
+    if (!chosenCred && serviceCreds.length > 0) {
+      const counts = new Map<string, number>();
+      serviceCreds.forEach((c: any) => counts.set(c.id, 0));
+      for (const cRow of activeClients) {
+        const cid = getAssignedCredId(cRow.manual_credentials, serviceName);
+        if (cid && counts.has(cid)) {
+          counts.set(cid, (counts.get(cid) || 0) + 1);
+        }
+      }
+      let minCount = Infinity;
+      serviceCreds.forEach((c: any) => {
+        const cnt = counts.get(c.id) || 0;
+        if (cnt < minCount) minCount = cnt;
+      });
+      const leastCreds = serviceCreds.filter((c: any) => (counts.get(c.id) || 0) === minCount);
+      chosenCred = leastCreds[Math.floor(Math.random() * leastCreds.length)];
+      if (chosenCred) {
+        nextManual[item.canonicalKey] = chosenCred.id;
+        nextManual[serviceName] = chosenCred.id;
+      }
+    }
+
+    renewedItems.push({
+      ...item,
+      expiryDate: newExpiry,
+      email: chosenCred?.email,
+      password: chosenCred?.password
+    });
 
     delete entries[item.canonicalKey];
     delete entries[serviceName.toLowerCase()];
@@ -241,6 +321,7 @@ async function renewClientSubscriptions(
     .update({
       subscriptions: subs,
       deleted: false,
+      manual_credentials: nextManual,
       game_progress: progress
     })
     .eq('id', client.id);
@@ -262,14 +343,18 @@ async function renewClientSubscriptions(
   return renewedItems;
 }
 
-function buildFriendlyThankYou(client: any, renewedItems: ClientSubItem[], amount: number): string {
+function buildFriendlyThankYou(client: any, renewedItems: RenewedSubWithCred[], amount: number): string {
   const firstName = String(client.client_name || 'Dorameira').trim().split(' ')[0];
   const amountFmt = `R$ ${amount.toFixed(2).replace('.', ',')}`;
-  const lines = renewedItems.map(
-    (item) => `✅ *${item.serviceName}* — novo vencimento: *${formatExpiryShort(item.expiryDate)}*`
-  );
+  const lines = renewedItems.map((item) => {
+    const credInfo =
+      item.email && item.password
+        ? `\n   📧 Login: \`${item.email}\`\n   🔑 Senha: \`${item.password}\``
+        : '';
+    return `✅ *${item.serviceName}* — novo vencimento: *${formatExpiryShort(item.expiryDate)}*${credInfo}`;
+  });
 
-  return `Pagamento de *${amountFmt}* confirmado com sucesso, ${firstName}! 🎉💜\n\nSua conta já foi atualizada automaticamente:\n${lines.join('\n')}\n\nMuito obrigado pela confiança e preferência de sempre! Qualquer coisa é só me chamar por aqui. Bom dorama! 🌸🍿✨`;
+  return `Pagamento de *${amountFmt}* confirmado com sucesso, ${firstName}! 🎉💜\n\nSua conta já foi atualizada automaticamente e aqui estão seus dados de acesso:\n\n${lines.join('\n\n')}\n\nMuito obrigado pela confiança e preferência de sempre! Qualquer coisa é só me chamar por aqui. Bom dorama! 🌸🍿✨`;
 }
 
 function findMatchingSubsets(items: ClientSubItem[], targetAmount: number, tolerance = 2.0): ClientSubItem[][] {
@@ -384,35 +469,36 @@ Responda APENAS JSON válido:
   const amount = Number(parsed.amount);
   const receiptMessageId = event.rawMessage?.key?.id || undefined;
   const subs = parseClientSubscriptions(client);
+  const now = new Date();
 
-  if (subs.length === 0) {
-    await replyPrivate(
-      event,
-      `Recebi seu comprovante de R$ ${amount.toFixed(2).replace('.', ',')}, mas não encontrei assinaturas vinculadas ao seu cadastro. Vou verificar e já te respondo! 💜`
-    );
-    return true;
-  }
+  const makeNewSubItem = (serviceName: string, canonicalKey: string, expectedPrice: number): ClientSubItem => ({
+    index: -1,
+    serviceName,
+    canonicalKey,
+    startDate: now.toISOString(),
+    duration: 1,
+    expiryDate: calculateExpiry(now.toISOString(), 1),
+    daysRemaining: 30,
+    expectedPrice,
+    isNewAddition: true
+  });
 
   // Regra 1: R$ 24,00 a R$ 26,00 -> Viki Pass
   if (amount >= 24 && amount <= 26) {
-    const vikiSub = subs.find((s) => s.canonicalKey === 'viki');
-    if (vikiSub) {
-      const renewed = await renewClientSubscriptions(client, [vikiSub], receiptMessageId, event.jid);
-      await replyPrivate(event, buildFriendlyThankYou(client, renewed, amount));
-      console.log(`[Pagamento IA] ✅ Viki renovado (R$ ${amount}) para ${client.client_name}.`);
-      return true;
-    }
+    const vikiSub = subs.find((s) => s.canonicalKey === 'viki') || makeNewSubItem('Viki Pass', 'viki', 24.9);
+    const renewed = await renewClientSubscriptions(client, [vikiSub], receiptMessageId, event.jid);
+    await replyPrivate(event, buildFriendlyThankYou(client, renewed, amount));
+    console.log(`[Pagamento IA] ✅ Viki renovado/adicionado (R$ ${amount}) para ${client.client_name}.`);
+    return true;
   }
 
   // Regra 2: R$ 19,00 a R$ 21,00 -> iQIYI
   if (amount >= 19 && amount <= 21) {
-    const iqiyiSub = subs.find((s) => s.canonicalKey === 'iqiyi');
-    if (iqiyiSub) {
-      const renewed = await renewClientSubscriptions(client, [iqiyiSub], receiptMessageId, event.jid);
-      await replyPrivate(event, buildFriendlyThankYou(client, renewed, amount));
-      console.log(`[Pagamento IA] ✅ iQIYI renovado (R$ ${amount}) para ${client.client_name}.`);
-      return true;
-    }
+    const iqiyiSub = subs.find((s) => s.canonicalKey === 'iqiyi') || makeNewSubItem('IQIYI', 'iqiyi', 19.9);
+    const renewed = await renewClientSubscriptions(client, [iqiyiSub], receiptMessageId, event.jid);
+    await replyPrivate(event, buildFriendlyThankYou(client, renewed, amount));
+    console.log(`[Pagamento IA] ✅ iQIYI renovado/adicionado (R$ ${amount}) para ${client.client_name}.`);
+    return true;
   }
 
   // Regra 3: R$ 16,00 a R$ 18,00 -> Apps desse valor (Kocowa, WeTV, Youku, DramaBox)
@@ -428,39 +514,44 @@ Responda APENAS JSON válido:
       return true;
     }
 
-    if (tierApps.length > 1) {
-      const dueOrClosest = tierApps.filter((a) => a.daysRemaining <= 7);
-      const candidates = dueOrClosest.length > 0 ? dueOrClosest : tierApps;
+    // Se tiver mais de 1 app nessa faixa OU se o cadastro estiver vazio (ex-cliente excluída), perguntar qual app ela deseja
+    const candidates: ClientSubItem[] =
+      tierApps.length > 1
+        ? (() => {
+            const dueOrClosest = tierApps.filter((a) => a.daysRemaining <= 7);
+            return dueOrClosest.length > 0 ? dueOrClosest : tierApps;
+          })()
+        : CATALOG_16_18_OPTIONS.map((opt) => makeNewSubItem(opt.serviceName, opt.canonicalKey, 16.9));
 
-      pendingPaymentSelections.set(event.jid, {
-        clientId: client.id,
-        jid: event.jid,
-        phoneDigits: event.phoneDigits,
-        amount,
-        receiptMessageId,
-        options: candidates,
-        createdAtMs: Date.now()
-      });
+    pendingPaymentSelections.set(event.jid, {
+      clientId: client.id,
+      jid: event.jid,
+      phoneDigits: event.phoneDigits,
+      amount,
+      receiptMessageId,
+      options: candidates,
+      createdAtMs: Date.now()
+    });
 
-      const optionsMsg = candidates
-        .map((opt, idx) => {
-          const statusTxt =
-            opt.daysRemaining < 0
-              ? `vencido há ${Math.abs(opt.daysRemaining)} dia(s)`
-              : opt.daysRemaining === 0
-                ? 'vence hoje'
-                : `vence em ${opt.daysRemaining} dia(s) (${formatExpiryShort(opt.expiryDate)})`;
-          return `*${idx + 1}* - ${opt.serviceName} (${statusTxt})`;
-        })
-        .join('\n');
+    const optionsMsg = candidates
+      .map((opt, idx) => {
+        if (opt.isNewAddition) return `*${idx + 1}* - ${opt.serviceName}`;
+        const statusTxt =
+          opt.daysRemaining < 0
+            ? `vencido há ${Math.abs(opt.daysRemaining)} dia(s)`
+            : opt.daysRemaining === 0
+              ? 'vence hoje'
+              : `vence em ${opt.daysRemaining} dia(s) (${formatExpiryShort(opt.expiryDate)})`;
+        return `*${idx + 1}* - ${opt.serviceName} (${statusTxt})`;
+      })
+      .join('\n');
 
-      await replyPrivate(
-        event,
-        `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 💜\n\nVi que você possui mais de um aplicativo nessa faixa de valor. Qual deles você gostaria de renovar?\n\n${optionsMsg}\n\nÉ só me responder o *número* ou o *nome* do aplicativo! 😊`
-      );
-      console.log(`[Pagamento IA] ❓ Perguntando app de R$ ${amount} para ${client.client_name}.`);
-      return true;
-    }
+    await replyPrivate(
+      event,
+      `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 💜\n\nQual aplicativo nessa faixa de valor você gostaria de ativar/renovar?\n\n${optionsMsg}\n\nÉ só me responder o *número* ou o *nome* do aplicativo! 😊`
+    );
+    console.log(`[Pagamento IA] ❓ Perguntando app de R$ ${amount} para ${client.client_name}.`);
+    return true;
   }
 
   // Regra 4: Valor somado de vários apps (ex: Viki + iQIYI + Kocowa) com margem de ±R$ 2,00
@@ -475,10 +566,16 @@ Responda APENAS JSON válido:
     return true;
   }
 
+  // Valor fora das regras: não renova automaticamente e aplica etiqueta "Atenção"
+  await applyChatLabelByName(event.jid, 'Atenção');
+  if (receiptMessageId) {
+    await applyMessageLabelByName(event.jid, receiptMessageId, 'Atenção');
+  }
   await replyPrivate(
     event,
-    `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 🌸 Não consegui identificar automaticamente qual assinatura corresponde a esse valor, mas já deixei separado aqui para conferirmos rapidinho! 💜`
+    `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 🌸 Como esse valor está fora do padrão automático, já encaminhei para conferência e atualização manual rapidinho. Muito obrigado! 💜`
   );
+  console.log(`[Pagamento IA] ⚠️ Valor fora da regra (R$ ${amount}) para ${client.client_name} → etiqueta "Atenção" aplicada.`);
   return true;
 }
 
