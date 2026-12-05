@@ -422,6 +422,51 @@ let connectedUserName: string | undefined = undefined;
 let lastConnectedAt: string | undefined = undefined;
 let lastDisconnectReason: string | undefined = undefined;
 let reconnectTimer: NodeJS.Timeout | null = null;
+let reconnectAttempts = 0;
+let connectingSinceMs = 0;
+let watchdogStarted = false;
+
+function scheduleReconnect(reason: string) {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  const delayMs = Math.min(60_000, 5_000 * Math.pow(2, Math.min(reconnectAttempts, 4)));
+  reconnectAttempts += 1;
+  console.log(`[WhatsApp Server] Reconectando em ${Math.round(delayMs / 1000)}s (tentativa ${reconnectAttempts}, motivo: ${reason})...`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connectWhatsApp();
+  }, delayMs);
+}
+
+function hasSavedWhatsAppCreds(): boolean {
+  try {
+    return fs.existsSync(path.join(AUTH_DIR, 'creds.json'));
+  } catch {
+    return false;
+  }
+}
+
+function startWhatsAppWatchdog() {
+  if (watchdogStarted) return;
+  watchdogStarted = true;
+  const timer = setInterval(() => {
+    try {
+      if (!hasSavedWhatsAppCreds()) return;
+      if (currentStatus === 'disconnected' && !reconnectTimer && !connectInFlight) {
+        console.log('[WhatsApp Watchdog] Conexão parada detectada. Reconectando...');
+        scheduleReconnect('watchdog');
+        return;
+      }
+      if (currentStatus === 'connecting' && connectingSinceMs && Date.now() - connectingSinceMs > 3 * 60_000) {
+        console.log('[WhatsApp Watchdog] Conexão presa em "connecting" há mais de 3 min. Reiniciando socket...');
+        connectingSinceMs = 0;
+        try {
+          sock?.end(new Error('Watchdog: conexão presa'));
+        } catch { }
+      }
+    } catch { }
+  }, 60_000);
+  timer.unref?.();
+}
 
 // Logger em nível warn para registrar eventuais erros de sessão Signal / retry nos logs do PM2
 const logger = pino({ level: 'warn' });
@@ -487,11 +532,13 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
   }
 
   connectInFlight = (async () => {
+    startWhatsAppWatchdog();
     if (!fs.existsSync(AUTH_DIR)) {
       fs.mkdirSync(AUTH_DIR, { recursive: true });
     }
 
     currentStatus = 'connecting';
+    connectingSinceMs = Date.now();
     lastDisconnectReason = undefined;
 
     try {
@@ -524,6 +571,16 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
       });
 
       sock.ev.on('creds.update', saveCreds);
+
+      // Correção do loop de desconexão a cada ~50 min ("Stream Errored (ack)" class=status)
+      const currentSock = sock;
+      currentSock.ws.on('CB:status', async (node: any) => {
+        try {
+          await (currentSock as any).sendMessageAck?.(node);
+        } catch (err: any) {
+          logger.warn({ err: err?.message }, 'falha ao confirmar stanza status');
+        }
+      });
 
       sock.ev.on('labels.edit', (label) => {
         if (!label?.id) return;
@@ -762,6 +819,8 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
         if (connection === 'open') {
           currentStatus = 'connected';
           currentQrCodeDataUrl = null;
+          reconnectAttempts = 0;
+          connectingSinceMs = 0;
           lastConnectedAt = new Date().toISOString();
           const userJid = sock?.user?.id || '';
           connectedUserPhone = userJid.split(':')[0] || userJid.split('@')[0];
@@ -784,11 +843,7 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
           console.log(`[WhatsApp Server] Desconectado. Motivo: ${lastDisconnectReason}. Reconectar? ${shouldReconnect}`);
 
           if (shouldReconnect) {
-            if (reconnectTimer) clearTimeout(reconnectTimer);
-            reconnectTimer = setTimeout(() => {
-              console.log('[WhatsApp Server] Tentando reconectar...');
-              void connectWhatsApp();
-            }, 5000);
+            scheduleReconnect(lastDisconnectReason || 'desconhecido');
           } else {
             console.log('[WhatsApp Server] Sessão desconectada permanentemente ou aparelho desvinculado.');
             try {
@@ -803,6 +858,9 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
       currentStatus = 'disconnected';
       lastDisconnectReason = err?.message || 'Falha ao iniciar Baileys';
       console.error('[WhatsApp Server] Erro ao conectar:', err);
+      if (hasSavedWhatsAppCreds()) {
+        scheduleReconnect(lastDisconnectReason || 'erro ao iniciar');
+      }
       return getWhatsAppStatus();
     } finally {
       connectInFlight = null;
