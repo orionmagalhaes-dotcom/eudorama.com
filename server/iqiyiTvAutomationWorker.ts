@@ -231,8 +231,8 @@ export const runIqiyiTvAutomationJob = async (
       await dismissCookieBanner(page);
 
       const loginLandingBtn = page
-        .getByRole('button', { name: /^(sign in|log in|iniciar sess[aã]o)$/i })
-        .or(page.getByText(/^(sign in|log in|iniciar sess[aã]o)$/i));
+        .getByRole('button', { name: /^(sign in|log in|iniciar sess[aã]o(\s+agora)?)$/i })
+        .or(page.getByText(/^(sign in|log in|iniciar sess[aã]o(\s+agora)?)$/i));
       hasLoginLanding =
         page.url().includes('brLogin') &&
         (await loginLandingBtn.count()) > 0 &&

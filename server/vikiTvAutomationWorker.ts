@@ -185,8 +185,8 @@ const openVikiEmailLoginForm = async (page: any): Promise<boolean> => {
   const loginFormAlreadyVisible = (await page.getByText(/forgot password|esqueceu a senha/i, { exact: false }).count().catch(() => 0)) > 0;
   if (loginFormAlreadyVisible) return true;
 
-  const switchToLogin = page.getByRole('button', { name: /^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i })
-    .or(page.getByText(/^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i));
+  const switchToLogin = page.getByRole('button', { name: /^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$|^entrar com (o )?e-?mail$/i })
+    .or(page.getByText(/^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$|^entrar com (o )?e-?mail$/i));
   const count = await switchToLogin.count();
   for (let index = 0; index < count; index++) {
     const element = switchToLogin.nth(index);
