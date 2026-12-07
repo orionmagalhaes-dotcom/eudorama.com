@@ -55,6 +55,11 @@ import { initWhatsAppPaymentAi } from './server/whatsappPaymentAi.ts';
 import { initWhatsAppAdminSelfAi } from './server/whatsappAdminSelfAi.ts';
 import { initWhatsAppStudyAi } from './server/whatsappStudyAi.ts';
 import { getSystemAndAiUsageSnapshot } from './server/usageTracker.ts';
+import {
+  backupArtifactsToSupabase,
+  restoreArtifactsFromSupabase,
+  startArtifactsBackupLoop
+} from './server/stateBackupSync.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const MOTOR_TOKEN = String(
@@ -142,7 +147,7 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  if (method === 'GET' && (path === '/health' || path === '/api/health')) {
+  if (method === 'GET' && (path === '/' || path === '/health' || path === '/api/health')) {
     const mem = process.memoryUsage();
     sendJson(res, 200, {
       ok: true,
@@ -640,11 +645,14 @@ server.keepAliveTimeout = 95_000;
 server.headersTimeout = 100_000;
 server.requestTimeout = 120_000;
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, '0.0.0.0', async () => {
   console.log('\nMotor de Automacao Eudorama rodando.');
   console.log(`Porta: ${PORT}`);
   console.log('Endpoints: /api/viki-tv-automation, /api/viki-password-automation e /api/whatsapp/*');
   console.log(MOTOR_TOKEN ? 'Auth: Bearer token ativo.' : 'Auth: sem token local configurado.');
+
+  // Restaura sessão WhatsApp e leads do Supabase caso o container seja efêmero (ex.: Hugging Face Spaces)
+  await restoreArtifactsFromSupabase();
 
   // Registra listeners de leads e IA (grupos + privado + comprovantes PIX) e inicia conexão WhatsApp
   initWhatsAppLeadListener();
@@ -654,6 +662,7 @@ server.listen(PORT, '0.0.0.0', () => {
   initWhatsAppAdminSelfAi();
   initWhatsAppStudyAi();
   void connectWhatsApp();
+  startArtifactsBackupLoop();
 
   // Inicia o agendador de cobranças e a verificação diária de leads (1x por dia após 15h Brasília)
   startDailyChargeScheduler();
@@ -679,9 +688,11 @@ process.on('uncaughtException', (err) => {
 });
 
 const shutdownGracefully = (signal: string) => {
-  console.log(`\n[Motor] Recebido ${signal}. Encerrando servidor HTTP com segurança...`);
-  server.close(() => {
-    process.exit(0);
+  console.log(`\n[Motor] Recebido ${signal}. Salvando estado e encerrando servidor HTTP com segurança...`);
+  void backupArtifactsToSupabase().finally(() => {
+    server.close(() => {
+      process.exit(0);
+    });
   });
   setTimeout(() => process.exit(0), 5000).unref();
 };
