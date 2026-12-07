@@ -1,0 +1,14 @@
+node_modules
+dist
+artifacts
+.git
+.env
+.env.*
+viki-worker/node_modules
+scripts/.whatsapp-verifier*
+*.bat
+*.png
+*.html
+*.csv
+*.txt
+relatorios-whatsapp
