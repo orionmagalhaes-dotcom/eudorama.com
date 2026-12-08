@@ -564,7 +564,7 @@ export const runVikiTvAutomationJob = async (
       realTvErrorText = await extractVisibleVikiTvError(page).catch(() => '');
       invalidCode = Boolean(realTvErrorText) || /Code is not valid|valid (?:Samsung|LG|Android)?\s*TV Code|código.*não é válido|código inválido/i.test(bodyAfterCode);
 
-      isTvLoginConfirmed = /tv log ?in successful|in[ií]cio de sess[aã]o na televis[aã]o bem sucedido/i.test(bodyAfterCode);
+      isTvLoginConfirmed = /tv log ?in successful|in[ií]cio de sess[aã]o na televis[aã]o bem sucedido|sua tv est[aá] vinculada|your tv is linked|tv vinculada|associei o meu dispositivo|i'?ve linked my device/i.test(bodyAfterCode);
       isCodeAcceptedAwaitingTvConfirmation = /linking to your .+ device is successful|a conex[aã]o ao seu dispositivo .+ foi bem-sucedida|correct code entered|c[oó]digo correto digitado/i.test(bodyAfterCode);
 
       // O Viki distingue o aceite do código da confirmação final na TV. Só a

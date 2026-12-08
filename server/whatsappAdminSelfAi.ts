@@ -781,36 +781,171 @@ Faça um resumo claro do que você entendeu dessa conversa e, se fizer sentido, 
   await replySelf(event, res?.replyText || `Encontrei ${transcript.length} mensagem(ns) salvas para ${formatBrazilianPhone(normalizedPhone)} (etiquetas: ${labels.join(', ') || 'nenhuma'}).`);
 }
 
+const pendingClientChoicesBySender = new Map<string, { choices: any[]; expiresAt: number }>();
+
 async function resolveSingleClientOrAsk(
   event: IncomingWhatsAppMessageEvent,
   clientName?: string | null,
-  phoneSuffix?: string | null
+  phoneSuffix?: string | null,
+  phoneNumber?: string | null
 ): Promise<any | null> {
-  if (!clientName && !phoneSuffix) {
+  const historyKey = getHistoryKeyForEvent(event);
+  const fullDigits = String(phoneNumber || '').replace(/\D/g, '');
+  if (fullDigits.length >= 8) {
+    const exact = await findClientByExactPhoneDigits(fullDigits);
+    if (exact) {
+      pendingClientChoicesBySender.delete(historyKey);
+      return exact;
+    }
+  }
+
+  const effectiveSuffix = phoneSuffix || (fullDigits.length >= 4 ? fullDigits.slice(-4) : null);
+  if (!clientName && !effectiveSuffix) {
     await replySelf(event, 'Qual é a cliente? Me informe o *nome* ou os *últimos 4 dígitos do WhatsApp* dela.');
     return null;
   }
 
-  const matches = await searchClients({ clientName, phoneSuffix });
+  const matches = await searchClients({ clientName, phoneSuffix: effectiveSuffix });
   if (matches.length === 0) {
-    const ref = [clientName, phoneSuffix ? `final ${phoneSuffix}` : ''].filter(Boolean).join(' / ');
+    const ref = [clientName, effectiveSuffix ? `final ${effectiveSuffix}` : ''].filter(Boolean).join(' / ');
     await replySelf(event, `Não encontrei nenhuma cliente no banco de dados para *${ref}*. Pode conferir o nome ou o final do número?`);
     return null;
   }
 
   if (matches.length > 1) {
+    pendingClientChoicesBySender.set(historyKey, {
+      choices: matches.slice(0, 6),
+      expiresAt: Date.now() + 10 * 60 * 1000
+    });
     const listText = matches
       .slice(0, 6)
       .map((c, idx) => `*${idx + 1}* - ${c.client_name || 'Sem nome'} (${c.phone_number})${c.deleted ? ' [Lixeira]' : ''}`)
       .join('\n');
     await replySelf(
       event,
-      `Encontrei *${matches.length}* clientes parecidas:\n\n${listText}\n\nQual delas você quer? Pode me responder com o nome completo ou o número.`
+      `Encontrei *${matches.length}* clientes parecidas:\n\n${listText}\n\nQual delas você quer? Pode me responder com o número (1, 2...) ou o telefone completo.`
     );
     return null;
   }
 
+  pendingClientChoicesBySender.delete(historyKey);
   return matches[0];
+}
+
+function parseAdminTargetDate(rawDate: string | null | undefined, rawText: string): Date | null {
+  const src = String(rawDate || rawText || '').trim();
+  const isoMatch = src.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
+  if (isoMatch) {
+    const d = new Date(`${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}T12:00:00-03:00`);
+    if (!Number.isNaN(d.getTime())) return d;
+  }
+  const brMatch = src.match(/\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](20\d{2}|\d{2}))?\b/);
+  if (brMatch) {
+    const day = parseInt(brMatch[1], 10);
+    const month = parseInt(brMatch[2], 10);
+    let year = new Date().getFullYear();
+    if (brMatch[3]) {
+      year = brMatch[3].length === 2 ? 2000 + parseInt(brMatch[3], 10) : parseInt(brMatch[3], 10);
+    }
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+  }
+  return null;
+}
+
+async function executeUpdateSubscriptionDate(
+  event: IncomingWhatsAppMessageEvent,
+  client: any,
+  params: {
+    apps: string[];
+    dateType: 'expiry' | 'purchase';
+    targetDateStr: string | null;
+    rawText: string;
+  }
+) {
+  const targetDate = parseAdminTargetDate(params.targetDateStr, params.rawText);
+  if (!targetDate) {
+    await replySelf(event, 'Qual é a data desejada? Me informe no formato dia/mês (ex: *20/12* ou *20/12/2026*).');
+    return;
+  }
+
+  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+  if (subs.length === 0) {
+    await replySelf(
+      event,
+      `A cliente *${client.client_name || client.phone_number}* não possui nenhuma assinatura ativa no momento para alterar a data.`
+    );
+    return;
+  }
+
+  const filterKeys = params.apps.length > 0 ? new Set(params.apps.map((a) => getCanonicalServiceKey(a))) : null;
+  const updatedLines: string[] = [];
+  let changed = false;
+
+  for (let i = 0; i < subs.length; i++) {
+    const parts = subs[i].split('|');
+    const canonical = getCanonicalServiceKey(parts[0]);
+    if (filterKeys && !filterKeys.has(canonical)) continue;
+
+    const serviceName = CANONICAL_TO_NAME[canonical] || parts[0];
+    const duration = Math.max(1, parseInt(parts[3] || String(client.duration_months || 1)) || 1);
+
+    const newStart = new Date(targetDate);
+    if (params.dateType === 'expiry') {
+      // Vencimento = startDate + (duration * 30 dias) => startDate = targetExpiry - (duration * 30 dias)
+      newStart.setDate(newStart.getDate() - duration * 30);
+    }
+
+    const newStartIso = newStart.toISOString();
+    const resultingExpiry = calculateExpiry(newStartIso, duration);
+    const days = getDaysRemaining(resultingExpiry);
+
+    subs[i] = `${parts[0]}|${newStartIso}|${parts[2] || '0'}|${duration}|${parts[4] || ''}|${parts[5] || newStartIso}`;
+    changed = true;
+
+    updatedLines.push(
+      `✅ *${serviceName}* (${duration} mês/es):\n   • Nova data de compra/início: *${newStart.toLocaleDateString('pt-BR')}*\n   • Novo vencimento: *${resultingExpiry.toLocaleDateString('pt-BR')}* (${days >= 0 ? `faltam ${days} dia(s)` : `vencido há ${Math.abs(days)} dia(s)`})`
+    );
+  }
+
+  if (!changed) {
+    await replySelf(
+      event,
+      `Não encontrei o aplicativo informado na conta de *${client.client_name || client.phone_number}*. Apps atuais: ${subs.map((s) => s.split('|')[0]).join(', ')}.`
+    );
+    return;
+  }
+
+  const progress = { ...(client.game_progress || {}) };
+  const hasAnyActive = subs.some((s) => {
+    const p = s.split('|');
+    return isSubscriptionActiveNow(p[1], parseInt(p[3] || String(client.duration_months || 1)) || 1, p[4]);
+  });
+  if (hasAnyActive) {
+    delete progress._manual_deleted;
+    delete progress._deleted_at;
+  }
+
+  const { error } = await supabase
+    .from('clients')
+    .update({
+      subscriptions: subs,
+      deleted: hasAnyActive ? false : client.deleted,
+      game_progress: progress
+    })
+    .eq('id', client.id);
+
+  if (error) {
+    await replySelf(event, `❌ Erro ao atualizar data no Supabase: ${error.message}`);
+    return;
+  }
+
+  await replySelf(
+    event,
+    `📅 *Data atualizada para ${client.client_name || 'Sem nome'}* (${client.phone_number}):\n\n${updatedLines.join('\n\n')}`
+  );
 }
 
 async function executeAddOrRenewApps(
@@ -2130,6 +2265,18 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
     return;
   }
 
+  // Se o admin respondeu apenas com o número da lista de desambiguação ("1", "2"...)
+  const historyKey = getHistoryKeyForEvent(event);
+  const pendingChoice = pendingClientChoicesBySender.get(historyKey);
+  let chosenFromDisambiguation: any = null;
+  if (pendingChoice && Date.now() <= pendingChoice.expiresAt && /^\s*\d{1,2}\s*$/.test(cleanText)) {
+    const idx = parseInt(cleanText.trim(), 10) - 1;
+    if (idx >= 0 && idx < pendingChoice.choices.length) {
+      chosenFromDisambiguation = pendingChoice.choices[idx];
+      pendingClientChoicesBySender.delete(historyKey);
+    }
+  }
+
   const history = getSenderHistory(event);
   const cutoff = Date.now() - 6 * 60 * 60 * 1000;
   while (history.length > 0 && history[0].ts < cutoff) {
@@ -2170,16 +2317,23 @@ ${historyText}
 ${pendingAcompContext}
 Regras e aprendizados salvos do Orion:
 ${formatLearningsBlock()}
+
+Conhecimento essencial do sistema sobre assinaturas:
+- Cada assinatura tem formato "App|startDate|...|duration|tolerance|paidAt" e vence em startDate + (duration * 30 dias).
+- Quando o admin pedir para MUDAR/ALTERAR a data de vencimento ou data de compra de um plano (ex: "mude o vencimento do Viki para 20/12", "não, quero 20/12/2026"), use "update_subscription_date" (NUNCA use "renew_app", porque "renew_app" sempre soma +30 dias!).
+- Se o admin respondeu "1", "2" ou corrigiu uma data/detalhe logo após uma ação anterior, mantenha o contexto (ação, cliente, app) do histórico recente!
+
 Última mensagem do Admin:
 "${cleanText}"
-
+${chosenFromDisambiguation ? `\nOBS: O admin selecionou da lista anterior a cliente: ${chosenFromDisambiguation.client_name || 'Sem nome'} (${chosenFromDisambiguation.phone_number}).\n` : ''}
 Escolha EXATAMENTE uma action:
 - "acompanhar_review": ler e analisar o contexto das conversas do WhatsApp Business (incluindo áudios transcritos e imagens), cruzando números, etiquetas e banco Supabase, resumir o que entendeu e mostrar quais mensagens amigáveis pretende enviar. Use tanto para a etiqueta "ACOMPANHAR" quanto para QUALQUER outra etiqueta (ex: "Novo pedido", "Atenção", "Cobrança", "Promoção", "lead-1") ou para conversas recentes sem resposta quando o admin pedir para analisar e preparar mensagens.
 - "acompanhar_send": disparar/enviar as mensagens amigáveis da lista pendente após aprovação do admin (todas, apenas alguns índices/nomes ou com texto ajustado).
 - "read_chat": ler e resumir o contexto da conversa do WhatsApp Business (texto, áudios e imagens) de UM contato/cliente específico triangulando com etiquetas e Supabase.
 - "create_client": criar/cadastrar uma nova cliente no sistema (com ou sem aplicativo junto, ex: "crie a cliente Maria 88999998888 e adicione Viki", "cadastre o numero 85988887777 com iqiyi", "crie o perfil da cliente Ana").
+- "update_subscription_date": alterar/definir a data de vencimento OU a data de compra/início de um aplicativo específico de uma cliente (ex: "mude a data de vencimento do Viki da cliente +55 51 9454-1875 para 20/12", "altere a data de compra da Maria para 10/11/2026", ou correção "Não. 20/12/2026").
 - "add_app": adicionar/ativar app(s) na conta de uma cliente que já existe.
-- "renew_app": renovar app(s) existente(s) na conta de uma cliente.
+- "renew_app": renovar app(s) existente(s) somando +30 dias (ou +durationMonths). NÃO use quando o admin informar uma data específica de vencimento/compra!
 - "remove_app": remover app(s) da conta de uma cliente.
 - "move_to_trash": mover uma cliente para a lixeira (ex: "mande a Maria para a lixeira", "coloca a cliente final 1234 na lixeira").
 - "get_credential": consultar e-mail/senha de credencial(is) vinculada(s) a UMA CLIENTE específica (ex: "qual a senha do viki da Maria?", "me passe o login da cliente final 1234").
@@ -2198,11 +2352,13 @@ Sempre que o Orion expressar qualquer preferência de estilo/tom, correção, re
 
 Responda APENAS JSON válido:
 {
-  "action": "acompanhar_review" | "acompanhar_send" | "read_chat" | "create_client" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_app_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "free_chat",
+  "action": "acompanhar_review" | "acompanhar_send" | "read_chat" | "create_client" | "update_subscription_date" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_app_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "free_chat",
   "clientName": string | null,
   "phoneNumber": string | null,
   "phoneSuffix": string | null,
   "apps": Array<"viki" | "iqiyi" | "wetv" | "kocowa" | "dramabox" | "youku">,
+  "dateType": "expiry" | "purchase" | null,
+  "targetDate": string | null,
   "credentialSelectionMode": "least_used" | "random" | null,
   "durationMonths": number | null,
   "tvModel": "samsung" | "lg" | "android" | null,
@@ -2262,6 +2418,17 @@ Responda APENAS JSON válido:
   }
 
   switch (parsed.action) {
+    case 'update_subscription_date': {
+      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
+      if (!client) return;
+      await executeUpdateSubscriptionDate(event, client, {
+        apps,
+        dateType: parsed.dateType === 'purchase' ? 'purchase' : 'expiry',
+        targetDateStr: parsed.targetDate || null,
+        rawText: cleanText
+      });
+      return;
+    }
     case 'acompanhar_review': {
       const labelToUse = parsed.targetLabel ? String(parsed.targetLabel).trim() : parsed.onlyUnanswered ? null : 'ACOMPANHAR';
       const scopeTxt = labelToUse ? `com etiqueta *${labelToUse}*` : 'recentes aguardando resposta';
@@ -2342,13 +2509,13 @@ Responda APENAS JSON válido:
       return;
     }
     case 'connect_tv': {
-      const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
+      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
       if (!client) return;
       await executeConnectTv(event, client, apps[0] || null, parsed.tvModel || null, parsed.tvCode || null);
       return;
     }
     case 'get_expiry': {
-      const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
+      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
       if (!client) return;
       await executeGetExpiry(event, client, apps, onlyMonthly);
       return;
@@ -2370,8 +2537,10 @@ Responda APENAS JSON válido:
     }
     case 'get_credential': {
       const looksLikeAppPoolRequest =
+        !chosenFromDisambiguation &&
         !clientName &&
         !phoneSuffix &&
+        !phoneNumber &&
         (apps.length > 0 || /aleat[oó]ri[oa]|qualquer|menos|livre|dispon[ií]vel/i.test(cleanText));
       if (looksLikeAppPoolRequest) {
         let targetApps = apps;
@@ -2385,13 +2554,13 @@ Responda APENAS JSON válido:
         });
         return;
       }
-      const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
+      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
       if (!client) return;
       await executeGetCredentials(event, client, apps, onlyMonthly);
       return;
     }
     case 'add_app': {
-      const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
+      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
       if (!client) return;
       if (apps.length === 0) {
         await replySelf(event, `Qual aplicativo você quer adicionar na conta de *${client.client_name || client.phone_number}*? (Viki Pass, IQIYI, WeTV, Kocowa+, DramaBox ou Youku)`);
@@ -2401,7 +2570,7 @@ Responda APENAS JSON válido:
       return;
     }
     case 'renew_app': {
-      const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
+      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
       if (!client) return;
       if (apps.length === 0) {
         await replySelf(event, `Qual aplicativo você quer renovar na conta de *${client.client_name || client.phone_number}*?`);
@@ -2411,7 +2580,7 @@ Responda APENAS JSON válido:
       return;
     }
     case 'remove_app': {
-      const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
+      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
       if (!client) return;
       if (apps.length === 0) {
         await replySelf(event, `Qual aplicativo você quer remover da conta de *${client.client_name || client.phone_number}*?`);
@@ -2421,7 +2590,7 @@ Responda APENAS JSON válido:
       return;
     }
     case 'move_to_trash': {
-      const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
+      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
       if (!client) return;
       await executeMoveToTrash(event, client);
       return;
