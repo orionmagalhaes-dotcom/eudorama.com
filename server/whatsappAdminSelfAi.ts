@@ -28,7 +28,12 @@ import {
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import { callGeminiWithFallback } from './geminiClient.ts';
-import { getAdminSpeakerName, isAuthorizedAdminPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
+import {
+  getAdminSpeakerName,
+  IOHANNA_NOTIFY_PHONE,
+  isAuthorizedAdminPhone,
+  mentionsNonMonthlyPlan
+} from './adminAccess.ts';
 import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
 import { getSystemAndAiUsageSnapshot } from './usageTracker.ts';
 import { getSchedulerLogs, getSchedulerState } from './whatsappChargeScheduler.ts';
@@ -352,6 +357,7 @@ export async function notifyAdminPaymentSplit(params: {
   isNewClient: boolean;
   isPromotional: boolean;
   recipientName?: string | null;
+  durationMonths?: number;
   items: Array<{ serviceName: string; canonicalKey: string; expectedPrice: number }>;
 }) {
   try {
@@ -359,7 +365,7 @@ export async function notifyAdminPaymentSplit(params: {
     const myPhone = String(status.userPhone || '').replace(/\D/g, '');
     if (status.state !== 'connected' || !myPhone) return;
 
-    const { clientName, phoneNumber, amount, isNewClient, isPromotional, recipientName, items } = params;
+    const { clientName, phoneNumber, amount, isNewClient, isPromotional, recipientName, durationMonths = 1, items } = params;
     const recipientLabel = recipientName
       ? /iohanna/i.test(recipientName)
         ? 'Iohanna Brena'
@@ -385,6 +391,12 @@ export async function notifyAdminPaymentSplit(params: {
       itemLines.push(`• *${item.serviceName}* (${pctLabel}): Orion ${fmtBrl(oVal)} | Iohanna ${fmtBrl(iVal)}`);
     }
 
+    const repasseLine = /iohanna/i.test(recipientName || '')
+      ? `💸 *Repasse:* Iohanna deve enviar *${fmtBrl(orionTotal)}* para Orion.`
+      : /orion/i.test(recipientName || '')
+        ? `💸 *Repasse:* Orion deve enviar *${fmtBrl(iohannaTotal)}* para Iohanna.`
+        : '';
+
     const msg = [
       `💰 *Pagamento Confirmado!* (${isNewClient ? 'Cliente Novo' : 'Renovação'})`,
       `👤 *Cliente:* ${clientName || 'Sem nome'} (${phoneNumber})`,
@@ -396,13 +408,28 @@ export async function notifyAdminPaymentSplit(params: {
       ``,
       `📊 *Resumo da Divisão:*`,
       `• *Orion:* *${fmtBrl(orionTotal)}*`,
-      `• *Iohanna:* *${fmtBrl(iohannaTotal)}*`
+      `• *Iohanna:* *${fmtBrl(iohannaTotal)}*`,
+      ...(repasseLine ? [repasseLine] : [])
     ].join('\n');
 
     registerSentSelfText(msg);
     const sendRes = await sendWhatsAppTextMessage(myPhone, msg);
     if (sendRes.messageId) {
       registerSentSelfText(msg, sendRes.messageId);
+    }
+
+    // Envia também para a Iohanna (respeitando a restrição de contas apenas mensais)
+    const isSameAsMyPhone = getPhoneDigitsVariants(myPhone).some((v) =>
+      getPhoneDigitsVariants(IOHANNA_NOTIFY_PHONE).includes(v)
+    );
+    if (durationMonths <= 1 && !isSameAsMyPhone) {
+      const iohannaRes = await sendWhatsAppTextMessage(IOHANNA_NOTIFY_PHONE, msg);
+      if (iohannaRes.messageId) {
+        registerSentSelfText(msg, iohannaRes.messageId);
+      }
+      if (!iohannaRes.success) {
+        console.warn(`[Admin Self IA] ⚠️ Falha ao notificar Iohanna (${IOHANNA_NOTIFY_PHONE}): ${iohannaRes.error || 'erro'}`);
+      }
     }
   } catch (err: any) {
     console.warn('[Admin Self IA] Falha ao notificar divisão de pagamento:', err?.message || err);
