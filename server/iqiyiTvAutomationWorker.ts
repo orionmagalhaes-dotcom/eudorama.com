@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { acquireTvSession, type TvSessionLease } from './tvSessionPool.ts';
+import { callGeminiWithFallback } from './geminiClient.ts';
 
 export type IqiyiTvAutomationExecutionStatus = 'queued' | 'running' | 'success' | 'failed';
 export type IqiyiTvAutomationStepStatus = 'pending' | 'running' | 'success' | 'failed';
@@ -135,16 +136,99 @@ const getPatchrightProxyConfig = (): { server: string; username?: string; passwo
 
 const dismissCookieBanner = async (page: any): Promise<void> => {
   try {
-    const acceptCookies = page
-      .locator('.accept-all, button:has-text("Aceitar todos os cookies"), button:has-text("Accept all")')
-      .or(page.getByText(/Aceitar todos os cookies|Accept all/i));
-    await acceptCookies.first().waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
-    if (await acceptCookies.count()) {
-      await acceptCookies.first().click({ force: true, timeout: 3000 }).catch(() => {});
-      await page.waitForTimeout(600);
+    const targets = [page, ...(typeof page.frames === 'function' ? page.frames() : [])];
+    for (const ctx of targets) {
+      try {
+        const acceptCookies = ctx
+          .locator('.accept-all, button:has-text("Aceitar todos os cookies"), button:has-text("Accept all")')
+          .or(ctx.getByText(/^\s*(Aceitar todos os cookies|Accept all( cookies)?)\s*$/i));
+        if (await acceptCookies.count()) {
+          await acceptCookies.first().click({ force: true, timeout: 2500 }).catch(() => {});
+          await page.waitForTimeout(500);
+        }
+      } catch {
+        // ignore frame error
+      }
     }
+    // Fallback direto via DOM caso o botão seja div/span
+    await page.evaluate(`(() => {
+      const els = Array.from(document.querySelectorAll('button, a, div, span'));
+      for (const el of els) {
+        const txt = String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (/^(aceitar todos os cookies|accept all( cookies)?)$/i.test(txt)) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 40 && rect.height > 20) {
+            el.click();
+            return true;
+          }
+        }
+      }
+      return false;
+    })()`).catch(() => false);
   } catch {
     // ignore
+  }
+};
+
+const tryAiVisionRecovery = async (page: any, goal: string): Promise<boolean> => {
+  try {
+    const vp = page.viewportSize?.() || { width: 390, height: 844 };
+    const buf = await page.screenshot({ type: 'jpeg', quality: 75, fullPage: false }).catch(() => null);
+    if (!buf) return false;
+    const base64 = Buffer.from(buf).toString('base64');
+
+    const prompt = `Você está ajudando uma automação Playwright a conectar uma conta IQIYI na TV (viewport ${vp.width}x${vp.height}).
+Objetivo atual: ${goal}
+
+Analise a captura de tela e identifique o próximo clique necessário (ex: fechar banner de cookies "Aceitar todos os cookies", clicar em "Iniciar sessão agora", clicar em login por palavra-passe/senha).
+Responda APENAS JSON válido:
+{
+  "action": "click_text" | "click_coords" | "none",
+  "text": string | null,
+  "x": number | null,
+  "y": number | null,
+  "reason": string
+}`;
+
+    const res = await callGeminiWithFallback({
+      feature: 'privado_credenciais',
+      parts: [
+        { text: prompt },
+        { inlineData: { mimeType: 'image/jpeg', data: base64 } }
+      ],
+      temperature: 0.1,
+      maxOutputTokens: 250,
+      jsonMode: true
+    });
+
+    const parsed = res.ok ? res.json : null;
+    if (!parsed || parsed.action === 'none') return false;
+    console.log(`[IQIYI IA] 🤖 Ação sugerida: ${parsed.action} | text="${parsed.text || ''}" | coords=(${parsed.x},${parsed.y}) | ${parsed.reason || ''}`);
+
+    if (parsed.action === 'click_text' && parsed.text) {
+      const cleanTxt = String(parsed.text).trim();
+      const targets = [page, ...(typeof page.frames === 'function' ? page.frames() : [])];
+      for (const ctx of targets) {
+        try {
+          const loc = ctx.getByText(cleanTxt, { exact: false });
+          if (await loc.count()) {
+            await loc.first().click({ force: true, timeout: 3000 });
+            await page.waitForTimeout(1000);
+            return true;
+          }
+        } catch { }
+      }
+    }
+
+    if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+      await page.mouse.click(parsed.x, parsed.y);
+      await page.waitForTimeout(1000);
+      return true;
+    }
+    return false;
+  } catch (err: any) {
+    console.warn('[IQIYI IA] Falha na recuperação por visão:', err?.message || err);
+    return false;
   }
 };
 
@@ -256,18 +340,27 @@ export const runIqiyiTvAutomationJob = async (
         try {
           await passOptionBtn.first().waitFor({ state: 'visible', timeout: 6000 });
         } catch {
-          // Caso o banner de cookies tenha bloqueado o primeiro clique, fecha cookies e clica novamente
+          // Caso o banner de cookies tenha bloqueado o primeiro clique, fecha cookies + usa IA de visão se precisar
           await dismissCookieBanner(page);
           if (await loginLandingBtn.first().isVisible().catch(() => false)) {
             await loginLandingBtn.first().click({ force: true, timeout: 5000 }).catch(() => {});
           }
-          await passOptionBtn.first().waitFor({ state: 'visible', timeout: 10000 }).catch(async () => {
+          let foundPass = await passOptionBtn.first().waitFor({ state: 'visible', timeout: 4000 }).then(() => true).catch(() => false);
+          for (let aiTry = 0; !foundPass && aiTry < 2; aiTry++) {
+            const recovered = await tryAiVisionRecovery(
+              page,
+              'Fechar qualquer banner de cookies, abrir o modal de login (Iniciar sessão) e selecionar a opção de entrar com palavra-passe/senha.'
+            );
+            if (!recovered) break;
+            foundPass = await passOptionBtn.first().waitFor({ state: 'visible', timeout: 4000 }).then(() => true).catch(() => false);
+          }
+          if (!foundPass) {
             const visibleLoginText = String(await loginModal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
             const fs = await import('fs');
             if (!fs.existsSync('artifacts')) fs.mkdirSync('artifacts', { recursive: true });
             await page.screenshot({ path: 'artifacts/iqiyi_tv_password_option_missing.png', fullPage: true }).catch(() => undefined);
             throw new Error(`Opcao de login por palavra-passe nao encontrada na IQIYI. Tela: ${visibleLoginText || 'sem conteudo'}`);
-          });
+          }
         }
 
       await passOptionBtn.first().click({ force: true });
