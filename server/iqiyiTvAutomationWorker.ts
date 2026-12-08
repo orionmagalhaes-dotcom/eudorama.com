@@ -311,7 +311,11 @@ export const runIqiyiTvAutomationJob = async (
     let sessionWasConfirmed = hasConfirmedSession(sessionLease.profileDir);
     if (!sessionWasConfirmed) {
       const iqCookies = await context.cookies('https://www.iq.com').catch(() => []);
-      const hasAuthCookie = iqCookies.some((c: any) => (c.name === 'P00001' || c.name === 'P00003') && String(c.value || '').length > 5);
+      const hasAuthCookie = iqCookies.some(
+        (c: any) =>
+          (c.name === 'I00001' || c.name === 'I00002' || c.name === 'P00001' || c.name === 'P00003') &&
+          String(c.value || '').length > 5
+      );
       if (hasAuthCookie) {
         saveConfirmedSession(sessionLease.profileDir, payload.credentialEmail);
         sessionWasConfirmed = true;
@@ -469,6 +473,7 @@ export const runIqiyiTvAutomationJob = async (
       /\/login\?/i.test(page.url());
     if (requiresSignInAfterCode) {
       clearConfirmedSession(sessionLease.profileDir);
+      await context.clearCookies().catch(() => {});
       throw new Error('O codigo da TV foi aceito, mas a conta IQIYI nao ficou autenticada para concluir o login na TV.');
     }
 
