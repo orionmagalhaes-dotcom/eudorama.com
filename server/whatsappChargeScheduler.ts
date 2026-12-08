@@ -916,13 +916,14 @@ async function markClientAsCharged(
       };
     }
 
-    const nextProgress = {
+    const nextProgress: Record<string, any> = {
       ...currentProgress,
       _charge_whatsapp_last_at: nowIso,
       _charge_whatsapp_last_service: serviceName,
       _charge_whatsapp_services: Array.from(new Set([...previousServices, ...servicesToMark])),
       _charge_whatsapp_entries: previousEntries
     };
+    delete nextProgress._charge_chat_deleted_at;
 
     await supabase
       .from('clients')
@@ -1462,6 +1463,112 @@ export function getReactivationStatus(): ReactivationCampaignStatus {
 
 // Verifica clientes ativos com etiqueta "Cobrança"/"Cobranças" ou "Promoção"/"Promoção Cliente"/"promo cliente":
 // - Remove "Cobrança"/"Cobranças" se todas as assinaturas estiverem em dia (> 5 dias ou em tolerância).
+function hasAllAppsRenewed(
+  client: { deleted?: boolean; subscriptions?: any; duration_months?: number },
+  nowMs: number = Date.now()
+): boolean {
+  if (client.deleted) return false;
+  const subs = normalizeSubscriptions(client.subscriptions);
+  if (subs.length === 0) return false;
+  const hasUnpaidDueOrSoon = subs.some((sub) => {
+    const parts = sub.split('|');
+    const serviceName = String(parts[0] || '').trim();
+    const startDateStr = String(parts[1] || '').trim();
+    if (!serviceName || !startDateStr) return false;
+    const duration = parseInt(parts[3] || String(client.duration_months || 1)) || 1;
+    const toleranceStr = String(parts[4] || '').trim();
+    if (toleranceStr) {
+      const tolDate = new Date(toleranceStr);
+      if (!Number.isNaN(tolDate.getTime())) {
+        tolDate.setHours(23, 59, 59, 999);
+        if (tolDate.getTime() >= nowMs) return false;
+      }
+    }
+    const expiry = calculateExpiry(startDateStr, duration);
+    const daysRemaining = getDaysRemaining(expiry);
+    return daysRemaining <= 5;
+  });
+  return !hasUnpaidDueOrSoon;
+}
+
+export async function cleanupOverdueUnrenewedChargeChats(): Promise<{ deleted: number; skipped: number }> {
+  const wsStatus = getWhatsAppStatus();
+  if (wsStatus.state !== 'connected') return { deleted: 0, skipped: 0 };
+
+  const { data: clients, error } = await supabase
+    .from('clients')
+    .select('id, phone_number, client_name, subscriptions, duration_months, deleted, game_progress')
+    .eq('deleted', false);
+
+  if (error || !clients) return { deleted: 0, skipped: 0 };
+
+  const todaySp = getSpDateKey();
+  const nowMs = Date.now();
+  let deleted = 0;
+  let skipped = 0;
+
+  for (const client of clients as ClientDBRow[]) {
+    if (!client.phone_number) continue;
+    const gp = (client.game_progress || {}) as Record<string, any>;
+    const lastChargeAt = gp._charge_whatsapp_last_at;
+    if (!lastChargeAt || gp._charge_chat_deleted_at) continue;
+
+    const eligibleDate = addCalendarDaysSp(lastChargeAt, 3);
+    if (todaySp < eligibleDate) continue;
+
+    // Verificação obrigatória: nunca excluir se todos os apps já foram renovados
+    if (hasAllAppsRenewed(client, nowMs)) continue;
+
+    // Revalida no Supabase antes de apagar para garantir estado atualizado
+    const { data: fresh } = await supabase
+      .from('clients')
+      .select('id, deleted, subscriptions, duration_months, game_progress')
+      .eq('id', client.id)
+      .maybeSingle();
+
+    if (!fresh || fresh.deleted) continue;
+    const freshGp = ((fresh as any).game_progress || {}) as Record<string, any>;
+    if (freshGp._charge_chat_deleted_at) continue;
+    if (hasAllAppsRenewed(fresh as any)) continue;
+
+    const delRes = await deleteWhatsAppChat(client.phone_number);
+    if (delRes.success) {
+      await supabase
+        .from('clients')
+        .update({ game_progress: { ...freshGp, _charge_chat_deleted_at: new Date().toISOString() } })
+        .eq('id', client.id);
+
+      deleted++;
+      recentLogs.unshift({
+        id: `${Date.now()}-chg-del-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: new Date().toISOString(),
+        phoneNumber: client.phone_number,
+        clientName: client.client_name || client.phone_number,
+        service: freshGp._charge_whatsapp_last_service || 'Cobrança',
+        stage: 'Cobrança - Conversa Apagada (3d sem renovar)',
+        status: 'success'
+      });
+      saveLogsToFile();
+      console.log(`[Scheduler] 🗑️ Conversa de cobrança apagada (3d sem renovar): ${client.client_name || client.phone_number}`);
+    } else if (delRes.skippedProtectedLabel) {
+      skipped++;
+      recentLogs.unshift({
+        id: `${Date.now()}-chg-del-skip-${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: new Date().toISOString(),
+        phoneNumber: client.phone_number,
+        clientName: client.client_name || client.phone_number,
+        service: freshGp._charge_whatsapp_last_service || 'Cobrança',
+        stage: 'Cobrança - Exclusão Bloqueada (Etiqueta ACOMPANHAR)',
+        status: 'skipped',
+        error: delRes.error
+      });
+      saveLogsToFile();
+    }
+  }
+
+  return { deleted, skipped };
+}
+
 // - Remove "Promoção"/"Promoção Cliente"/"promo cliente" se o cliente já comprou a promoção.
 export async function cleanupPaidChargeLabels(): Promise<number> {
   const wsStatus = getWhatsAppStatus();
@@ -1489,26 +1596,7 @@ export async function cleanupPaidChargeLabels(): Promise<number> {
     const subs = normalizeSubscriptions(client.subscriptions);
 
     if (hasCobranca || hasCobrancas) {
-      const hasUnpaidDueOrSoon = subs.some((sub) => {
-        const parts = sub.split('|');
-        const serviceName = String(parts[0] || '').trim();
-        const startDateStr = String(parts[1] || '').trim();
-        if (!serviceName || !startDateStr) return false;
-        const duration = parseInt(parts[3] || String(client.duration_months || 1)) || 1;
-        const toleranceStr = String(parts[4] || '').trim();
-        if (toleranceStr) {
-          const tolDate = new Date(toleranceStr);
-          if (!Number.isNaN(tolDate.getTime())) {
-            tolDate.setHours(23, 59, 59, 999);
-            if (tolDate.getTime() >= nowMs) return false;
-          }
-        }
-        const expiry = calculateExpiry(startDateStr, duration);
-        const daysRemaining = getDaysRemaining(expiry);
-        return daysRemaining <= 5;
-      });
-
-      if (!hasUnpaidDueOrSoon) {
+      if (hasAllAppsRenewed(client, nowMs)) {
         if (hasCobranca) await removeChatLabelByName(client.phone_number, 'Cobrança');
         if (hasCobrancas) await removeChatLabelByName(client.phone_number, 'Cobranças');
         removedCount += 1;
@@ -1592,6 +1680,7 @@ export async function runDailyChargeCycle(manualTrigger: boolean = false): Promi
 
   try {
     await cleanupPaidChargeLabels();
+    await cleanupOverdueUnrenewedChargeChats();
     const queue = await getChargeQueue();
     const pendingItems = queue.filter((item) => {
       if (item.alreadySentToday) return false;
