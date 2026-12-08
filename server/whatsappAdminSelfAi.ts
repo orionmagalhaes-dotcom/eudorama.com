@@ -988,6 +988,88 @@ async function executeGetCredentials(
   );
 }
 
+async function executeGetAppCredential(
+  event: IncomingWhatsAppMessageEvent,
+  params: {
+    apps: string[];
+    selectionMode: 'least_used' | 'random';
+  }
+) {
+  const targetAppRaw = params.apps[0];
+  if (!targetAppRaw) {
+    await replySelf(
+      event,
+      'De qual aplicativo você quer uma credencial disponível? (*Viki Pass*, *IQIYI*, *WeTV*, *Kocowa+*, *DramaBox* ou *Youku*)'
+    );
+    return;
+  }
+
+  const canonical = getCanonicalServiceKey(targetAppRaw);
+  const appLabel = CANONICAL_TO_NAME[canonical] || targetAppRaw;
+
+  const [{ data: credsData }, { data: clientsData }] = await Promise.all([
+    supabase
+      .from('credentials')
+      .select('id,service,email,password,published_at,is_visible')
+      .eq('is_visible', true),
+    supabase
+      .from('clients')
+      .select('id,manual_credentials')
+      .eq('deleted', false)
+  ]);
+
+  const serviceCreds = (Array.isArray(credsData) ? credsData : []).filter(
+    (c: any) =>
+      getCanonicalServiceKey(c.service) === canonical &&
+      !String(c.email || '').toLowerCase().includes('demo')
+  );
+
+  if (serviceCreds.length === 0) {
+    await replySelf(event, `Nenhuma credencial visível cadastrada para *${appLabel}* no momento.`);
+    return;
+  }
+
+  const activeClients = Array.isArray(clientsData) ? clientsData : [];
+  const counts = new Map<string, number>();
+  for (const cred of serviceCreds) counts.set(String(cred.id), 0);
+
+  for (const row of activeClients) {
+    const cid = getAssignedCredId(row.manual_credentials, appLabel);
+    if (cid && counts.has(cid)) {
+      counts.set(cid, (counts.get(cid) || 0) + 1);
+    }
+  }
+
+  const cap = getCapacityLimit(appLabel);
+  const ranked = serviceCreds
+    .map((cred: any) => ({
+      cred,
+      used: counts.get(String(cred.id)) || 0,
+      daysLeft: cred.published_at ? getAccountDaysRemaining(cred.published_at, appLabel) : null
+    }))
+    .sort((a, b) => a.used - b.used);
+
+  let chosen: (typeof ranked)[number];
+  if (params.selectionMode === 'random') {
+    const available = ranked.filter((r) => cap >= 999 || r.used < cap);
+    const pool = available.length > 0 ? available : ranked.filter((r) => r.used === ranked[0].used);
+    chosen = pool[Math.floor(Math.random() * pool.length)];
+  } else {
+    const minUsed = ranked[0].used;
+    const leastPool = ranked.filter((r) => r.used === minUsed);
+    chosen = leastPool[Math.floor(Math.random() * leastPool.length)];
+  }
+
+  const capStr = cap < 999 ? `${chosen.used}/${cap}` : `${chosen.used}`;
+  const daysStr = chosen.daysLeft !== null ? ` | Validade: *${chosen.daysLeft}d*` : '';
+  const modeLabel = params.selectionMode === 'least_used' ? 'com menos clientes conectados' : 'disponível selecionada';
+
+  await replySelf(
+    event,
+    `🔑 *Credencial ${appLabel}* (${modeLabel}):\n\n📧 E-mail: \`${chosen.cred.email}\`\n🔑 Senha: \`${chosen.cred.password}\`\n👥 Uso atual: *${capStr} cliente(s)*${daysStr}`
+  );
+}
+
 async function executeGetExpiry(
   event: IncomingWhatsAppMessageEvent,
   client: any,
@@ -1033,7 +1115,7 @@ async function executeGetExpiry(
     const deletedAtBr =
       gp._deleted_at && !Number.isNaN(new Date(gp._deleted_at).getTime())
         ? new Date(gp._deleted_at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })
-        : 'data não registrada em _deleted_at';
+        : 'data exata não registrada no histórico';
     extraLines.push(`🗑️ *Enviada para a lixeira:* ${deletedAtBr} (${trashMode})`);
   }
   if (gp._expired_at && !Number.isNaN(new Date(gp._expired_at).getTime())) {
@@ -2029,7 +2111,8 @@ Escolha EXATAMENTE uma action:
 - "renew_app": renovar app(s) existente(s) na conta de uma cliente.
 - "remove_app": remover app(s) da conta de uma cliente.
 - "move_to_trash": mover uma cliente para a lixeira (ex: "mande a Maria para a lixeira", "coloca a cliente final 1234 na lixeira").
-- "get_credential": consultar e-mail/senha de credencial(is) de uma cliente.
+- "get_credential": consultar e-mail/senha de credencial(is) vinculada(s) a UMA CLIENTE específica (ex: "qual a senha do viki da Maria?", "me passe o login da cliente final 1234").
+- "get_app_credential": buscar uma credencial/conta do sistema para um APLICATIVO (sem cliente específica) — ex: "me envie uma credencial aleatória do Viki", "qualquer uma, a que tiver menos clientes conectados", "me passa uma conta disponível do IQIYI", "qual credencial do WeTV está mais livre?". IMPORTANTE: se na conversa o admin pediu uma credencial do app e depois disse "qualquer uma" ou "a que tiver menos clientes", use ESTA action com o app do histórico recente!
 - "get_expiry": consultar quando vence(m) ou venceu(ram) a(s) conta(s)/assinatura(s) de uma cliente, ou quando uma cliente foi enviada para a lixeira (ex: "quando vence a Maria?", "quando a assinatura da Ana venceu?", "quando a cliente final 1234 foi enviada para a lixeira?").
 - "connect_tv": conectar a TV de uma cliente (Viki ou iQIYI) usando um código de TV (ex: "conecte a cliente Maria no Viki samsung codigo 123456").
 - "calculate_commission": calcular divisão de ganhos/comissão entre Orion e Iohanna sobre apps renovados.
@@ -2041,11 +2124,12 @@ Escolha EXATAMENTE uma action:
 
 Responda APENAS JSON válido:
 {
-  "action": "acompanhar_review" | "acompanhar_send" | "read_chat" | "create_client" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "general_reply",
+  "action": "acompanhar_review" | "acompanhar_send" | "read_chat" | "create_client" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_app_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "general_reply",
   "clientName": string | null,
   "phoneNumber": string | null,
   "phoneSuffix": string | null,
   "apps": Array<"viki" | "iqiyi" | "wetv" | "kocowa" | "dramabox" | "youku">,
+  "credentialSelectionMode": "least_used" | "random" | null,
   "durationMonths": number | null,
   "tvModel": "samsung" | "lg" | "android" | null,
   "tvCode": string | null,
@@ -2191,7 +2275,38 @@ Responda APENAS JSON válido:
       await executeGetExpiry(event, client, apps, onlyMonthly);
       return;
     }
+    case 'get_app_credential': {
+      const wantsLeastUsed =
+        parsed.credentialSelectionMode === 'least_used' ||
+        /menos|menor|livre|vazi[oa]/i.test(cleanText);
+      let targetApps = apps;
+      if (targetApps.length === 0) {
+        const ctxMatch = historyText.match(/\b(viki|iqiyi|iqyi|wetv|kocowa|dramabox|youku)\b/i);
+        if (ctxMatch) targetApps = [ctxMatch[1]];
+      }
+      await executeGetAppCredential(event, {
+        apps: targetApps,
+        selectionMode: wantsLeastUsed ? 'least_used' : 'random'
+      });
+      return;
+    }
     case 'get_credential': {
+      const looksLikeAppPoolRequest =
+        !clientName &&
+        !phoneSuffix &&
+        (apps.length > 0 || /aleat[oó]ri[oa]|qualquer|menos|livre|dispon[ií]vel/i.test(cleanText));
+      if (looksLikeAppPoolRequest) {
+        let targetApps = apps;
+        if (targetApps.length === 0) {
+          const ctxMatch = historyText.match(/\b(viki|iqiyi|iqyi|wetv|kocowa|dramabox|youku)\b/i);
+          if (ctxMatch) targetApps = [ctxMatch[1]];
+        }
+        await executeGetAppCredential(event, {
+          apps: targetApps,
+          selectionMode: /menos|menor|livre|vazi[oa]/i.test(cleanText) ? 'least_used' : 'random'
+        });
+        return;
+      }
       const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
       if (!client) return;
       await executeGetCredentials(event, client, apps, onlyMonthly);
