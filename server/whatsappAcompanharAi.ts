@@ -101,7 +101,7 @@ function calculateExpiry(startDateStr: string, durationMonths: number): Date {
   const d = new Date(startDateStr);
   if (Number.isNaN(d.getTime())) return new Date(0);
   const next = new Date(d);
-  next.setMonth(next.getMonth() + (durationMonths || 1));
+  next.setDate(next.getDate() + (durationMonths || 1) * 30);
   return next;
 }
 

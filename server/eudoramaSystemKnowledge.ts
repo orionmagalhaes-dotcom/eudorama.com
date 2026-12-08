@@ -35,7 +35,10 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 
 4. CADASTRO DE CLIENTES, CREDENCIAIS E LIXEIRA
 - Clientes ficam na tabela "clients" do Supabase: client_name, phone_number (padrão +55 DD XXXXX-XXXX), subscriptions (array no formato "App|startDate|...|duration|tolerance|paidAt"), manual_credentials (mapa app → id da credencial), deleted (boolean), game_progress (metadados como _manual_deleted, _deleted_at, _promo_3m_plan, _client_promo_plan, _charge_whatsapp_entries).
-- Cálculo de vencimento e alteração de data: cada assinatura vence em startDate + (duration × 30 dias). Portanto, para alterar a data de vencimento de um app para uma data específica (ex: 20/12/2026), basta alterar a data de início/compra (startDate = campo 1 do array subscriptions) para (novaDataVencimento - duration × 30 dias). Nunca use renovação (+30 dias) quando o admin pedir para mudar a data para um dia específico!
+- Cálculo unificado de vencimento, alteração de data e ajuste de dias: em TODO o sistema (painel, cobranças, comprovantes PIX, IA das clientes e IA admin), cada assinatura vence exatamente em startDate + (duration × 30 dias).
+  * Para alterar o vencimento para uma data específica (ex: 20/12/2026), altera-se startDate (campo 1 do array subscriptions) para (novaDataVencimento - duration × 30 dias).
+  * Para ADICIONAR (+N) ou REMOVER (-N) dias de um app específico (ou de todos os apps) de uma cliente, desloca-se startDate em +N ou -N dias, deslocando o vencimento exatamente em +N ou -N dias.
+  * Nunca usar renovação (+30 dias) quando o admin pedir uma data específica ou quantidade específica de dias.
 - Distribuição de credenciais: ao ativar um app para cliente novo/sem credencial, o sistema busca credenciais visíveis (is_visible=true, ignorando "demo") daquele app e atribui automaticamente a que tiver MENOS clientes ativos (balanceamento de carga).
 - Vigência e Tolerância: cada assinatura vence em startDate + duration mês(es). Se houver data de tolerância ativa no campo tolerance, o app é considerado em dia até o fim desse dia.
 - Lixeira Manual vs Automática vs Exclusão Definitiva:
@@ -81,11 +84,15 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 - Pedidos de login/senha no privado: clientes ativos que pedem e-mail/senha recebem seus acessos automaticamente (caminho local sem gastar IA para pedidos diretos).
 - Grupo de clientes: quando marcada ou respondida no grupo, a IA responde dúvidas sobre doramas e identifica doramas por foto (com busca web ativa).
 - Troca automática de senhas da Viki: o painel dispara o robô no motor que altera a senha na Viki e sincroniza no Supabase.
-- Atendimento privado às clientes: cliente ativa pode perguntar por texto ou áudio coisas como quando vence cada app, quais apps tem, se o pagamento foi registrado e pedir seus acessos; a IA responde SOMENTE com dados do número dela e apenas planos mensais. Contas só não mensais (anuais etc.) ficam em silêncio.
+- Atendimento privado às clientes (inteligência de contexto): antes de responder qualquer cliente ativa (texto ou áudio), a IA lê as últimas 14 mensagens da conversa (incluindo transcrições de áudio/imagem, horários e etiquetas do chat). Ela responde SOMENTE com dados exclusivos do número da cliente (planos mensais) quando a mensagem é claramente um pedido direto de autoatendimento (vencimento, quais apps possui, login/senha, código de TV). Se houver atendimento humano manual em andamento, negociação, desabafo, confirmação curta ("ok", "obrigada") ou mensagem fora de contexto, a IA permanece 100% em silêncio para nunca atrapalhar ou enviar respostas sem sentido. Contas só não mensais (anuais etc.) também ficam em silêncio.
 
-8. COMANDOS QUE O ORION PODE USAR AQUI NA CONVERSA COMIGO
-- Gerenciar clientes: adicionar app, renovar app, remover app, mover cliente para lixeira.
-- Consultar clientes: ver e-mail/senha de credenciais, consultar vencimentos, conectar TV (Viki Samsung/LG/Android ou iQIYI).
+8. COMANDOS QUE O ORION PODE USAR AQUI NA CONVERSA COMIGO (CONTROLE TOTAL DO SISTEMA)
+- Ajustar dias e datas de assinaturas: adicionar (+N) ou remover (-N) dias de apps específicos ou de todos os apps de uma cliente; definir data exata de vencimento ou data de compra; dar ou remover data de tolerância; alterar duração em meses do plano.
+- Gerenciar perfil completo de clientes: criar cliente nova (com ou sem app), adicionar app, renovar app (+30d), remover app, renomear cliente, trocar número de WhatsApp, salvar/limpar observação, mover para lixeira, restaurar da lixeira, ou trocar/vincular uma credencial específica em um app da cliente.
+- Enviar direto para o WhatsApp da cliente: enviar credenciais prontas para copiar e colar facilmente (e-mail e senha em mensagens limpas separadas) ou enviar uma mensagem personalizada diretamente para qualquer cliente/número.
+- Gerenciar credenciais globais do sistema (exclusivo Orion): cadastrar nova credencial no pool, alterar senha no Supabase, ocultar/exibir conta (is_visible), renovar data de ciclo (published_at) ou excluir credencial; além de consultar credencial aleatória ou com menos clientes conectados de qualquer app.
+- Gerenciar etiquetas e agendador: aplicar ou remover qualquer etiqueta do WhatsApp Business (ACOMPANHAR, Cobrança, Atenção, Promoção etc.) em clientes/contatos; ativar/pausar cobranças, reativação ou promoção cliente, e alterar limites diários ou preços promocionais do agendador (exclusivo Orion).
+- Consultar clientes: ver e-mail/senha de credenciais, consultar vencimentos e data/modo de envio para a lixeira, conectar TV (Viki Samsung/LG/Android ou iQIYI).
 - Financeiro completo: receita bruta, lucro líquido, divisão Orion/Iohanna, vendas de hoje, clientes novos, lixeira automática, quanto o Orion/Iohanna tem a receber hoje ou nos próximos X dias (ex.: 7 dias), projeção futura (1, 3, 6 meses), cálculo de comissão.
 - Operação e infraestrutura: consultar consumo real da EC2 e Gemini (%), status do WhatsApp, fila de cobranças, leads pendentes, contas de credenciais vencendo ou próximas do limite de capacidade, e tirar qualquer dúvida sobre como o sistema funciona.
 - Criar clientes novas (nome + WhatsApp, com ou sem app) e consultar vencimento, data de envio para a lixeira, expiração e histórico de uma cliente.
