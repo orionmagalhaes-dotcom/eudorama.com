@@ -54,6 +54,11 @@ import { initWhatsAppPrivateAi } from './server/whatsappPrivateAi.ts';
 import { initWhatsAppPaymentAi } from './server/whatsappPaymentAi.ts';
 import { initWhatsAppAdminSelfAi } from './server/whatsappAdminSelfAi.ts';
 import { initWhatsAppStudyAi } from './server/whatsappStudyAi.ts';
+import {
+  executeAcompanharSend,
+  getLatestAcompanharPlan,
+  reviewAcompanharContacts
+} from './server/whatsappAcompanharAi.ts';
 import { getSystemAndAiUsageSnapshot } from './server/usageTracker.ts';
 import {
   backupArtifactsToSupabase,
@@ -552,6 +557,37 @@ const server = createServer(async (req, res) => {
       });
     } catch (e: any) {
       sendJson(res, 500, { success: false, message: e?.message || 'Erro ao excluir lead' });
+    }
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/whatsapp/acompanhar-review') {
+    try {
+      const plan = await reviewAcompanharContacts({ speakerName: 'Orion', onlyMonthly: false });
+      sendJson(res, 200, { success: true, plan });
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao analisar conversas ACOMPANHAR' });
+    }
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/whatsapp/acompanhar-plan') {
+    sendJson(res, 200, { success: true, plan: getLatestAcompanharPlan('Orion') });
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/acompanhar-send') {
+    try {
+      const data = await readJsonBody(req);
+      const result = await executeAcompanharSend({
+        speakerName: 'Orion',
+        selectedIndices: Array.isArray(data.selectedIndices) ? data.selectedIndices : null,
+        excludeIndices: Array.isArray(data.excludeIndices) ? data.excludeIndices : null,
+        customOverrides: Array.isArray(data.customOverrides) ? data.customOverrides : null
+      });
+      sendJson(res, 200, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao enviar mensagens ACOMPANHAR' });
     }
     return;
   }

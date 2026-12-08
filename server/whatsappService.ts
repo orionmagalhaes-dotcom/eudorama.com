@@ -15,6 +15,7 @@ import QRCode from 'qrcode';
 import pino from 'pino';
 import path from 'path';
 import fs from 'fs';
+import { getServerSupabase } from './supabaseServer.ts';
 
 export type WhatsAppState = 'disconnected' | 'connecting' | 'qr_ready' | 'connected';
 
@@ -30,6 +31,102 @@ export type WhatsAppStatus = {
 const AUTH_DIR = path.resolve(process.cwd(), 'artifacts/whatsapp-auth');
 const LABELS_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-labels.json');
 const CHAT_LABELS_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-chat-labels.json');
+const CHAT_HISTORY_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-chat-history.json');
+const SUPABASE_CHAT_HISTORY_KEY = 'whatsapp_chat_transcripts_v1';
+const MAX_MESSAGES_PER_CHAT = 30;
+const MAX_PERSISTED_CHATS = 450;
+
+export type StoredChatMessage = {
+  id: string;
+  remoteJid: string;
+  fromMe: boolean;
+  timestampMs: number;
+  text: string;
+  mediaLabel?: string;
+  pushName?: string;
+};
+
+const chatHistoryByKey = new Map<string, StoredChatMessage[]>();
+const autoBackfilledChats = new Set<string>();
+const historySyncWaiters = new Set<() => void>();
+let chatHistorySupabaseSynced = false;
+
+try {
+  if (fs.existsSync(CHAT_HISTORY_FILE)) {
+    const rawHist = JSON.parse(fs.readFileSync(CHAT_HISTORY_FILE, 'utf-8'));
+    if (rawHist && typeof rawHist === 'object') {
+      for (const [k, list] of Object.entries(rawHist)) {
+        if (Array.isArray(list) && list.length > 0) {
+          chatHistoryByKey.set(k, list as StoredChatMessage[]);
+        }
+      }
+    }
+  }
+} catch { }
+
+let chatHistorySaveTimer: NodeJS.Timeout | null = null;
+function saveChatHistoryToFile() {
+  if (chatHistorySaveTimer) return;
+  chatHistorySaveTimer = setTimeout(() => {
+    chatHistorySaveTimer = null;
+    try {
+      const dir = path.dirname(CHAT_HISTORY_FILE);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      const entries = Array.from(chatHistoryByKey.entries())
+        .filter(([, msgs]) => msgs.length > 0)
+        .sort((a, b) => (b[1][b[1].length - 1]?.timestampMs || 0) - (a[1][a[1].length - 1]?.timestampMs || 0))
+        .slice(0, MAX_PERSISTED_CHATS);
+      const obj: Record<string, StoredChatMessage[]> = {};
+      for (const [k, msgs] of entries) {
+        obj[k] = msgs.slice(-MAX_MESSAGES_PER_CHAT);
+      }
+      const serialized = JSON.stringify(obj);
+      const tmp = `${CHAT_HISTORY_FILE}.tmp`;
+      fs.writeFileSync(tmp, serialized, 'utf-8');
+      fs.renameSync(tmp, CHAT_HISTORY_FILE);
+      void getServerSupabase()
+        .from('history_settings')
+        .upsert({ key: SUPABASE_CHAT_HISTORY_KEY, value: serialized }, { onConflict: 'key' })
+        .then(() => { });
+    } catch { }
+  }, 2500);
+  chatHistorySaveTimer.unref?.();
+}
+
+export async function syncChatHistoryFromSupabase(): Promise<void> {
+  if (chatHistorySupabaseSynced) return;
+  chatHistorySupabaseSynced = true;
+  try {
+    const { data, error } = await getServerSupabase()
+      .from('history_settings')
+      .select('value')
+      .eq('key', SUPABASE_CHAT_HISTORY_KEY)
+      .maybeSingle();
+    if (error || !data?.value) return;
+    const parsed = JSON.parse(String(data.value));
+    if (!parsed || typeof parsed !== 'object') return;
+    let changed = false;
+    for (const [k, list] of Object.entries(parsed)) {
+      if (!Array.isArray(list) || list.length === 0) continue;
+      const existing = chatHistoryByKey.get(k) || [];
+      const byId = new Map<string, StoredChatMessage>();
+      for (const m of existing) if (m?.id) byId.set(m.id, m);
+      for (const m of list as StoredChatMessage[]) {
+        if (m?.id && !byId.has(m.id)) {
+          byId.set(m.id, m);
+          changed = true;
+        }
+      }
+      if (byId.size > existing.length) {
+        const merged = Array.from(byId.values())
+          .sort((a, b) => a.timestampMs - b.timestampMs)
+          .slice(-MAX_MESSAGES_PER_CHAT);
+        chatHistoryByKey.set(k, merged);
+      }
+    }
+    if (changed) saveChatHistoryToFile();
+  } catch { }
+}
 
 type StoredLabel = { id: string; name: string; color: number; deleted?: boolean };
 const labelsById = new Map<string, StoredLabel>();
@@ -219,6 +316,295 @@ export function getJidsWithChatLabel(labelName: string): string[] {
     result.add(chatId);
   }
   return Array.from(result);
+}
+
+function resolveCanonicalChatHistoryKey(jidOrPhone: string, altJid?: string): string | null {
+  const candidates = [altJid, jidOrPhone].filter(Boolean) as string[];
+  for (const cand of candidates) {
+    const clean = String(cand).trim();
+    if (!clean || clean.endsWith('@g.us') || clean.endsWith('@broadcast') || clean.endsWith('@newsletter') || clean === 'status@broadcast') {
+      continue;
+    }
+    if (clean.endsWith('@lid')) {
+      const lidDigits = clean.split('@')[0].split(':')[0].replace(/\D/g, '');
+      const resolvedPn = resolveLidToPhoneDigits(lidDigits);
+      if (resolvedPn) {
+        const with55 = resolvedPn.startsWith('55') ? resolvedPn : `55${resolvedPn}`;
+        return with55;
+      }
+      return lidDigits ? `lid:${lidDigits}` : null;
+    }
+    const digits = clean.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (digits.length >= 8) {
+      return digits.startsWith('55') ? digits : `55${digits}`;
+    }
+  }
+  return null;
+}
+
+function parseTimestampMs(rawTs: any): number {
+  if (!rawTs) return Date.now();
+  if (typeof rawTs === 'number') {
+    return rawTs > 1e12 ? rawTs : rawTs * 1000;
+  }
+  if (typeof rawTs === 'string') {
+    const n = Number(rawTs);
+    if (!Number.isNaN(n) && n > 0) return n > 1e12 ? n : n * 1000;
+  }
+  if (typeof rawTs === 'object' && typeof rawTs.low === 'number') {
+    const sec = Number(rawTs.low >>> 0);
+    if (sec > 0) return sec * 1000;
+  }
+  if (typeof rawTs?.toNumber === 'function') {
+    const n = rawTs.toNumber();
+    if (n > 0) return n > 1e12 ? n : n * 1000;
+  }
+  return Date.now();
+}
+
+function extractTextAndMediaFromMessage(rawMessage: any): { text: string; mediaLabel?: string } | null {
+  if (!rawMessage) return null;
+  const unwrapped =
+    rawMessage.ephemeralMessage?.message ||
+    rawMessage.viewOnceMessage?.message ||
+    rawMessage.viewOnceMessageV2?.message ||
+    rawMessage.viewOnceMessageV2Extension?.message ||
+    rawMessage.editedMessage?.message?.protocolMessage?.editedMessage ||
+    rawMessage;
+
+  if (unwrapped.protocolMessage || unwrapped.reactionMessage || unwrapped.senderKeyDistributionMessage && Object.keys(unwrapped).length === 1) {
+    return null;
+  }
+
+  const docMsg = unwrapped.documentMessage || unwrapped.documentWithCaptionMessage?.message?.documentMessage;
+  const text = String(
+    unwrapped.conversation ||
+    unwrapped.extendedTextMessage?.text ||
+    unwrapped.imageMessage?.caption ||
+    unwrapped.videoMessage?.caption ||
+    docMsg?.caption ||
+    unwrapped.buttonsResponseMessage?.selectedDisplayText ||
+    unwrapped.listResponseMessage?.title ||
+    unwrapped.templateButtonReplyMessage?.selectedDisplayText ||
+    ''
+  ).trim();
+
+  let mediaLabel: string | undefined;
+  if (unwrapped.imageMessage) mediaLabel = '[Imagem]';
+  else if (docMsg) mediaLabel = `[Documento: ${docMsg.fileName || 'arquivo'}]`;
+  else if (unwrapped.audioMessage) mediaLabel = unwrapped.audioMessage.ptt ? '[Áudio de voz]' : '[Áudio]';
+  else if (unwrapped.videoMessage) mediaLabel = '[Vídeo]';
+  else if (unwrapped.stickerMessage) mediaLabel = '[Figurinha]';
+  else if (unwrapped.contactMessage || unwrapped.contactsArrayMessage) mediaLabel = '[Contato]';
+  else if (unwrapped.interactiveResponseMessage || unwrapped.interactiveMessage) mediaLabel = '[Interativo/PIX]';
+
+  if (!text && !mediaLabel) return null;
+  return { text, mediaLabel };
+}
+
+function recordChatMessageEntry(key: string, entry: StoredChatMessage): boolean {
+  if (!key || !entry.id) return false;
+  const list = chatHistoryByKey.get(key) || [];
+  if (list.some((m) => m.id === entry.id)) return false;
+  list.push(entry);
+  list.sort((a, b) => a.timestampMs - b.timestampMs);
+  if (list.length > MAX_MESSAGES_PER_CHAT) {
+    list.splice(0, list.length - MAX_MESSAGES_PER_CHAT);
+  }
+  chatHistoryByKey.set(key, list);
+  saveChatHistoryToFile();
+  return true;
+}
+
+function recordRawBaileysMessage(msg: any): { key: string; entry: StoredChatMessage } | null {
+  const remoteJid = String(msg?.key?.remoteJid || '').trim();
+  const remoteJidAlt = String(msg?.key?.remoteJidAlt || '').trim();
+  if (!remoteJid || remoteJid.endsWith('@g.us')) return null;
+  const msgId = String(msg?.key?.id || '').trim();
+  if (!msgId) return null;
+  const chatKey = resolveCanonicalChatHistoryKey(remoteJid, remoteJidAlt);
+  if (!chatKey) return null;
+  const extracted = extractTextAndMediaFromMessage(msg?.message);
+  if (!extracted) return null;
+  const entry: StoredChatMessage = {
+    id: msgId,
+    remoteJid,
+    fromMe: Boolean(msg?.key?.fromMe),
+    timestampMs: parseTimestampMs(msg?.messageTimestamp),
+    text: extracted.text,
+    mediaLabel: extracted.mediaLabel,
+    pushName: !msg?.key?.fromMe && msg?.pushName ? String(msg.pushName).trim() : undefined
+  };
+  recordChatMessageEntry(chatKey, entry);
+  return { key: chatKey, entry };
+}
+
+export function getChatTranscript(phoneOrJid: string): StoredChatMessage[] {
+  const input = String(phoneOrJid || '').trim();
+  if (!input) return [];
+  const candidateKeys = new Set<string>();
+  const directKey = resolveCanonicalChatHistoryKey(input);
+  if (directKey) candidateKeys.add(directKey);
+
+  const digits = input.endsWith('@lid')
+    ? resolveLidToPhoneDigits(input.split('@')[0].split(':')[0].replace(/\D/g, '')) || ''
+    : input.split('@')[0].split(':')[0].replace(/\D/g, '');
+
+  for (const v of getPhoneDigitsVariants(digits)) {
+    candidateKeys.add(v);
+    const lid = resolvePhoneToLidDigits(v);
+    if (lid) candidateKeys.add(`lid:${lid}`);
+  }
+  if (input.endsWith('@lid')) {
+    const rawLid = input.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (rawLid) candidateKeys.add(`lid:${rawLid}`);
+  }
+
+  const byId = new Map<string, StoredChatMessage>();
+  for (const k of candidateKeys) {
+    const list = chatHistoryByKey.get(k);
+    if (!list) continue;
+    for (const m of list) {
+      if (m?.id && !byId.has(m.id)) byId.set(m.id, m);
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => a.timestampMs - b.timestampMs)
+    .slice(-MAX_MESSAGES_PER_CHAT);
+}
+
+export function getChatLabelsForContact(phoneOrJid: string): string[] {
+  const inputStr = String(phoneOrJid || '').trim();
+  if (!inputStr) return [];
+  const allMatchDigits = new Set<string>(getPhoneDigitsVariants(inputStr));
+  if (inputStr.endsWith('@lid')) {
+    const lidDigits = inputStr.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (lidDigits) allMatchDigits.add(lidDigits);
+    const resolvedPn = resolveLidToPhoneDigits(lidDigits);
+    if (resolvedPn) {
+      for (const pv of getPhoneDigitsVariants(resolvedPn)) allMatchDigits.add(pv);
+    }
+  } else {
+    for (const pv of Array.from(allMatchDigits)) {
+      const mappedLid = resolvePhoneToLidDigits(pv);
+      if (mappedLid) allMatchDigits.add(mappedLid);
+    }
+  }
+
+  const labelNames = new Set<string>();
+  for (const assocKey of chatLabelAssociations.keys()) {
+    const sepIdx = assocKey.indexOf('::');
+    if (sepIdx <= 0) continue;
+    const chatId = assocKey.slice(0, sepIdx);
+    const labelId = assocKey.slice(sepIdx + 2);
+    const lbl = labelsById.get(labelId);
+    if (!lbl || lbl.deleted || !lbl.name) continue;
+
+    let matched = chatId === inputStr;
+    if (!matched) {
+      const chatDigits = chatId.split('@')[0].split(':')[0].replace(/\D/g, '');
+      if (chatDigits && allMatchDigits.has(chatDigits)) matched = true;
+      else if (chatId.endsWith('@lid') && chatDigits) {
+        const resolvedPn = resolveLidToPhoneDigits(chatDigits);
+        if (resolvedPn && getPhoneDigitsVariants(resolvedPn).some((v) => allMatchDigits.has(v))) {
+          matched = true;
+        }
+      }
+    }
+    if (matched) labelNames.add(lbl.name.trim());
+  }
+  return Array.from(labelNames);
+}
+
+export function getLabeledMessageIdsForContact(phoneOrJid: string, labelName?: string): Array<{ jid: string; messageId: string }> {
+  const inputStr = String(phoneOrJid || '').trim();
+  if (!inputStr) return [];
+  const targetNorm = labelName ? normalizeLabelName(labelName) : null;
+  const allMatchDigits = new Set<string>(getPhoneDigitsVariants(inputStr));
+  if (inputStr.endsWith('@lid')) {
+    const lidDigits = inputStr.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (lidDigits) allMatchDigits.add(lidDigits);
+    const resolvedPn = resolveLidToPhoneDigits(lidDigits);
+    if (resolvedPn) for (const pv of getPhoneDigitsVariants(resolvedPn)) allMatchDigits.add(pv);
+  } else {
+    for (const pv of Array.from(allMatchDigits)) {
+      const mappedLid = resolvePhoneToLidDigits(pv);
+      if (mappedLid) allMatchDigits.add(mappedLid);
+    }
+  }
+
+  const out: Array<{ jid: string; messageId: string }> = [];
+  for (const [assocKey, targets] of chatLabelAssociations.entries()) {
+    const sepIdx = assocKey.indexOf('::');
+    if (sepIdx <= 0) continue;
+    const chatId = assocKey.slice(0, sepIdx);
+    const labelId = assocKey.slice(sepIdx + 2);
+    if (targetNorm) {
+      const lbl = labelsById.get(labelId);
+      if (!lbl || lbl.deleted || normalizeLabelName(lbl.name) !== targetNorm) continue;
+    }
+    const chatDigits = chatId.split('@')[0].split(':')[0].replace(/\D/g, '');
+    const matched =
+      chatId === inputStr ||
+      (chatDigits && allMatchDigits.has(chatDigits)) ||
+      (chatId.endsWith('@lid') && chatDigits && (() => {
+        const r = resolveLidToPhoneDigits(chatDigits);
+        return Boolean(r && getPhoneDigitsVariants(r).some((v) => allMatchDigits.has(v)));
+      })());
+    if (!matched) continue;
+    for (const t of targets) {
+      if (t && t !== 'chat') out.push({ jid: chatId, messageId: t });
+    }
+  }
+  return out;
+}
+
+export async function requestOnDemandChatHistory(params: {
+  jid: string;
+  anchorMsgId: string;
+  anchorFromMe: boolean;
+  anchorTimestampMs: number;
+  count?: number;
+  waitMs?: number;
+}): Promise<number> {
+  if (!sock || currentStatus !== 'connected') return 0;
+  const fetchFn = (sock as any)?.fetchMessageHistory;
+  if (typeof fetchFn !== 'function' || !params.jid || !params.anchorMsgId) return 0;
+
+  const beforeCount = getChatTranscript(params.jid).length;
+  const waitMs = Math.max(800, Math.min(8000, params.waitMs ?? 3500));
+
+  try {
+    const waitPromise = new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        historySyncWaiters.delete(onSync);
+        resolve();
+      }, waitMs);
+      const onSync = () => {
+        if (getChatTranscript(params.jid).length > beforeCount) {
+          clearTimeout(timer);
+          historySyncWaiters.delete(onSync);
+          resolve();
+        }
+      };
+      historySyncWaiters.add(onSync);
+    });
+
+    await fetchFn(
+      params.count ?? 25,
+      {
+        remoteJid: params.jid,
+        fromMe: params.anchorFromMe,
+        id: params.anchorMsgId
+      },
+      params.anchorTimestampMs
+    );
+    await waitPromise;
+  } catch (err: any) {
+    console.warn(`[WhatsApp Server] Falha em fetchMessageHistory (${params.jid}):`, err?.message || err);
+  }
+
+  return Math.max(0, getChatTranscript(params.jid).length - beforeCount);
 }
 
 function normalizeLabelName(name: string): string {
@@ -438,8 +824,20 @@ export async function replyToGroupMessage(
       { text },
       quotedMessage ? { quoted: quotedMessage } : undefined
     );
-    storeSentMessage(sent?.key?.id, sent?.message);
-    return { success: true, messageId: sent?.key?.id || undefined };
+      storeSentMessage(sent?.key?.id, sent?.message);
+      if (!groupJid.endsWith('@g.us') && sent?.key?.id) {
+        const cKey = resolveCanonicalChatHistoryKey(groupJid);
+        if (cKey) {
+          recordChatMessageEntry(cKey, {
+            id: sent.key.id,
+            remoteJid: groupJid,
+            fromMe: true,
+            timestampMs: parseTimestampMs(sent?.messageTimestamp),
+            text
+          });
+        }
+      }
+      return { success: true, messageId: sent?.key?.id || undefined };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Falha ao responder no grupo.' };
   }
@@ -647,8 +1045,47 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
         saveChatLabelsToFile();
       });
 
+      sock.ev.on('messaging-history.set', ({ messages }) => {
+        if (!Array.isArray(messages) || messages.length === 0) return;
+        let saved = 0;
+        for (const msg of messages) {
+          try {
+            if (recordRawBaileysMessage(msg)) saved++;
+          } catch { }
+        }
+        if (saved > 0) {
+          console.log(`[WhatsApp Server] 📜 Histórico sincronizado: +${saved} mensagem(ns) salvas.`);
+          for (const waiter of Array.from(historySyncWaiters)) {
+            try { waiter(); } catch { }
+          }
+        }
+      });
+
       sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (type !== 'notify' || !Array.isArray(messages)) return;
+        if (!Array.isArray(messages)) return;
+        for (const rawMsg of messages) {
+          try {
+            const rec = recordRawBaileysMessage(rawMsg);
+            if (rec && !autoBackfilledChats.has(rec.key)) {
+              const curLen = (chatHistoryByKey.get(rec.key) || []).length;
+              if (curLen <= 2 && typeof (sock as any)?.fetchMessageHistory === 'function') {
+                autoBackfilledChats.add(rec.key);
+                void (sock as any)
+                  .fetchMessageHistory(
+                    25,
+                    {
+                      remoteJid: rec.entry.remoteJid,
+                      fromMe: rec.entry.fromMe,
+                      id: rec.entry.id
+                    },
+                    rec.entry.timestampMs
+                  )
+                  .catch(() => { });
+              }
+            }
+          } catch { }
+        }
+        if (type !== 'notify') return;
         for (const msg of messages) {
           try {
             const remoteJid = String(msg?.key?.remoteJid || '').trim();
@@ -886,6 +1323,7 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
           console.log(`[WhatsApp Server] ✅ Conectado com sucesso com o número: ${connectedUserPhone} (${connectedUserName})`);
 
           // Aguarda sincronização inicial de etiquetas do WhatsApp Business e garante a etiqueta "Promoção"
+          void syncChatHistoryFromSupabase();
           setTimeout(() => {
             void ensureLabelExists('Promoção', 5);
           }, 5000);
@@ -1053,6 +1491,18 @@ export async function sendWhatsAppTextMessage(
     const result = await sock.sendMessage(finalJid, { text: messageText });
     storeSentMessage(result?.key?.id, result?.message);
     const msgTs = Number(result?.messageTimestamp) || Math.floor(Date.now() / 1000);
+    if (!finalJid.endsWith('@g.us') && result?.key?.id) {
+      const cKey = resolveCanonicalChatHistoryKey(finalJid, digits);
+      if (cKey) {
+        recordChatMessageEntry(cKey, {
+          id: result.key.id,
+          remoteJid: finalJid,
+          fromMe: true,
+          timestampMs: msgTs * 1000,
+          text: messageText
+        });
+      }
+    }
     console.log(`[WhatsApp Server] ✅ Mensagem enviada para ${finalJid} | ID: ${result?.key?.id}`);
     if (options?.labelName) {
       await applyChatLabelByName(finalJid, options.labelName);

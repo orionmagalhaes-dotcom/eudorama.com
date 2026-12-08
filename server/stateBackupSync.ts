@@ -12,6 +12,7 @@ const STATE_JSON_FILES = [
   'whatsapp-leads.json',
   'whatsapp-labels.json',
   'whatsapp-chat-labels.json',
+  'whatsapp-chat-history.json',
   'whatsapp-scheduler-config.json',
   'whatsapp-scheduler-runtime.json',
   'whatsapp-charge-logs.json',
