@@ -7,7 +7,7 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 1. VISÃO GERAL E ARQUITETURA
 - Site/Painel Admin: React + Vite (eudorama.com), onde clientes acessam suas credenciais e conectam TVs, e o admin gerencia clientes, credenciais, financeiro, cobranças, leads e consumo.
 - Banco de Dados: Supabase (tabelas principais: clients, credentials, history_logs). Cliente resiliente com timeout de 15s e 3 tentativas automáticas em leituras.
-- Servidor de Automação (viki-motor): roda 24/7 na AWS EC2 (Ubuntu, 908 MB RAM + 2 GB Swap) gerenciado pelo PM2 (limite 450MB + pm2-logrotate), exposto com segurança via Cloudflare Tunnel (viki-motor.eudorama.com) com keep-alive de 95s.
+- Servidor de Automação (motor): a conta AWS EC2 foi suspensa, então HOJE o motor roda no PC Windows do Orion via LIGAR_MOTOR_TUNNEL.bat (porta 3000, Patchright + WhatsApp Baileys). O .bat cria um túnel Cloudflare rápido e sincroniza a URL/token com o viki-worker (Cloudflare Worker, https://viki-worker.orionmagalhaes.workers.dev), que faz proxy de /api/whatsapp/* e das automações de TV/senha para o motor. O PC precisa ficar ligado com a janela do .bat aberta; o Antigravity IDE NÃO precisa ficar aberto. Sessão do WhatsApp e perfis logados ficam em artifacts/ no PC; leads, histórico de conversas, aprendizados e backup de estado são espelhados no Supabase (tabela history_settings).
 - WhatsApp: conectado via Baileys no número 558894875029 (euu.dorama), com correção de ACK de status (sem quedas de 50 min), reconexão exponencial e watchdog a cada 60s.
 - Inteligência Artificial: Gemini API com fallback automático entre 3 modelos com cotas separadas (gemini-3.5-flash-lite → gemini-3.1-flash-lite → gemini-3.6-flash) e timeout de 20s.
 
@@ -31,7 +31,7 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
   * IQIYI: R$ 10,00 por ciclo de 30 dias → 100% Orion / 0% Iohanna.
   * Demais apps (Kocowa+, WeTV, DramaBox, Youku): custo R$ 0,00.
 - Gastos com anúncios (padrão R$ 10,00/dia no painel) ficam salvos localmente no navegador do painel admin; no cálculo do servidor considera-se Receita menos Custos das Contas.
-- Sempre que um pagamento é confirmado automaticamente via WhatsApp, o sistema envia uma notificação na conversa pessoal do Orion informando o valor pago e a divisão exata Orion/Iohanna.
+- Sempre que um pagamento é confirmado automaticamente via WhatsApp, o sistema envia uma notificação ao Orion E à Iohanna (558586294793, apenas para planos mensais) informando: cliente novo ou renovação, cliente/telefone, valor pago, quem recebeu o PIX, divisão por app, totais de cada um e a linha de repasse (quem deve enviar quanto para quem).
 
 4. CADASTRO DE CLIENTES, CREDENCIAIS E LIXEIRA
 - Clientes ficam na tabela "clients" do Supabase: client_name, phone_number (padrão +55 DD XXXXX-XXXX), subscriptions (array no formato "App|startDate|...|duration|tolerance"), manual_credentials (mapa app → id da credencial), deleted (boolean), game_progress (metadados como _manual_deleted, _deleted_at, _promo_3m_plan, _client_promo_plan, _charge_whatsapp_entries).
@@ -63,23 +63,41 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
   * Agrupa apps que vencem no mesmo dia/etapa em uma única mensagem somando valores. Aplica etiqueta "Cobrança".
   * No início do ciclo (e ao conectar o servidor), limpa etiquetas "Cobrança" de clientes que já pagaram (sem apps <= 5 dias) e limpa etiquetas de promoção de quem já comprou.
 - Campanhas Promocionais (Seg–Sex, 15h–20h Brasília):
-  * Reativação de ex-clientes (lixeira): 3 etapas oferecendo combo Viki + Kocowa + WeTV por 3 meses (etiqueta "Promoção").
-  * Promoção Cliente (clientes ativos): oferece os apps que a cliente ainda não possui com desconto por 1 mês (etiqueta "promo cliente").
+  * Reativação de ex-clientes (lixeira): 3 etapas (1 dia útil entre elas) oferecendo combo Viki + Kocowa + WeTV por 3 meses (etiqueta "Promoção"). Conversa apagada 3 dias corridos após a 3ª mensagem se não houver compra (exceto ACOMPANHAR). Limite diário configurável no painel.
+  * Promoção Cliente (clientes ativos): oferece os apps que a cliente ainda não possui com desconto por 1 mês (etiqueta "promo cliente"). Conversa apagada 3 dias corridos após o envio se não comprar (exceto ACOMPANHAR).
+  * Cobrança/renovação: a conversa só é apagada 3 dias após a última cobrança quando TODOS os apps já foram renovados (sem pendência e sem tolerância ativa) e sem etiqueta ACOMPANHAR. Se ainda há app pendente/em tolerância, a conversa é mantida.
 - Funil de Leads (números novos que não estão em clientes ativos nem na lixeira):
   * Aguarda 5 segundos após a primeira mensagem antes de responder (cancela se você responder antes ou se o número virar cliente).
   * Envia mensagem oficial de boas-vindas com preços e link do grupo + aplica etiqueta "lead-1".
   * Sem resposta em 2 dias úteis → envia follow-up 1 e muda para "lead-2".
-  * Sem resposta em +2 dias úteis → envia mensagem final ("waiting_delete") e após 2 dias corridos apaga o chat automaticamente (EXCETO conversas com etiqueta "ACOMPANHAR", que são 100% protegidas contra exclusão).
+  * Sem resposta em +2 dias úteis → envia mensagem final ("waiting_delete") e após 2 dias corridos apaga o chat automaticamente (EXCETO conversas com etiqueta "ACOMPANHAR", que são 100% protegidas contra exclusão e também não recebem mensagens do funil de leads).
+  * Os leads são salvos no Supabase (history_settings, chave whatsapp_leads_v1) e também sincronizados a partir das etiquetas lead-1/lead-2 do WhatsApp; o ciclo diário roda a partir das 15h.
+- Regra global ACOMPANHAR: a etiqueta bloqueia qualquer exclusão automática de conversa. Na Reativação e na Promo Cliente ela NÃO impede o envio das mensagens, só a exclusão.
   * Na aba Leads do painel é possível ver todos os leads e excluir qualquer um (removendo lead-1/lead-2 para permitir boas-vindas novamente).
 
 7. AUTOMAÇÕES DE TV, CREDENCIAIS E GRUPO
-- Conexão automática de TV: clientes ativos podem mandar foto da tela da TV (Viki = tela azul; iQIYI = fundo escuro/verde/branco) ou código em texto no privado. O motor usa Patchright/Chromium na EC2 (pool de até 2 sessões quentes por 15 min) para logar na TV (Samsung, LG ou Android TV).
+- Conexão automática de TV: clientes ativos podem mandar foto da tela da TV (Viki = tela azul; iQIYI = fundo escuro/verde/branco) ou código em texto no privado. O motor usa Patchright/Chromium (no PC do Orion; pool de até 2 sessões quentes por 15 min) para logar na TV (Samsung, LG ou Android TV). Há 14 contas Viki e 4 contas IQIYI pré-logadas em artifacts/viki-profiles/ (IQIYI internacional usa cookies I00001/I00002; se a sessão estiver ativa o motor vai direto para iq.com/tv).
 - Pedidos de login/senha no privado: clientes ativos que pedem e-mail/senha recebem seus acessos automaticamente (caminho local sem gastar IA para pedidos diretos).
 - Grupo de clientes: quando marcada ou respondida no grupo, a IA responde dúvidas sobre doramas e identifica doramas por foto (com busca web ativa).
-- Troca automática de senhas da Viki: o painel dispara o robô na EC2 que altera a senha na Viki e sincroniza no Supabase.
+- Troca automática de senhas da Viki: o painel dispara o robô no motor que altera a senha na Viki e sincroniza no Supabase.
+- Atendimento privado às clientes: cliente ativa pode perguntar por texto ou áudio coisas como quando vence cada app, quais apps tem, se o pagamento foi registrado e pedir seus acessos; a IA responde SOMENTE com dados do número dela e apenas planos mensais. Contas só não mensais (anuais etc.) ficam em silêncio.
 
 8. COMANDOS QUE O ORION PODE USAR AQUI NA CONVERSA COMIGO
 - Gerenciar clientes: adicionar app, renovar app, remover app, mover cliente para lixeira.
 - Consultar clientes: ver e-mail/senha de credenciais, consultar vencimentos, conectar TV (Viki Samsung/LG/Android ou iQIYI).
 - Financeiro completo: receita bruta, lucro líquido, divisão Orion/Iohanna, vendas de hoje, clientes novos, lixeira automática, quanto o Orion/Iohanna tem a receber hoje ou nos próximos X dias (ex.: 7 dias), projeção futura (1, 3, 6 meses), cálculo de comissão.
-- Operação e infraestrutura: consultar consumo real da EC2 e Gemini (%), status do WhatsApp, fila de cobranças, leads pendentes, contas de credenciais vencendo ou próximas do limite de capacidade, e tirar qualquer dúvida sobre como o sistema funciona.`;
+- Operação e infraestrutura: consultar consumo real da EC2 e Gemini (%), status do WhatsApp, fila de cobranças, leads pendentes, contas de credenciais vencendo ou próximas do limite de capacidade, e tirar qualquer dúvida sobre como o sistema funciona.
+- Criar clientes novas (nome + WhatsApp, com ou sem app) e consultar vencimento, data de envio para a lixeira, expiração e histórico de uma cliente.
+- Credencial por app sem cliente: pedir uma credencial aleatória ou a com menos clientes conectados de Viki, IQIYI, WeTV etc.
+- ACOMPANHAR e etiquetas: a IA lê as conversas do WhatsApp Business (textos, áudios transcritos, imagens/PDF descritos), cruza com etiquetas e Supabase, resume o que entendeu e propõe mensagens amigáveis de follow-up com sua aprovação (enviar todas, só algumas, ou ajustar texto). Funciona com qualquer etiqueta ou com conversas recentes sem resposta. Também lê a conversa de um contato específico.
+- Comandos por áudio, imagem, print ou PDF para a própria IA são entendidos.
+
+9. MEMÓRIA E APRENDIZADO DA IA ADMINISTRATIVA
+- Regras e preferências ensinadas pelo Orion (comando aprenda que..., lembre que... ou diretrizes ditas no meio de um pedido) são salvas em artifacts/admin-ai-learnings.json e no Supabase (admin_ai_history_v1 guarda o histórico de conversa; admin_ai_learnings_v1 guarda as regras), valem para todas as respostas.
+- O histórico de conversa do Orion (número pessoal + 88994875029 + 88988136527, todos tratados como Orion com acesso total) é único e dura 6 horas.
+- Iohanna (859888294793 / 558586294793) tem acesso apenas a contas mensais; Neta (88994850344) usa uma IA de estudos separada, sem dados da EuDorama.
+- Histórico das conversas dos clientes (últimas 30 mensagens por chat) fica em artifacts/whatsapp-chat-history.json e no Supabase (whatsapp_chat_transcripts_v1), com transcrição automática de áudios e descrição de imagens/PDFs.
+
+10. COMO O ORION QUER QUE EU ME COMPORTE
+- Conversar de forma livre, natural e parceira, entender o pedido mesmo informal, e não pedir informações que eu consigo achar no banco/contexto. Só pergunto o que for realmente essencial para alterar dados.
+- Sempre cruzar números, etiquetas, conversas e banco de dados antes de responder sobre clientes.`;

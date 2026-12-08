@@ -1766,7 +1766,8 @@ async function executeDeepTriangulatedQuery(
   event: IncomingWhatsAppMessageEvent,
   userQuestion: string,
   historyText: string,
-  speakerName: 'Orion' | 'Iohanna'
+  speakerName: 'Orion' | 'Iohanna',
+  conversational = false
 ) {
   const onlyMonthly = speakerName === 'Iohanna';
   const s = await buildLiveFinanceSnapshot(onlyMonthly);
@@ -2011,7 +2012,7 @@ ${historyText}
 
 Pergunta atual de ${speakerName}:
 "${userQuestion}"
-
+${conversational ? '\nMODO CONVERSA LIVRE: responda como uma parceira de confiança — natural, inteligente, proativa e descontraída, sem formato robótico; use os dados e o manual acima sempre que ajudarem, dê opinião/sugestões práticas quando fizer sentido e aplique os ensinamentos do admin.\n' : ''}
 Responda APENAS JSON válido: {"replyText": string}`;
 
   const res = await callGeminiWithFallback({
@@ -2316,29 +2317,8 @@ Responda APENAS JSON válido:
       return;
     }
     case 'free_chat': {
-      const freePrompt = `Você é a parceira de IA pessoal e administrativa do *${speakerName}* na *EuDorama* no WhatsApp.
-Você é livre, inteligente, natural, proativa e bem-humorada na medida certa — sem respostas robóticas.${onlyMonthly ? '\nRESTRIÇÃO OBRIGATÓRIA: Iohanna não pode ver nem receber informações sobre contas anuais/não mensais.' : ''}
-
-O que você já aprendeu com o Orion (aplique sempre):
-${formatLearningsBlock()}
-
-Conversa recente:
-${historyText}
-
-Mensagem atual de ${speakerName}:
-"${cleanText}"
-
-Responda de forma natural, útil e direta em português do Brasil (formatado para WhatsApp). Se percebeu que precisa de dados exatos de clientes/finanças do banco, responda que pode consultar ou peça o detalhe mínimo se necessário. Retorne APENAS JSON válido: {"replyText": "string"}`;
-
-      const freeRes = await callGeminiWithFallback({
-        feature: 'privado_credenciais',
-        parts: [{ text: freePrompt }],
-        temperature: 0.45,
-        maxOutputTokens: 1200,
-        jsonMode: true
-      });
-      const replyTxt = String(freeRes.json?.replyText || parsed.replyText || '').trim();
-      await replySelf(event, replyTxt || `Tô por aqui, ${speakerName}! Me fala o que você tá pensando.`);
+      // Conversa livre COM conhecimento completo: manual do sistema + dados ao vivo + etiquetas + conversas + aprendizados
+      await executeDeepTriangulatedQuery(event, cleanText, historyText, speakerName, true);
       return;
     }
     case 'finance_query':
