@@ -6,6 +6,7 @@ import {
   applyChatLabelByName,
   removeChatLabelByName,
   deleteWhatsAppChat,
+  getJidsWithChatLabel,
   getPhoneDigitsVariants,
   getWhatsAppStatus,
   hasChatOrMessageLabel,
@@ -296,6 +297,45 @@ export function initWhatsAppLeadListener() {
   registerIncomingMessageHandler(handleIncomingWhatsAppEvent);
 }
 
+function syncLabeledLeadsFromWhatsApp(): boolean {
+  let added = false;
+  const nowIso = new Date().toISOString();
+  const pairs: Array<{ label: string; stage: 'lead-1' | 'lead-2' }> = [
+    { label: 'lead-1', stage: 'lead-1' },
+    { label: 'lead-2', stage: 'lead-2' }
+  ];
+  for (const { label, stage } of pairs) {
+    for (const jid of getJidsWithChatLabel(label)) {
+      if (!jid || jid.endsWith('@g.us')) continue;
+      const phoneDigits = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
+      if (phoneDigits.length < 8) continue;
+      if (findLeadByEvent(phoneDigits, jid)) continue;
+      const leadId = normalizeLeadPhone(phoneDigits, jid);
+      leadsMap.set(leadId, {
+        id: leadId,
+        phoneNumber: phoneDigits,
+        jid,
+        name: phoneDigits,
+        stage,
+        firstMessageAt: nowIso,
+        lastIncomingAt: nowIso,
+        lastOutgoingAt: null,
+        lastMessageText: '',
+        step1DueAt: nowIso,
+        step1SentAt: stage === 'lead-2' ? nowIso : null,
+        step2DueAt: stage === 'lead-2' ? nowIso : null,
+        step2SentAt: null,
+        deleteDueAt: null,
+        chatDeletedAt: null,
+        repliedAfterFollowup: false,
+        updatedAt: nowIso
+      });
+      added = true;
+    }
+  }
+  return added;
+}
+
 export async function runLeadAutomationCycle(): Promise<{
   checked: number;
   step1Sent: number;
@@ -304,6 +344,7 @@ export async function runLeadAutomationCycle(): Promise<{
   converted: number;
 }> {
   loadLeadsFromFile();
+  if (syncLabeledLeadsFromWhatsApp()) saveLeadsToFile();
   if (leadCycleRunning) {
     return { checked: 0, step1Sent: 0, step2Sent: 0, deleted: 0, converted: 0 };
   }
@@ -395,8 +436,8 @@ export async function getLeadsNotPurchasedList(): Promise<
   Array<WhatsAppLeadRecord & { isProtectedAcompanhar: boolean }>
 > {
   loadLeadsFromFile();
+  let changed = syncLabeledLeadsFromWhatsApp();
   const clientVariants = await getAllClientPhoneVariants(true);
-  let changed = false;
 
   const list: Array<WhatsAppLeadRecord & { isProtectedAcompanhar: boolean }> = [];
   for (const lead of leadsMap.values()) {
