@@ -279,9 +279,15 @@ async function replySelf(event: IncomingWhatsAppMessageEvent, text: string) {
     registerSentSelfText(clean, res.messageId);
     return;
   }
+  if (!res.success) {
+    console.warn(`[Admin Self IA] ⚠️ Falha ao responder via JID ${event.jid}: ${res.error || 'sem detalhes'}. Tentando fallback por telefone ${event.phoneDigits}...`);
+  }
   if (!res.success && event.phoneDigits) {
     const fallback = await sendWhatsAppTextMessage(event.phoneDigits, clean);
     if (fallback.messageId) registerSentSelfText(clean, fallback.messageId);
+    else if (!fallback.success) {
+      console.error(`[Admin Self IA] ❌ Fallback também falhou para ${event.phoneDigits}: ${fallback.error || 'erro desconhecido'}`);
+    }
   }
 }
 
@@ -392,6 +398,117 @@ async function searchClients(params: { clientName?: string | null; phoneSuffix?:
   const activeMatches = matches.filter((m) => !m.deleted);
   if (activeMatches.length >= 1) return activeMatches;
   return matches;
+}
+
+function formatBrazilianPhone(phoneDigits: string): string {
+  const digits = String(phoneDigits || '').replace(/\D/g, '');
+  const with55 = digits.startsWith('55')
+    ? digits
+    : digits.length === 10 || digits.length === 11
+      ? `55${digits}`
+      : digits;
+  if (with55.startsWith('55') && with55.length === 12) {
+    return `+55 ${with55.slice(2, 4)} ${with55.slice(4, 8)}-${with55.slice(8)}`;
+  }
+  if (with55.startsWith('55') && with55.length === 13) {
+    return `+55 ${with55.slice(2, 4)} ${with55.slice(4, 9)}-${with55.slice(9)}`;
+  }
+  return with55 ? `+${with55}` : phoneDigits;
+}
+
+function formatClientDisplayName(rawName: string): string {
+  const clean = String(rawName || '').replace(/\s+/g, ' ').trim();
+  if (!clean || /^\+?\d[\d\s()-]+$/.test(clean)) return 'Cliente WhatsApp';
+  return clean
+    .split(' ')
+    .slice(0, 4)
+    .map((w) => (w.length > 2 ? w[0].toUpperCase() + w.slice(1).toLowerCase() : w.toLowerCase()))
+    .join(' ');
+}
+
+async function findClientByExactPhoneDigits(phoneDigits: string): Promise<any | null> {
+  const variants = new Set(getPhoneDigitsVariants(phoneDigits));
+  if (variants.size === 0) return null;
+  const { data, error } = await supabase
+    .from('clients')
+    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials,game_progress')
+    .order('deleted', { ascending: true });
+  if (error || !Array.isArray(data)) return null;
+  return (
+    data.find((row: any) => {
+      const rowDigits = String(row.phone_number || '').replace(/\D/g, '');
+      return getPhoneDigitsVariants(rowDigits).some((v) => variants.has(v));
+    }) || null
+  );
+}
+
+async function executeCreateClient(
+  event: IncomingWhatsAppMessageEvent,
+  params: {
+    clientName: string | null;
+    phoneNumber: string | null;
+    phoneSuffix: string | null;
+    apps: string[];
+    durationMonths: number;
+  }
+) {
+  const rawPhone = String(params.phoneNumber || params.phoneSuffix || '').replace(/\D/g, '');
+  if (rawPhone.length < 8) {
+    const label = params.clientName ? ` de *${params.clientName}*` : '';
+    await replySelf(
+      event,
+      `Para criar o perfil${label}, me informe o *número de WhatsApp* com DDD (ex: 88999998888).`
+    );
+    return;
+  }
+
+  const existing = await findClientByExactPhoneDigits(rawPhone);
+  if (existing) {
+    if (params.apps.length > 0) {
+      await executeAddOrRenewApps(event, existing, params.apps, params.durationMonths, 'add');
+      return;
+    }
+    await replySelf(
+      event,
+      `Já existe um perfil cadastrado com esse número:\n• *${existing.client_name || 'Sem nome'}* (${existing.phone_number})${existing.deleted ? ' [Lixeira]' : ''}\n\nSe quiser adicionar ou renovar algum aplicativo, é só me dizer qual.`
+    );
+    return;
+  }
+
+  const formattedPhone = formatBrazilianPhone(rawPhone);
+  const displayName = formatClientDisplayName(params.clientName || '');
+  const months = Math.max(1, Number(params.durationMonths || 1));
+
+  const { data: created, error } = await supabase
+    .from('clients')
+    .insert({
+      client_name: displayName,
+      phone_number: formattedPhone,
+      subscriptions: [],
+      duration_months: months,
+      deleted: false,
+      manual_credentials: {},
+      game_progress: {}
+    })
+    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials,game_progress')
+    .single();
+
+  if (error || !created) {
+    await replySelf(event, `❌ Erro ao criar perfil no Supabase: ${error?.message || 'falha desconhecida'}`);
+    return;
+  }
+
+  console.log(`[Admin Self IA] 🆕 Novo perfil criado: ${created.client_name} (${created.phone_number})`);
+
+  if (params.apps.length > 0) {
+    await executeAddOrRenewApps(event, created, params.apps, months, 'add');
+    return;
+  }
+
+  await replySelf(
+    event,
+    `🆕 *Perfil criado com sucesso!*\n\n• Nome: *${created.client_name}*\n• WhatsApp: *${created.phone_number}*\n\nSe quiser adicionar algum aplicativo, é só pedir.`
+  );
 }
 
 async function resolveSingleClientOrAsk(
@@ -1486,6 +1603,9 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
 
   const speakerName = getAdminSpeakerName(event.phoneDigits, event.fromMe);
   const onlyMonthly = speakerName === 'Iohanna';
+  console.log(
+    `[Admin Self IA] 📩 Mensagem de ${speakerName} | phone=${event.phoneDigits} | fromMe=${event.fromMe} | jid=${event.jid} | texto="${cleanText.slice(0, 60)}"`
+  );
 
   if (onlyMonthly && mentionsNonMonthlyPlan(cleanText)) {
     await replySelf(
@@ -1528,7 +1648,8 @@ ${historyText}
 "${cleanText}"
 
 Escolha EXATAMENTE uma action:
-- "add_app": adicionar/ativar app(s) na conta de uma cliente.
+- "create_client": criar/cadastrar uma nova cliente no sistema (com ou sem aplicativo junto, ex: "crie a cliente Maria 88999998888 e adicione Viki", "cadastre o numero 85988887777 com iqiyi", "crie o perfil da cliente Ana").
+- "add_app": adicionar/ativar app(s) na conta de uma cliente que já existe.
 - "renew_app": renovar app(s) existente(s) na conta de uma cliente.
 - "remove_app": remover app(s) da conta de uma cliente.
 - "move_to_trash": mover uma cliente para a lixeira (ex: "mande a Maria para a lixeira", "coloca a cliente final 1234 na lixeira").
@@ -1544,8 +1665,9 @@ Escolha EXATAMENTE uma action:
 
 Responda APENAS JSON válido:
 {
-  "action": "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "general_reply",
+  "action": "create_client" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "general_reply",
   "clientName": string | null,
+  "phoneNumber": string | null,
   "phoneSuffix": string | null,
   "apps": Array<"viki" | "iqiyi" | "wetv" | "kocowa" | "dramabox" | "youku">,
   "durationMonths": number | null,
@@ -1560,13 +1682,36 @@ Responda APENAS JSON válido:
 }`;
 
   const parsed = await callGeminiAdminJson(prompt);
-  if (!parsed?.action) return;
+  if (!parsed?.action) {
+    console.warn(`[Admin Self IA] ⚠️ Gemini não retornou action para ${speakerName}: "${cleanText.slice(0, 80)}"`);
+    await replySelf(event, `Oi, ${speakerName}! Tive uma instabilidade rápida ao processar seu pedido. Pode tentar enviar novamente?`);
+    return;
+  }
 
   const apps: string[] = Array.isArray(parsed.apps) ? parsed.apps : [];
   const clientName = parsed.clientName || null;
+  const phoneNumber = parsed.phoneNumber || null;
   const phoneSuffix = parsed.phoneSuffix || null;
 
+  if (onlyMonthly && Number(parsed.durationMonths || 1) > 1) {
+    await replySelf(
+      event,
+      `Oi, Iohanna! 😊 Eu não tenho permissão para criar ou gerenciar contas anuais/não mensais — posso te ajudar apenas com planos mensais!`
+    );
+    return;
+  }
+
   switch (parsed.action) {
+    case 'create_client': {
+      await executeCreateClient(event, {
+        clientName,
+        phoneNumber,
+        phoneSuffix,
+        apps,
+        durationMonths: parsed.durationMonths || 1
+      });
+      return;
+    }
     case 'clarify':
     case 'general_reply': {
       await replySelf(event, parsed.replyText || 'Não entendi bem o pedido. Pode me dizer o que você precisa?');
