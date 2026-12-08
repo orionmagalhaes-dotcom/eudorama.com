@@ -429,6 +429,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
   const [activePromoTemplateStep, setActivePromoTemplateStep] = useState<1 | 2 | 3>(1);
   const [reactivationTemplateDirty, setReactivationTemplateDirty] = useState(false);
   const [reactivationDailyLimitDraft, setReactivationDailyLimitDraft] = useState<number>(2);
+  const [reactivationDailyLimitDirty, setReactivationDailyLimitDirty] = useState(false);
   const [reactivationExpandedId, setReactivationExpandedId] = useState<string | null>(null);
   const [sendingReactivationId, setSendingReactivationId] = useState<string | null>(null);
 
@@ -443,6 +444,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
   const [clientPromoTemplateDraft, setClientPromoTemplateDraft] = useState(DEFAULT_CLIENT_PROMO_TEMPLATE);
   const [clientPromoTemplateDirty, setClientPromoTemplateDirty] = useState(false);
   const [clientPromoDailyLimitDraft, setClientPromoDailyLimitDraft] = useState<number>(2);
+  const [clientPromoDailyLimitDirty, setClientPromoDailyLimitDirty] = useState(false);
   const [clientPromoExpandedId, setClientPromoExpandedId] = useState<string | null>(null);
   const [sendingClientPromoId, setSendingClientPromoId] = useState<string | null>(null);
   const [reactivationStep2PriceDraft, setReactivationStep2PriceDraft] = useState<number>(29.9);
@@ -489,13 +491,13 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
         if (data.scheduler?.reactivationTemplate3 && !reactivationTemplateDirty) {
           setReactivationTemplate3Draft(data.scheduler.reactivationTemplate3);
         }
-        if (typeof data.scheduler?.reactivationDailyLimit === 'number') {
+        if (typeof data.scheduler?.reactivationDailyLimit === 'number' && !reactivationDailyLimitDirty) {
           setReactivationDailyLimitDraft(data.scheduler.reactivationDailyLimit);
         }
         if (data.scheduler?.clientPromoTemplate && !clientPromoTemplateDirty) {
           setClientPromoTemplateDraft(data.scheduler.clientPromoTemplate);
         }
-        if (typeof data.scheduler?.clientPromoDailyLimit === 'number') {
+        if (typeof data.scheduler?.clientPromoDailyLimit === 'number' && !clientPromoDailyLimitDirty) {
           setClientPromoDailyLimitDraft(data.scheduler.clientPromoDailyLimit);
         }
         if (!promoValuesDirty) {
@@ -984,6 +986,14 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
       const data = await res.json();
       if (res.ok && data.success && data.scheduler) {
         setServerStatus((prev) => ({ ...prev, scheduler: data.scheduler }));
+        if (typeof patch.reactivationDailyLimit === 'number') {
+          setReactivationDailyLimitDraft(data.scheduler.reactivationDailyLimit ?? patch.reactivationDailyLimit);
+          setReactivationDailyLimitDirty(false);
+        }
+        if (typeof patch.clientPromoDailyLimit === 'number') {
+          setClientPromoDailyLimitDraft(data.scheduler.clientPromoDailyLimit ?? patch.clientPromoDailyLimit);
+          setClientPromoDailyLimitDirty(false);
+        }
       } else {
         alert('Não foi possível atualizar a configuração no servidor.');
       }
@@ -2167,6 +2177,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                       type="button"
                       disabled={configSaving || serverOnline === false}
                       onClick={() => {
+                        setClientPromoDailyLimitDirty(false);
                         setClientPromoDailyLimitDraft(preset);
                         void handleUpdateSchedulerConfig({ clientPromoDailyLimit: preset });
                       }}
@@ -2184,7 +2195,10 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                     min={1}
                     max={100}
                     value={clientPromoDailyLimitDraft}
-                    onChange={(e) => setClientPromoDailyLimitDraft(Math.max(1, Math.min(100, Number(e.target.value) || 1)))}
+                    onChange={(e) => {
+                      setClientPromoDailyLimitDirty(true);
+                      setClientPromoDailyLimitDraft(Math.max(1, Math.min(100, Number(e.target.value) || 1)));
+                    }}
                     className="w-20 px-3 py-1.5 bg-gray-50 dark:bg-slate-800 rounded-xl text-xs font-black border border-gray-200 dark:border-slate-700 text-center"
                   />
                   <button
@@ -2554,6 +2568,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                   type="button"
                   disabled={configSaving || serverOnline === false}
                   onClick={() => {
+                    setReactivationDailyLimitDirty(false);
                     setReactivationDailyLimitDraft(preset);
                     void handleUpdateSchedulerConfig({ reactivationDailyLimit: preset });
                   }}
@@ -2571,7 +2586,10 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                 min={1}
                 max={100}
                 value={reactivationDailyLimitDraft}
-                onChange={(e) => setReactivationDailyLimitDraft(Math.max(1, Math.min(100, Number(e.target.value) || 1)))}
+                onChange={(e) => {
+                  setReactivationDailyLimitDirty(true);
+                  setReactivationDailyLimitDraft(Math.max(1, Math.min(100, Number(e.target.value) || 1)));
+                }}
                 className="w-20 px-3 py-1.5 bg-gray-50 dark:bg-slate-800 rounded-xl text-xs font-black border border-gray-200 dark:border-slate-700 text-center"
               />
               <button
