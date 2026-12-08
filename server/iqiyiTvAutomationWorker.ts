@@ -308,17 +308,29 @@ export const runIqiyiTvAutomationJob = async (
         `${proxy ? 'Navegador iniciado com proxy configurado' : 'Navegador iniciado'} usando perfil isolado da credencial.`
       )
     );
-    const sessionWasConfirmed = hasConfirmedSession(sessionLease.profileDir);
+    let sessionWasConfirmed = hasConfirmedSession(sessionLease.profileDir);
+    if (!sessionWasConfirmed) {
+      const iqCookies = await context.cookies('https://www.iq.com').catch(() => []);
+      const hasAuthCookie = iqCookies.some((c: any) => (c.name === 'P00001' || c.name === 'P00003') && String(c.value || '').length > 5);
+      if (hasAuthCookie) {
+        saveConfirmedSession(sessionLease.profileDir, payload.credentialEmail);
+        sessionWasConfirmed = true;
+      }
+    }
     let hasLoginLanding = false;
 
     if (!sessionWasConfirmed) {
       push(updateStep(status, STEP_KEYS.login, 'running', 'Autenticando a credencial IQIYI...'));
-      await page.goto('https://www.iq.com/brLogin', { waitUntil: 'domcontentloaded', timeout: 120000 });
-      await page.waitForTimeout(2500);
+      await page.goto('https://www.iq.com/brLogin', { waitUntil: 'load', timeout: 120000 }).catch(() =>
+        page.goto('https://www.iq.com/brLogin', { waitUntil: 'domcontentloaded', timeout: 120000 })
+      );
+      await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+      await page.waitForTimeout(1500);
       await dismissCookieBanner(page);
 
       const loginLandingBtn = page
-        .getByRole('button', { name: /^(sign in|log in|iniciar sess[aã]o(\s+agora)?)$/i })
+        .locator('button.button')
+        .or(page.getByRole('button', { name: /^(sign in|log in|iniciar sess[aã]o(\s+agora)?)$/i }))
         .or(page.getByText(/^(sign in|log in|iniciar sess[aã]o(\s+agora)?)$/i));
       hasLoginLanding =
         page.url().includes('brLogin') &&
@@ -326,41 +338,38 @@ export const runIqiyiTvAutomationJob = async (
         (await loginLandingBtn.first().isVisible().catch(() => false));
 
       if (hasLoginLanding) {
-        await dismissCookieBanner(page);
-        await loginLandingBtn.first().click({ timeout: 5000 }).catch(() => loginLandingBtn.first().click({ force: true, timeout: 5000 }));
-        await page.waitForTimeout(1200);
-
         const loginModal = page.locator('#login-sdk-container');
-
         const passOptionBtn = loginModal
           .locator('.passport-btn-login:has(.passport-icon_password), .passport-btn:has(.passport-icon_password)')
           .or(loginModal.locator('.passport-btn', { hasText: /password|palavra-passe|palavra passe|senha/i }))
           .or(loginModal.getByText(/log in with password|sign in with password|iniciar sess[aã]o com palavra-passe|entrar com senha/i));
 
-        try {
-          await passOptionBtn.first().waitFor({ state: 'visible', timeout: 6000 });
-        } catch {
-          // Caso o banner de cookies tenha bloqueado o primeiro clique, fecha cookies + usa IA de visão se precisar
+        // O SDK de login da IQIYI pode hidratar após o load inicial; tenta clicar até 5x com espera
+        let foundPass = false;
+        for (let attempt = 0; attempt < 5 && !foundPass; attempt++) {
           await dismissCookieBanner(page);
           if (await loginLandingBtn.first().isVisible().catch(() => false)) {
-            await loginLandingBtn.first().click({ force: true, timeout: 5000 }).catch(() => {});
-          }
-          let foundPass = await passOptionBtn.first().waitFor({ state: 'visible', timeout: 4000 }).then(() => true).catch(() => false);
-          for (let aiTry = 0; !foundPass && aiTry < 2; aiTry++) {
-            const recovered = await tryAiVisionRecovery(
-              page,
-              'Fechar qualquer banner de cookies, abrir o modal de login (Iniciar sessão) e selecionar a opção de entrar com palavra-passe/senha.'
+            await loginLandingBtn.first().scrollIntoViewIfNeeded().catch(() => {});
+            await loginLandingBtn.first().click({ timeout: 4000 }).catch(() =>
+              loginLandingBtn.first().click({ force: true, timeout: 4000 }).catch(() => {})
             );
-            if (!recovered) break;
+          }
+          foundPass = await passOptionBtn.first().waitFor({ state: 'visible', timeout: 4000 }).then(() => true).catch(() => false);
+          if (!foundPass && attempt >= 2) {
+            await tryAiVisionRecovery(
+              page,
+              'Fechar qualquer banner de cookies, clicar no botão verde Iniciar sessão agora (ou Sign in) e abrir as opções de login por palavra-passe.'
+            );
             foundPass = await passOptionBtn.first().waitFor({ state: 'visible', timeout: 4000 }).then(() => true).catch(() => false);
           }
-          if (!foundPass) {
-            const visibleLoginText = String(await loginModal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-            const fs = await import('fs');
-            if (!fs.existsSync('artifacts')) fs.mkdirSync('artifacts', { recursive: true });
-            await page.screenshot({ path: 'artifacts/iqiyi_tv_password_option_missing.png', fullPage: true }).catch(() => undefined);
-            throw new Error(`Opcao de login por palavra-passe nao encontrada na IQIYI. Tela: ${visibleLoginText || 'sem conteudo'}`);
-          }
+        }
+
+        if (!foundPass) {
+          const visibleLoginText = String(await loginModal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+          const fs = await import('fs');
+          if (!fs.existsSync('artifacts')) fs.mkdirSync('artifacts', { recursive: true });
+          await page.screenshot({ path: 'artifacts/iqiyi_tv_password_option_missing.png', fullPage: true }).catch(() => undefined);
+          throw new Error(`Opcao de login por palavra-passe nao encontrada na IQIYI. Tela: ${visibleLoginText || 'sem conteudo'}`);
         }
 
       await passOptionBtn.first().click({ force: true });
