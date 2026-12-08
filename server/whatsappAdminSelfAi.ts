@@ -22,7 +22,7 @@ import {
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import { callGeminiWithFallback } from './geminiClient.ts';
-import { isAuthorizedAdminPhone } from './adminAccess.ts';
+import { getAdminSpeakerName, isAuthorizedAdminPhone } from './adminAccess.ts';
 import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
 import { getSystemAndAiUsageSnapshot } from './usageTracker.ts';
 import { getSchedulerLogs, getSchedulerState } from './whatsappChargeScheduler.ts';
@@ -1219,7 +1219,8 @@ async function getPaymentsSummaryForDate(targetDateKey: string, allClients: any[
 async function executeDeepTriangulatedQuery(
   event: IncomingWhatsAppMessageEvent,
   userQuestion: string,
-  historyText: string
+  historyText: string,
+  speakerName: 'Orion' | 'Iohanna'
 ) {
   const s = await buildLiveFinanceSnapshot();
   const appBreakdownText = Object.entries(s.byApp)
@@ -1348,11 +1349,12 @@ async function executeDeepTriangulatedQuery(
   const ws = getWhatsAppStatus();
   const usage = getSystemAndAiUsageSnapshot();
 
-  const prompt = `Você é a inteligência central privada do sistema EuDorama (eudorama.com), falando EXCLUSIVAMENTE com o dono (Orion) no WhatsApp dele.
+  const prompt = `Você é a inteligência central privada do sistema EuDorama (eudorama.com), falando neste momento com *${speakerName}* (um dos administradores autorizados) no WhatsApp.
+Trate a pessoa sempre pelo nome *${speakerName}* de forma natural.
 Você tem acesso COMPLETO aos dados reais e ao manual de regras do sistema abaixo.
 
 INSTRUÇÕES DE TRIANGULAÇÃO PROFUNDA:
-1. Entenda exatamente a intenção da pergunta do Orion (mesmo informal) e cruze TODAS as fontes abaixo: Clientes Ativos, Lixeira, Assinaturas (ini, vence, pago), Credenciais, Etiquetas do WhatsApp, history_logs, Logs de Cobrança, Leads, Infraestrutura e Regras Financeiras.
+1. Entenda exatamente a intenção da pergunta de ${speakerName} (mesmo informal) e cruze TODAS as fontes abaixo: Clientes Ativos, Lixeira, Assinaturas (ini, vence, pago), Credenciais, Etiquetas do WhatsApp, history_logs, Logs de Cobrança, Leads, Infraestrutura e Regras Financeiras.
 2. Nunca invente nomes, datas, valores ou contagens. Ao contar "quantas pessoas", deduplice por cliente; ao contar "quantos apps", conte cada assinatura.
 3. Para valores/divisões, aplique as regras exatas (Viki/Kocowa/IQIYI/DramaBox = 70% Orion / 30% Iohanna; WeTV/Youku = 30% Orion / 70% Iohanna; Promoções = sempre 70% Orion / 30% Iohanna).
 4. Se alguma informação estiver parcial ou ambígua na base (ex.: pagamento antigo sem log no history_logs), seja 100% transparente explicando o que foi cruzado.
@@ -1402,7 +1404,7 @@ ${formatLearningsBlock()}
 Histórico recente da conversa:
 ${historyText}
 
-Pergunta atual do Orion:
+Pergunta atual de ${speakerName}:
 "${userQuestion}"
 
 Responda APENAS JSON válido: {"replyText": string}`;
@@ -1449,6 +1451,8 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
     }
   }
 
+  const speakerName = getAdminSpeakerName(event.phoneDigits, event.fromMe);
+
   const history = getSenderHistory(event);
   const cutoff = Date.now() - 30 * 60 * 1000;
   while (history.length > 0 && history[0].ts < cutoff) {
@@ -1460,11 +1464,12 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
 
   const historyText = history
     .slice(-8)
-    .map((t) => `${t.role === 'admin' ? 'Admin' : 'Assistente'}: ${t.text}`)
+    .map((t) => `${t.role === 'admin' ? speakerName : 'Assistente'}: ${t.text}`)
     .join('\n');
 
-  const prompt = `Você é o assistente administrativo privado da EuDorama falando EXCLUSIVAMENTE com o dono no WhatsApp pessoal dele.
-Analise a conversa recente e a última mensagem do Admin para identificar o comando ou dúvida.
+  const prompt = `Você é o assistente administrativo privado da EuDorama falando com *${speakerName}* (administrador autorizado) no WhatsApp.
+Quando responder diretamente (clarify/general_reply), trate a pessoa pelo nome *${speakerName}*.
+Analise a conversa recente e a última mensagem de ${speakerName} para identificar o comando ou dúvida.
 
 Apps oficiais do sistema (chaves válidas):
 - "viki" (Viki Pass - R$ 24,90)
@@ -1527,7 +1532,7 @@ Responda APENAS JSON válido:
     }
     case 'finance_query':
     case 'system_knowledge': {
-      await executeDeepTriangulatedQuery(event, cleanText, historyText);
+      await executeDeepTriangulatedQuery(event, cleanText, historyText, speakerName);
       return;
     }
     case 'learn_note': {
