@@ -2,12 +2,15 @@ import fs from 'fs';
 import path from 'path';
 import { getServerSupabase } from './supabaseServer.ts';
 import {
+  getChatLabelsForContact,
+  getChatTranscript,
   getPhoneDigitsVariants,
   getWhatsAppStatus,
   hasChatOrMessageLabel,
   registerIncomingMessageHandler,
   removeChatLabelByName,
   replyToGroupMessage,
+  requestOnDemandChatHistory,
   sendWhatsAppTextMessage,
   type IncomingWhatsAppMessageEvent
 } from './whatsappService.ts';
@@ -27,6 +30,11 @@ import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
 import { getSystemAndAiUsageSnapshot } from './usageTracker.ts';
 import { getSchedulerLogs, getSchedulerState } from './whatsappChargeScheduler.ts';
 import { getLeadsNotPurchasedList } from './whatsappLeadManager.ts';
+import {
+  executeAcompanharSend,
+  getLatestAcompanharPlan,
+  reviewAcompanharContacts
+} from './whatsappAcompanharAi.ts';
 
 const supabase = getServerSupabase();
 const LEARNINGS_FILE = path.resolve(process.cwd(), 'artifacts/admin-ai-learnings.json');
@@ -512,6 +520,130 @@ async function executeCreateClient(
     event,
     `🆕 *Perfil criado com sucesso!*\n\n• Nome: *${created.client_name}*\n• WhatsApp: *${created.phone_number}*\n\nSe quiser adicionar algum aplicativo, é só pedir.`
   );
+}
+
+async function replySelfChunked(event: IncomingWhatsAppMessageEvent, fullText: string) {
+  const MAX_LEN = 3800;
+  const clean = fullText.trim();
+  if (clean.length <= MAX_LEN) {
+    await replySelf(event, clean);
+    return;
+  }
+  const blocks = clean.split('\n\n');
+  let buffer = '';
+  for (const b of blocks) {
+    if (!buffer) {
+      buffer = b;
+    } else if (buffer.length + 2 + b.length <= MAX_LEN) {
+      buffer += '\n\n' + b;
+    } else {
+      await replySelf(event, buffer);
+      buffer = b;
+    }
+  }
+  if (buffer) await replySelf(event, buffer);
+}
+
+async function executeReadSingleChatContext(
+  event: IncomingWhatsAppMessageEvent,
+  params: { clientName: string | null; phoneNumber: string | null; phoneSuffix: string | null; userQuestion: string; speakerName: string; onlyMonthly: boolean }
+) {
+  let targetPhone = String(params.phoneNumber || '').replace(/\D/g, '');
+  let client: any = null;
+
+  if (targetPhone.length >= 8) {
+    client = await findClientByExactPhoneDigits(targetPhone);
+  } else if (params.clientName || params.phoneSuffix) {
+    const matches = await searchClients({ clientName: params.clientName, phoneSuffix: params.phoneSuffix });
+    if (matches.length === 1) {
+      client = matches[0];
+      targetPhone = String(client.phone_number || '').replace(/\D/g, '');
+    } else if (matches.length > 1) {
+      client = await resolveSingleClientOrAsk(event, params.clientName, params.phoneSuffix);
+      if (!client) return;
+      targetPhone = String(client.phone_number || '').replace(/\D/g, '');
+    } else if (params.phoneSuffix) {
+      const leads = await getLeadsNotPurchasedList().catch(() => []);
+      const sfx = String(params.phoneSuffix).replace(/\D/g, '');
+      const leadMatch = leads.find((l) => l.phoneNumber.endsWith(sfx));
+      if (leadMatch) targetPhone = leadMatch.phoneNumber;
+    }
+  }
+
+  if (targetPhone.length < 8) {
+    await replySelf(event, 'De qual contato você quer que eu leia a conversa? Me informe o *nome*, o *número completo* ou os *últimos 4 dígitos*.');
+    return;
+  }
+
+  if (params.onlyMonthly && client) {
+    const rawSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+    const monthlySubs = filterMonthlySubs(rawSubs, client.duration_months || 1);
+    if (rawSubs.length > 0 && monthlySubs.length === 0) {
+      await replySelf(event, 'Oi, Iohanna! 😊 Eu não tenho permissão para compartilhar informações sobre contas não mensais/anuais.');
+      return;
+    }
+  }
+
+  const normalizedPhone = targetPhone.startsWith('55') ? targetPhone : `55${targetPhone}`;
+  const jid = `${normalizedPhone}@s.whatsapp.net`;
+  let transcript = getChatTranscript(jid);
+  const gp = (client?.game_progress || {}) as Record<string, any>;
+  if (transcript.length < 3) {
+    if (transcript.length > 0) {
+      const oldest = transcript[0];
+      await requestOnDemandChatHistory({
+        jid: oldest.remoteJid || jid,
+        anchorMsgId: oldest.id,
+        anchorFromMe: oldest.fromMe,
+        anchorTimestampMs: oldest.timestampMs,
+        count: 25,
+        waitMs: 2500
+      });
+    } else if (gp._client_promo_last_msg_id && gp._client_promo_last_msg_ts) {
+      await requestOnDemandChatHistory({
+        jid: gp._client_promo_last_jid || jid,
+        anchorMsgId: String(gp._client_promo_last_msg_id),
+        anchorFromMe: true,
+        anchorTimestampMs: Number(gp._client_promo_last_msg_ts) * 1000,
+        count: 25,
+        waitMs: 2500
+      });
+    } else if (gp._reactivation_last_msg_id && gp._reactivation_last_msg_ts) {
+      await requestOnDemandChatHistory({
+        jid: gp._reactivation_last_jid || jid,
+        anchorMsgId: String(gp._reactivation_last_msg_id),
+        anchorFromMe: true,
+        anchorTimestampMs: Number(gp._reactivation_last_msg_ts) * 1000,
+        count: 25,
+        waitMs: 2500
+      });
+    }
+    transcript = getChatTranscript(jid);
+  }
+
+  const labels = getChatLabelsForContact(jid);
+  const transcriptLines = transcript.length
+    ? transcript
+        .slice(-25)
+        .map((m) => `[${new Date(m.timestampMs - 3 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ')}] ${m.fromMe ? 'EuDorama' : 'Cliente'}: ${[m.mediaLabel, m.text].filter(Boolean).join(' ')}`)
+        .join('\n')
+    : '(Nenhuma mensagem sincronizada do aparelho para este chat até o momento)';
+
+  const prompt = `Você é o assistente administrativo da EuDorama falando com *${params.speakerName}*.
+Pedido do admin: "${params.userQuestion}"
+
+Dados do contato:
+- Nome: ${client?.client_name || 'Não cadastrado em clients'}
+- Telefone: ${formatBrazilianPhone(normalizedPhone)}
+- Etiquetas no WhatsApp: ${labels.join(', ') || 'nenhuma'}
+- Status no banco: ${!client ? 'Lead/Não cadastrado' : client.deleted ? 'Ex-cliente na lixeira' : `Ativo (${(client.subscriptions || []).length} assinatura(s))`}
+- Conversa no WhatsApp (${transcript.length} mensagens carregadas):
+${transcriptLines}
+
+Faça um resumo claro do que você entendeu dessa conversa e, se fizer sentido, sugira uma mensagem amigável que o admin pode enviar. Responda APENAS JSON válido: {"replyText": "string"}`;
+
+  const res = await callGeminiAdminJson(prompt, 1200);
+  await replySelf(event, res?.replyText || `Encontrei ${transcript.length} mensagem(ns) salvas para ${formatBrazilianPhone(normalizedPhone)} (etiquetas: ${labels.join(', ') || 'nenhuma'}).`);
 }
 
 async function resolveSingleClientOrAsk(
@@ -1632,6 +1764,14 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
     .map((t) => `${t.role === 'admin' ? speakerName : 'Assistente'}: ${t.text}`)
     .join('\n');
 
+  const pendingAcomp = getLatestAcompanharPlan(speakerName);
+  const pendingAcompContext =
+    pendingAcomp && pendingAcomp.toSend.length > 0
+      ? `\nPlano pendente da etiqueta ACOMPANHAR (${pendingAcomp.toSend.length} mensagens aguardando aprovação):\n` +
+        pendingAcomp.toSend.map((i) => `  ${i.index}. ${i.name} (${i.formattedPhone})`).join('\n') +
+        '\n'
+      : '';
+
   const prompt = `Você é o assistente administrativo privado da EuDorama falando com *${speakerName}* (administrador autorizado) no WhatsApp.
 Quando responder diretamente (clarify/general_reply), trate a pessoa pelo nome *${speakerName}*.
 Analise a conversa recente e a última mensagem de ${speakerName} para identificar o comando ou dúvida.
@@ -1646,11 +1786,14 @@ Apps oficiais do sistema (chaves válidas):
 
 Histórico recente:
 ${historyText}
-
+${pendingAcompContext}
 Última mensagem do Admin:
 "${cleanText}"
 
 Escolha EXATAMENTE uma action:
+- "acompanhar_review": ler e analisar o contexto das conversas do WhatsApp Business marcadas com a etiqueta "ACOMPANHAR" (ex: clientes que não pagaram, pediram chave PIX, pararam de responder), resumir o que entendeu de cada conversa e mostrar quais mensagens amigáveis pretende enviar (ex: "analise os clientes com acompanhar", "veja quem está em acompanhar sem pagar", "cobre de forma amigável o pessoal de acompanhar", "quais mensagens você vai enviar para quem está em acompanhar?").
+- "acompanhar_send": disparar/enviar as mensagens amigáveis da lista pendente de "ACOMPANHAR" quando o admin aprovar todas, aprovar apenas alguns números/nomes ou pedir alteração em alguma mensagem antes de enviar (ex: "sim, pode enviar", "envie todas", "envie só a 1, 3 e 5", "mande todas menos a 2", "envie só para a Jeanne e a Suelene", "troque a mensagem da 2 para X e envie").
+- "read_chat": ler e resumir o contexto da conversa do WhatsApp Business de UM contato/cliente específico (ex: "leia a conversa da cliente Maria", "o que aconteceu na conversa com o final 3966?").
 - "create_client": criar/cadastrar uma nova cliente no sistema (com ou sem aplicativo junto, ex: "crie a cliente Maria 88999998888 e adicione Viki", "cadastre o numero 85988887777 com iqiyi", "crie o perfil da cliente Ana").
 - "add_app": adicionar/ativar app(s) na conta de uma cliente que já existe.
 - "renew_app": renovar app(s) existente(s) na conta de uma cliente.
@@ -1668,7 +1811,7 @@ Escolha EXATAMENTE uma action:
 
 Responda APENAS JSON válido:
 {
-  "action": "create_client" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "general_reply",
+  "action": "acompanhar_review" | "acompanhar_send" | "read_chat" | "create_client" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "general_reply",
   "clientName": string | null,
   "phoneNumber": string | null,
   "phoneSuffix": string | null,
@@ -1681,10 +1824,13 @@ Responda APENAS JSON válido:
   "splitSecondary": number | null,
   "learningMode": "add" | "list" | "remove" | null,
   "learningText": string | null,
+  "acompanharIncludeIndices": Array<number> | null,
+  "acompanharExcludeIndices": Array<number> | null,
+  "acompanharOverrides": Array<{"index": number, "message": string}> | null,
   "replyText": string | null
 }`;
 
-  const parsed = await callGeminiAdminJson(prompt);
+  const parsed = await callGeminiAdminJson(prompt, 1000);
   if (!parsed?.action) {
     console.warn(`[Admin Self IA] ⚠️ Gemini não retornou action para ${speakerName}: "${cleanText.slice(0, 80)}"`);
     await replySelf(event, `Oi, ${speakerName}! Tive uma instabilidade rápida ao processar seu pedido. Pode tentar enviar novamente?`);
@@ -1705,6 +1851,37 @@ Responda APENAS JSON válido:
   }
 
   switch (parsed.action) {
+    case 'acompanhar_review': {
+      await replySelf(event, `🔍 Lendo e analisando o contexto das conversas com etiqueta *ACOMPANHAR*, aguarde alguns instantes...`);
+      const plan = await reviewAcompanharContacts({ onlyMonthly, speakerName });
+      await replySelfChunked(event, plan.formattedReport);
+      return;
+    }
+    case 'acompanhar_send': {
+      const plan = getLatestAcompanharPlan(speakerName);
+      if (plan && plan.toSend.length > 1) {
+        await replySelf(event, `📨 Iniciando o envio amigável com pausa de segurança entre cada conversa...`);
+      }
+      const sendResult = await executeAcompanharSend({
+        speakerName,
+        selectedIndices: Array.isArray(parsed.acompanharIncludeIndices) ? parsed.acompanharIncludeIndices : null,
+        excludeIndices: Array.isArray(parsed.acompanharExcludeIndices) ? parsed.acompanharExcludeIndices : null,
+        customOverrides: Array.isArray(parsed.acompanharOverrides) ? parsed.acompanharOverrides : null
+      });
+      await replySelfChunked(event, sendResult.replyText);
+      return;
+    }
+    case 'read_chat': {
+      await executeReadSingleChatContext(event, {
+        clientName,
+        phoneNumber,
+        phoneSuffix,
+        userQuestion: cleanText,
+        speakerName,
+        onlyMonthly
+      });
+      return;
+    }
     case 'create_client': {
       await executeCreateClient(event, {
         clientName,
