@@ -22,7 +22,7 @@ import {
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import { callGeminiWithFallback } from './geminiClient.ts';
-import { getAdminSpeakerName, isAuthorizedAdminPhone } from './adminAccess.ts';
+import { getAdminSpeakerName, isAuthorizedAdminPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
 import { getSystemAndAiUsageSnapshot } from './usageTracker.ts';
 import { getSchedulerLogs, getSchedulerState } from './whatsappChargeScheduler.ts';
@@ -624,8 +624,18 @@ async function executeRemoveApps(event: IncomingWhatsAppMessageEvent, client: an
   );
 }
 
-async function executeGetCredentials(event: IncomingWhatsAppMessageEvent, client: any, apps: string[]) {
-  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+function filterMonthlySubs(subs: string[], defaultDuration: number): string[] {
+  return subs.filter((s) => (parseInt(s.split('|')[3] || String(defaultDuration || 1)) || 1) === 1);
+}
+
+async function executeGetCredentials(
+  event: IncomingWhatsAppMessageEvent,
+  client: any,
+  apps: string[],
+  onlyMonthly = false
+) {
+  const allSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+  const subs = onlyMonthly ? filterMonthlySubs(allSubs, client.duration_months || 1) : allSubs;
   const { data: credsData } = await supabase
     .from('credentials')
     .select('id,service,email,password,is_visible');
@@ -659,8 +669,14 @@ async function executeGetCredentials(event: IncomingWhatsAppMessageEvent, client
   );
 }
 
-async function executeGetExpiry(event: IncomingWhatsAppMessageEvent, client: any, apps: string[]) {
-  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+async function executeGetExpiry(
+  event: IncomingWhatsAppMessageEvent,
+  client: any,
+  apps: string[],
+  onlyMonthly = false
+) {
+  const allSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+  const subs = onlyMonthly ? filterMonthlySubs(allSubs, client.duration_months || 1) : allSubs;
   if (subs.length === 0) {
     await replySelf(
       event,
@@ -856,7 +872,7 @@ async function executeCalculateCommission(
   );
 }
 
-async function buildLiveFinanceSnapshot() {
+async function buildLiveFinanceSnapshot(onlyMonthly = false) {
   const [{ data: clientsData }, { data: credsData }, { data: historyData }] = await Promise.all([
     supabase
       .from('clients')
@@ -926,7 +942,11 @@ async function buildLiveFinanceSnapshot() {
   };
 
   for (const client of allClients) {
-    const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+    const rawSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+    const subs = onlyMonthly ? filterMonthlySubs(rawSubs, client.duration_months || 1) : rawSubs;
+    if (onlyMonthly && rawSubs.length > 0 && subs.length === 0) {
+      continue; // Oculta clientes exclusivamente não mensais para a Iohanna
+    }
 
     if (client.deleted) {
       const progress = client.game_progress || {};
@@ -1141,7 +1161,7 @@ function parseRequestedDateKey(question: string): { dateKey: string; label: stri
   return null;
 }
 
-async function getPaymentsSummaryForDate(targetDateKey: string, allClients: any[], recentLogs: any[]) {
+async function getPaymentsSummaryForDate(targetDateKey: string, allClients: any[], recentLogs: any[], onlyMonthly: boolean = false) {
   let logsToUse = recentLogs;
   const targetMs = new Date(`${targetDateKey}T12:00:00-03:00`).getTime();
   if (!Number.isNaN(targetMs) && Date.now() - targetMs > 58 * 86400_000) {
@@ -1159,7 +1179,11 @@ async function getPaymentsSummaryForDate(targetDateKey: string, allClients: any[
   const appCounts: Record<string, number> = {};
 
   for (const client of allClients) {
-    const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+    const rawSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+    const subs = onlyMonthly ? filterMonthlySubs(rawSubs, client.duration_months || 1) : rawSubs;
+    if (onlyMonthly && rawSubs.length > 0 && subs.length === 0) {
+      continue; // Oculta clientes exclusivamente não mensais para a Iohanna
+    }
     for (const s of subs) {
       const p = s.split('|');
       const sName = CANONICAL_TO_NAME[getCanonicalServiceKey(p[0])] || p[0];
@@ -1222,7 +1246,8 @@ async function executeDeepTriangulatedQuery(
   historyText: string,
   speakerName: 'Orion' | 'Iohanna'
 ) {
-  const s = await buildLiveFinanceSnapshot();
+  const onlyMonthly = speakerName === 'Iohanna';
+  const s = await buildLiveFinanceSnapshot(onlyMonthly);
   const appBreakdownText = Object.entries(s.byApp)
     .map(([app, info]) => `- ${app}: ${info.count} assinaturas (${fmtBrl(info.revenue)})`)
     .join('\n');
@@ -1233,7 +1258,7 @@ async function executeDeepTriangulatedQuery(
 
   const requestedDate = parseRequestedDateKey(userQuestion);
   const datePaymentSummary = requestedDate
-    ? await getPaymentsSummaryForDate(requestedDate.dateKey, s.allClients, s.logs)
+    ? await getPaymentsSummaryForDate(requestedDate.dateKey, s.allClients, s.logs, onlyMonthly)
     : null;
 
   const datePaymentBlock =
@@ -1253,8 +1278,15 @@ async function executeDeepTriangulatedQuery(
     credOccupancy.set(String(cred.id), 0);
   }
 
-  const activeClients = s.allClients.filter((c: any) => !c.deleted);
-  const trashedClients = s.allClients
+  const visibleAllClients = onlyMonthly
+    ? s.allClients.filter((c: any) => {
+        const raw = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
+        return raw.length === 0 || filterMonthlySubs(raw, c.duration_months || 1).length > 0;
+      })
+    : s.allClients;
+
+  const activeClients = visibleAllClients.filter((c: any) => !c.deleted);
+  const trashedClients = visibleAllClients
     .filter((c: any) => c.deleted)
     .sort((a: any, b: any) => {
       const ta = new Date(a.game_progress?._deleted_at || a.created_at || 0).getTime();
@@ -1272,7 +1304,8 @@ async function executeDeepTriangulatedQuery(
   }
 
   const formatClientLine = (c: any): string => {
-    const subs = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
+    const rawSubs = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
+    const subs = onlyMonthly ? filterMonthlySubs(rawSubs, c.duration_months || 1) : rawSubs;
     const subParts = subs.map((raw) => {
       const p = raw.split('|');
       const app = CANONICAL_TO_NAME[getCanonicalServiceKey(p[0])] || p[0];
@@ -1350,7 +1383,7 @@ async function executeDeepTriangulatedQuery(
   const usage = getSystemAndAiUsageSnapshot();
 
   const prompt = `Você é a inteligência central privada do sistema EuDorama (eudorama.com), falando neste momento com *${speakerName}* (um dos administradores autorizados) no WhatsApp.
-Trate a pessoa sempre pelo nome *${speakerName}* de forma natural.
+Trate a pessoa sempre pelo nome *${speakerName}* de forma natural.${onlyMonthly ? '\nRESTRIÇÃO OBRIGATÓRIA PARA IOHANNA: Iohanna NÃO tem acesso a informações de contas anuais, semestrais ou quaisquer contas não mensais. Nunca mencione ou responda dados sobre contas não mensais.' : ''}
 Você tem acesso COMPLETO aos dados reais e ao manual de regras do sistema abaixo.
 
 INSTRUÇÕES DE TRIANGULAÇÃO PROFUNDA:
@@ -1452,6 +1485,15 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
   }
 
   const speakerName = getAdminSpeakerName(event.phoneDigits, event.fromMe);
+  const onlyMonthly = speakerName === 'Iohanna';
+
+  if (onlyMonthly && mentionsNonMonthlyPlan(cleanText)) {
+    await replySelf(
+      event,
+      `Oi, Iohanna! 😊 Eu não tenho permissão para compartilhar informações sobre contas anuais/não mensais — posso te ajudar apenas com as contas mensais!`
+    );
+    return;
+  }
 
   const history = getSenderHistory(event);
   const cutoff = Date.now() - 30 * 60 * 1000;
@@ -1559,13 +1601,13 @@ Responda APENAS JSON válido:
     case 'get_expiry': {
       const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
       if (!client) return;
-      await executeGetExpiry(event, client, apps);
+      await executeGetExpiry(event, client, apps, onlyMonthly);
       return;
     }
     case 'get_credential': {
       const client = await resolveSingleClientOrAsk(event, clientName, phoneSuffix);
       if (!client) return;
-      await executeGetCredentials(event, client, apps);
+      await executeGetCredentials(event, client, apps, onlyMonthly);
       return;
     }
     case 'add_app': {
