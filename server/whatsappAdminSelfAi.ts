@@ -2,6 +2,8 @@ import fs from 'fs';
 import path from 'path';
 import { getServerSupabase } from './supabaseServer.ts';
 import {
+  getAllActiveLabelsWithContacts,
+  getAllStoredChatSummaries,
   getChatLabelsForContact,
   getChatTranscript,
   getPhoneDigitsVariants,
@@ -12,6 +14,7 @@ import {
   replyToGroupMessage,
   requestOnDemandChatHistory,
   sendWhatsAppTextMessage,
+  syncChatHistoryFromSupabase,
   type IncomingWhatsAppMessageEvent
 } from './whatsappService.ts';
 import { getServicePrice } from '../services/pricingConfig.ts';
@@ -38,6 +41,8 @@ import {
 
 const supabase = getServerSupabase();
 const LEARNINGS_FILE = path.resolve(process.cwd(), 'artifacts/admin-ai-learnings.json');
+const SUPABASE_LEARNINGS_KEY = 'admin_ai_learnings_v1';
+let learningsSupabaseSynced = false;
 
 type AdminLearningEntry = {
   id: string;
@@ -56,12 +61,47 @@ function loadAdminLearnings(): AdminLearningEntry[] {
 }
 
 function saveAdminLearnings(entries: AdminLearningEntry[]) {
+  const trimmed = entries.slice(-100);
   try {
     const dir = path.dirname(LEARNINGS_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const serialized = JSON.stringify(trimmed, null, 2);
     const tmp = `${LEARNINGS_FILE}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(entries.slice(-80), null, 2), 'utf-8');
+    fs.writeFileSync(tmp, serialized, 'utf-8');
     fs.renameSync(tmp, LEARNINGS_FILE);
+    void supabase
+      .from('history_settings')
+      .upsert({ key: SUPABASE_LEARNINGS_KEY, value: serialized }, { onConflict: 'key' })
+      .then(() => { });
+  } catch { }
+}
+
+async function syncAdminLearningsFromSupabase(): Promise<void> {
+  if (learningsSupabaseSynced) return;
+  learningsSupabaseSynced = true;
+  try {
+    const { data, error } = await supabase
+      .from('history_settings')
+      .select('value')
+      .eq('key', SUPABASE_LEARNINGS_KEY)
+      .maybeSingle();
+    const local = loadAdminLearnings();
+    if (error || !data?.value) {
+      if (local.length > 0) saveAdminLearnings(local);
+      return;
+    }
+    const remote = JSON.parse(String(data.value));
+    if (!Array.isArray(remote)) return;
+    const byText = new Map<string, AdminLearningEntry>();
+    for (const item of [...remote, ...local]) {
+      if (item && typeof item.text === 'string' && item.text.trim()) {
+        byText.set(item.text.trim().toLowerCase(), item);
+      }
+    }
+    const merged = Array.from(byText.values()).sort(
+      (a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()
+    );
+    if (merged.length !== local.length) saveAdminLearnings(merged);
   } catch { }
 }
 
@@ -625,7 +665,7 @@ async function executeReadSingleChatContext(
   const transcriptLines = transcript.length
     ? transcript
         .slice(-25)
-        .map((m) => `[${new Date(m.timestampMs - 3 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ')}] ${m.fromMe ? 'EuDorama' : 'Cliente'}: ${[m.mediaLabel, m.text].filter(Boolean).join(' ')}`)
+        .map((m) => `[${new Date(m.timestampMs - 3 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ')}] ${m.fromMe ? 'EuDorama' : 'Cliente'}: ${[m.mediaLabel, m.text, m.aiSummary ? `[${m.aiSummary}]` : ''].filter(Boolean).join(' ')}`)
         .join('\n')
     : '(Nenhuma mensagem sincronizada do aparelho para este chat até o momento)';
 
@@ -1630,6 +1670,46 @@ async function executeDeepTriangulatedQuery(
     .map((l) => `${l.name} | ${l.phoneNumber} | ${l.stage} | entrada=${getBrasiliaDateKey(new Date(l.firstMessageAt))}${l.isProtectedAcompanhar ? ' [ACOMPANHAR]' : ''}`)
     .join('\n');
 
+  await syncChatHistoryFromSupabase();
+  const clientByVariant = new Map<string, any>();
+  for (const c of visibleAllClients) {
+    for (const v of getPhoneDigitsVariants(String(c.phone_number || ''))) {
+      if (!clientByVariant.has(v)) clientByVariant.set(v, c);
+    }
+  }
+
+  const allLabelsMap = getAllActiveLabelsWithContacts()
+    .map(({ labelName, contacts }) => {
+      const items = contacts
+        .map((ct) => {
+          const foundClient = getPhoneDigitsVariants(ct.phoneDigits)
+            .map((v) => clientByVariant.get(v))
+            .find(Boolean);
+          if (onlyMonthly && foundClient === undefined && s.allClients.some((rawC: any) => getPhoneDigitsVariants(String(rawC.phone_number || '')).some((v) => getPhoneDigitsVariants(ct.phoneDigits).includes(v)))) {
+            return null;
+          }
+          const cStatus = !foundClient ? 'Lead/NãoCad' : foundClient.deleted ? 'Lixeira' : 'Ativo';
+          const cName = foundClient?.client_name || 'Sem nome';
+          return `${cName}(${ct.phoneDigits},${cStatus})`;
+        })
+        .filter(Boolean);
+      return `• ${labelName} (${items.length}): ${items.slice(0, 35).join('; ') || 'nenhum'}`;
+    })
+    .join('\n');
+
+  const recentChatsLines = getAllStoredChatSummaries(35)
+    .map((chat) => {
+      const foundClient = getPhoneDigitsVariants(chat.phoneKey)
+        .map((v) => clientByVariant.get(v))
+        .find(Boolean);
+      const labels = getChatLabelsForContact(chat.phoneKey);
+      const dt = new Date(chat.lastMessageAt - 3 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ');
+      const stateTag = chat.lastFromMe ? 'Respondido' : 'AGUARDANDO_RESPOSTA';
+      const cTag = !foundClient ? 'Lead/NãoCad' : foundClient.deleted ? 'Lixeira' : 'Ativo';
+      return `${foundClient?.client_name || chat.phoneKey} | ${chat.phoneKey} | ${cTag} | etq=[${labels.join(',')}] | ${dt} [${stateTag}] (${chat.messageCount} msgs) -> ${chat.lastPreview}`;
+    })
+    .join('\n');
+
   const sched = getSchedulerState();
   const ws = getWhatsAppStatus();
   const usage = getSystemAndAiUsageSnapshot();
@@ -1683,7 +1763,13 @@ ${chargeLogsLines || 'nenhum'}
 === 8. LEADS (${leads.length}) ===
 ${leadsLines || 'nenhum'}
 
-=== 9. ENSINAMENTOS E REGRAS QUE O ORION ME ENSINOU PELO WHATSAPP ===
+=== 9. MAPA COMPLETO DE ETIQUETAS DO WHATSAPP E CONTATOS ===
+${allLabelsMap || 'nenhuma etiqueta sincronizada'}
+
+=== 10. CONVERSAS RECENTES DO WHATSAPP BUSINESS (COM ÁUDIOS E IMAGENS TRANSCRITOS) ===
+${recentChatsLines || 'nenhuma conversa sincronizada ainda'}
+
+=== 11. ENSINAMENTOS E REGRAS QUE O ADMIN ME ENSINOU PELO WHATSAPP ===
 ${formatLearningsBlock()}
 
 Histórico recente da conversa:
@@ -1715,18 +1801,66 @@ Responda APENAS JSON válido: {"replyText": string}`;
   );
 }
 
+async function extractAdminIncomingMediaText(event: IncomingWhatsAppMessageEvent): Promise<string> {
+  const parts: any[] = [];
+  if (event.audioBase64) {
+    parts.push({
+      text: 'Transcreva fielmente em português tudo o que o administrador falou neste áudio de voz do WhatsApp. Retorne apenas a transcrição exata da fala.'
+    });
+    parts.push({
+      inlineData: {
+        mimeType: event.audioMimeType || 'audio/ogg',
+        data: event.audioBase64
+      }
+    });
+    const res = await callGeminiWithFallback({
+      feature: 'privado_credenciais',
+      parts,
+      temperature: 0.1,
+      maxOutputTokens: 500,
+      jsonMode: false
+    });
+    const transcript = String(res.text || '').replace(/\s+/g, ' ').trim();
+    if (res.ok && transcript) return `[Comando por áudio]: ${transcript}`;
+  }
+
+  if (event.imageBase64 || event.documentBase64) {
+    const isPdf = Boolean(event.documentBase64);
+    const mimeType = isPdf ? event.documentMimeType || 'application/pdf' : event.imageMimeType || 'image/jpeg';
+    const data = (isPdf ? event.documentBase64 : event.imageBase64) || '';
+    const res = await callGeminiWithFallback({
+      feature: 'privado_credenciais',
+      parts: [
+        {
+          text: 'Extraia todos os detalhes úteis desta imagem/documento enviada pelo administrador da EuDorama: nomes de clientes, números de telefone, etiquetas do WhatsApp, códigos ou marcas de TV, valores/comprovantes PIX, textos de conversa ou erros na tela. Seja completo e objetivo.'
+        },
+        { inlineData: { mimeType, data } }
+      ],
+      temperature: 0.1,
+      maxOutputTokens: 500,
+      jsonMode: false
+    });
+    const desc = String(res.text || '').replace(/\s+/g, ' ').trim();
+    if (res.ok && desc) return `[Mídia anexada pelo admin]: ${desc}`;
+  }
+
+  return '';
+}
+
 async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promise<void> {
-  if (!getGeminiApiKey() || !event.text) return;
+  const hasMedia = Boolean(event.audioBase64 || event.imageBase64 || event.documentBase64);
+  if (!getGeminiApiKey() || (!event.text && !hasMedia)) return;
   if (!isSelfChatEvent(event)) return;
 
   const msgId = event.rawMessage?.key?.id;
   if (msgId && sentAiMsgIds.has(msgId)) return;
   if (msgId && processedIncomingIds.has(msgId)) return;
 
-  const cleanText = event.text.trim();
-  if (!cleanText) return;
-  const recentTs = recentSentAiTexts.get(cleanText);
-  if (recentTs && Date.now() - recentTs < 60_000) return;
+  const rawCaption = String(event.text || '').trim();
+  if (rawCaption) {
+    const recentTs = recentSentAiTexts.get(rawCaption);
+    if (recentTs && Date.now() - recentTs < 60_000) return;
+  }
 
   if (msgId) {
     processedIncomingIds.add(msgId);
@@ -1735,6 +1869,16 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
       if (first) processedIncomingIds.delete(first);
     }
   }
+
+  await syncAdminLearningsFromSupabase();
+
+  let mediaExtractedText = '';
+  if (hasMedia) {
+    mediaExtractedText = await extractAdminIncomingMediaText(event);
+  }
+
+  const cleanText = [rawCaption, mediaExtractedText].filter(Boolean).join('\n').trim();
+  if (!cleanText) return;
 
   const speakerName = getAdminSpeakerName(event.phoneDigits, event.fromMe);
   const onlyMonthly = speakerName === 'Iohanna';
@@ -1791,9 +1935,9 @@ ${pendingAcompContext}
 "${cleanText}"
 
 Escolha EXATAMENTE uma action:
-- "acompanhar_review": ler e analisar o contexto das conversas do WhatsApp Business marcadas com a etiqueta "ACOMPANHAR" (ex: clientes que não pagaram, pediram chave PIX, pararam de responder), resumir o que entendeu de cada conversa e mostrar quais mensagens amigáveis pretende enviar (ex: "analise os clientes com acompanhar", "veja quem está em acompanhar sem pagar", "cobre de forma amigável o pessoal de acompanhar", "quais mensagens você vai enviar para quem está em acompanhar?").
-- "acompanhar_send": disparar/enviar as mensagens amigáveis da lista pendente de "ACOMPANHAR" quando o admin aprovar todas, aprovar apenas alguns números/nomes ou pedir alteração em alguma mensagem antes de enviar (ex: "sim, pode enviar", "envie todas", "envie só a 1, 3 e 5", "mande todas menos a 2", "envie só para a Jeanne e a Suelene", "troque a mensagem da 2 para X e envie").
-- "read_chat": ler e resumir o contexto da conversa do WhatsApp Business de UM contato/cliente específico (ex: "leia a conversa da cliente Maria", "o que aconteceu na conversa com o final 3966?").
+- "acompanhar_review": ler e analisar o contexto das conversas do WhatsApp Business (incluindo áudios transcritos e imagens), cruzando números, etiquetas e banco Supabase, resumir o que entendeu e mostrar quais mensagens amigáveis pretende enviar. Use tanto para a etiqueta "ACOMPANHAR" quanto para QUALQUER outra etiqueta (ex: "Novo pedido", "Atenção", "Cobrança", "Promoção", "lead-1") ou para conversas recentes sem resposta quando o admin pedir para analisar e preparar mensagens.
+- "acompanhar_send": disparar/enviar as mensagens amigáveis da lista pendente após aprovação do admin (todas, apenas alguns índices/nomes ou com texto ajustado).
+- "read_chat": ler e resumir o contexto da conversa do WhatsApp Business (texto, áudios e imagens) de UM contato/cliente específico triangulando com etiquetas e Supabase.
 - "create_client": criar/cadastrar uma nova cliente no sistema (com ou sem aplicativo junto, ex: "crie a cliente Maria 88999998888 e adicione Viki", "cadastre o numero 85988887777 com iqiyi", "crie o perfil da cliente Ana").
 - "add_app": adicionar/ativar app(s) na conta de uma cliente que já existe.
 - "renew_app": renovar app(s) existente(s) na conta de uma cliente.
@@ -1824,13 +1968,17 @@ Responda APENAS JSON válido:
   "splitSecondary": number | null,
   "learningMode": "add" | "list" | "remove" | null,
   "learningText": string | null,
+  "implicitRuleToRemember": string | null,
+  "targetLabel": string | null,
+  "onlyUnanswered": boolean,
+  "customInstruction": string | null,
   "acompanharIncludeIndices": Array<number> | null,
   "acompanharExcludeIndices": Array<number> | null,
   "acompanharOverrides": Array<{"index": number, "message": string}> | null,
   "replyText": string | null
 }`;
 
-  const parsed = await callGeminiAdminJson(prompt, 1000);
+  const parsed = await callGeminiAdminJson(prompt, 1100);
   if (!parsed?.action) {
     console.warn(`[Admin Self IA] ⚠️ Gemini não retornou action para ${speakerName}: "${cleanText.slice(0, 80)}"`);
     await replySelf(event, `Oi, ${speakerName}! Tive uma instabilidade rápida ao processar seu pedido. Pode tentar enviar novamente?`);
@@ -1850,10 +1998,38 @@ Responda APENAS JSON válido:
     return;
   }
 
+  // Aprendizado contínuo automático quando o admin dá uma diretriz/preferência reutilizável junto com um pedido
+  if (
+    parsed.action !== 'learn_note' &&
+    typeof parsed.implicitRuleToRemember === 'string' &&
+    parsed.implicitRuleToRemember.trim().length > 10 &&
+    speakerName === 'Orion'
+  ) {
+    const rule = parsed.implicitRuleToRemember.trim();
+    const cur = loadAdminLearnings();
+    if (!cur.some((x) => x.text.toLowerCase() === rule.toLowerCase())) {
+      cur.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        text: rule,
+        createdAt: new Date().toISOString()
+      });
+      saveAdminLearnings(cur);
+    }
+  }
+
   switch (parsed.action) {
     case 'acompanhar_review': {
-      await replySelf(event, `🔍 Lendo e analisando o contexto das conversas com etiqueta *ACOMPANHAR*, aguarde alguns instantes...`);
-      const plan = await reviewAcompanharContacts({ onlyMonthly, speakerName });
+      const labelToUse = parsed.targetLabel ? String(parsed.targetLabel).trim() : parsed.onlyUnanswered ? null : 'ACOMPANHAR';
+      const scopeTxt = labelToUse ? `com etiqueta *${labelToUse}*` : 'recentes aguardando resposta';
+      await replySelf(event, `🔍 Lendo conversas (textos, áudios e imagens) ${scopeTxt} e triangulando com o Supabase, aguarde alguns instantes...`);
+      const plan = await reviewAcompanharContacts({
+        onlyMonthly,
+        speakerName,
+        labelName: labelToUse,
+        onlyUnanswered: Boolean(parsed.onlyUnanswered),
+        customInstruction: parsed.customInstruction || cleanText,
+        adminLearningsText: formatLearningsBlock()
+      });
       await replySelfChunked(event, plan.formattedReport);
       return;
     }
@@ -1975,5 +2151,6 @@ Responda APENAS JSON válido:
 }
 
 export function initWhatsAppAdminSelfAi() {
+  void syncAdminLearningsFromSupabase();
   registerIncomingMessageHandler(handleSelfChatMessage);
 }

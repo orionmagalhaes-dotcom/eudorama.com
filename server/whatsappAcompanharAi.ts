@@ -3,6 +3,7 @@ import path from 'path';
 import { getServerSupabase } from './supabaseServer.ts';
 import { callGeminiWithFallback } from './geminiClient.ts';
 import {
+  getAllStoredChatSummaries,
   getChatLabelsForContact,
   getChatTranscript,
   getJidsWithChatLabel,
@@ -129,8 +130,8 @@ function formatTranscriptForPrompt(messages: StoredChatMessage[]): string {
     .slice(-20)
     .map((m) => {
       const who = m.fromMe ? 'EuDorama' : `Cliente${m.pushName ? ` (${m.pushName})` : ''}`;
-      const body = [m.mediaLabel, m.text].filter(Boolean).join(' ');
-      return `[${formatTsBrasilia(m.timestampMs)}] ${who}: ${body.slice(0, 320)}`;
+      const body = [m.mediaLabel, m.text, m.aiSummary ? `[${m.aiSummary}]` : ''].filter(Boolean).join(' ');
+      return `[${formatTsBrasilia(m.timestampMs)}] ${who}: ${body.slice(0, 420)}`;
     })
     .join('\n');
 }
@@ -138,13 +139,30 @@ function formatTranscriptForPrompt(messages: StoredChatMessage[]): string {
 export async function reviewAcompanharContacts(options?: {
   onlyMonthly?: boolean;
   speakerName?: string;
+  labelName?: string | null;
+  onlyUnanswered?: boolean;
+  customInstruction?: string | null;
+  adminLearningsText?: string | null;
 }): Promise<AcompanharReviewPlan> {
   const speakerName = options?.speakerName || 'Orion';
   const onlyMonthly = Boolean(options?.onlyMonthly);
+  const onlyUnanswered = Boolean(options?.onlyUnanswered);
+  const targetLabel = options?.labelName?.trim() || (onlyUnanswered ? '' : 'ACOMPANHAR');
+  const customInstruction = String(options?.customInstruction || '').trim();
+  const adminLearningsText = String(options?.adminLearningsText || '').trim();
 
   await syncChatHistoryFromSupabase();
 
-  const acompanharJids = getJidsWithChatLabel('ACOMPANHAR');
+  let targetJids: string[] = [];
+  if (targetLabel) {
+    targetJids = getJidsWithChatLabel(targetLabel);
+  } else if (onlyUnanswered) {
+    targetJids = getAllStoredChatSummaries(35)
+      .filter((s) => !s.lastFromMe && /^\d{10,15}$/.test(s.phoneKey))
+      .map((s) => `${s.phoneKey}@s.whatsapp.net`);
+  } else {
+    targetJids = getJidsWithChatLabel('ACOMPANHAR');
+  }
   const [{ data: clientsData }, { data: historyLogsData }, leadsList] = await Promise.all([
     supabase
       .from('clients')
@@ -180,7 +198,7 @@ export async function reviewAcompanharContacts(options?: {
   const dossiers: ContactDossier[] = [];
   const seenPhones = new Set<string>();
 
-  for (const jid of acompanharJids) {
+  for (const jid of targetJids) {
     const rawDigits = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
     if (rawDigits.length < 8) continue;
     const phoneDigits = rawDigits.startsWith('55') ? rawDigits : `55${rawDigits}`;
@@ -343,19 +361,29 @@ export async function reviewAcompanharContacts(options?: {
   const aiDecisions = new Map<string, { shouldSend: boolean; summary: string; proposedMessage: string }>();
   const CHUNK_SIZE = 8;
 
+  const scopeDescription = targetLabel
+    ? `marcados com a etiqueta *"${targetLabel}"*`
+    : 'com mensagens recentes aguardando resposta';
+  const learningsSection = adminLearningsText
+    ? `\nREGRAS E PREFERÊNCIAS APRENDIDAS COM O ADMIN (SIGA SEMPRE):\n${adminLearningsText}\n`
+    : '';
+  const customSection = customInstruction
+    ? `\nINSTRUÇÃO ESPECÍFICA DO ADMIN PARA ESTA TAREFA:\n"${customInstruction}"\n`
+    : '';
+
   for (let i = 0; i < dossiers.length; i += CHUNK_SIZE) {
     const chunk = dossiers.slice(i, i + CHUNK_SIZE);
     const prompt = `Você é o assistente comercial e de relacionamento da *EuDorama* (assinaturas compartilhadas de apps de doramas: Viki Pass, IQIYI, WeTV, Kocowa+, DramaBox e Youku).
 Data/hora atual (Brasília): ${formatTsBrasilia(Date.now())}.
-
-Abaixo estão ${chunk.length} contatos do WhatsApp Business que estão marcados manualmente com a etiqueta *"ACOMPANHAR"*.
-Muitos desses contatos pediram chave PIX, demonstraram interesse em assinar/renovar ou receberam proposta promocional, mas ainda não concluíram o pagamento.
+${learningsSection}${customSection}
+Abaixo estão ${chunk.length} contatos do WhatsApp Business ${scopeDescription}.
+Muitos desses contatos pediram chave PIX, enviaram áudios ou imagens (cujas transcrições/descrições já aparecem entre colchetes na conversa!), demonstraram interesse em assinar/renovar ou receberam proposta promocional, mas ainda não concluíram o pagamento.
 
 SUA TAREFA PARA CADA CONTATO:
-1. Leia atentamente a conversa do WhatsApp (quando disponível), as etiquetas, as campanhas recebidas e o status real no Supabase.
+1. Leia atentamente toda a conversa do WhatsApp (incluindo áudios transcritos e imagens analisadas), as etiquetas, os números, as campanhas recebidas e triangule com o status real no Supabase.
 2. Decida \`shouldSend\` (true ou false):
-   - \`true\`: se há indício de pagamento/contratação/renovação/promoção em aberto (ex.: pediu chave PIX e não pagou, lead ou ex-cliente na lixeira sem assinatura ativa, cliente com app vencido/em atraso, ou cliente ativa que estava negociando adicionar um NOVO app/promoção extra e ainda não concluiu).
-   - \`false\`: se o cliente JÁ realizou o pagamento/renovação recentemente (ex.: pagou hoje ou nos últimos dias e está com tudo ativo em dia, sem nenhum pedido novo pendente depois disso), OU se recusou explicitamente na conversa, OU se já enviamos um follow-up manual nas últimas 12 horas e estamos apenas aguardando.
+   - \`true\`: se há indício de pagamento/contratação/renovação/promoção/dúvida em aberto (ou conforme a instrução específica do admin acima).
+   - \`false\`: se o cliente JÁ realizou o pagamento/renovação recentemente (está com tudo ativo em dia sem nenhum pedido novo pendente depois disso), OU se recusou explicitamente na conversa, OU se não se encaixa no filtro específico pedido pelo admin.
 3. Escreva \`summary\` (1 a 2 frases curtas e diretas): explique claramente ao administrador o que você entendeu do contexto daquela conversa/cliente (ex.: "Pediu a chave PIX para Viki Pass e ainda não enviou comprovante", ou "Ex-cliente na lixeira após campanha de reativação, demonstrou interesse mas não finalizou", ou "Já pagou o IQIYI hoje, acesso ativo"). Se não havia mensagens antigas sincronizadas do celular para aquele chat, mencione isso com transparência no resumo indicando em que dados você se baseou.
 4. Quando \`shouldSend = true\`, escreva \`proposedMessage\`:
    - Mensagem para enviar no WhatsApp da pessoa, **muito amigável, leve, educada e natural** (em português brasileiro, com 1 ou 2 emojis suaves como 🌸, 😊 ou 💜).
@@ -435,7 +463,10 @@ Responda APENAS JSON válido no formato:
   }
 
   const lines: string[] = [];
-  lines.push(`📋 *Análise das Conversas com Etiqueta "ACOMPANHAR"*`);
+  const headerTitle = targetLabel
+    ? `📋 *Análise das Conversas — Etiqueta "${targetLabel}"*`
+    : `📋 *Análise das Conversas Recentes sem Resposta*`;
+  lines.push(headerTitle);
   lines.push(`Total analisado: *${dossiers.length}* | Sugeridos para retorno amigável: *${toSend.length}* | Pulados (já pagos/em dia): *${skipped.length}*`);
 
   if (toSend.length > 0) {

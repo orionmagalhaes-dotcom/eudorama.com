@@ -16,6 +16,7 @@ import pino from 'pino';
 import path from 'path';
 import fs from 'fs';
 import { getServerSupabase } from './supabaseServer.ts';
+import { callGeminiWithFallback } from './geminiClient.ts';
 
 export type WhatsAppState = 'disconnected' | 'connecting' | 'qr_ready' | 'connected';
 
@@ -43,11 +44,14 @@ export type StoredChatMessage = {
   timestampMs: number;
   text: string;
   mediaLabel?: string;
+  aiSummary?: string;
   pushName?: string;
 };
 
 const chatHistoryByKey = new Map<string, StoredChatMessage[]>();
 const autoBackfilledChats = new Set<string>();
+const transcribedMediaMsgIds = new Set<string>();
+let mediaTranscribeChain: Promise<void> = Promise.resolve();
 const historySyncWaiters = new Set<() => void>();
 let chatHistorySupabaseSynced = false;
 
@@ -439,6 +443,161 @@ function recordRawBaileysMessage(msg: any): { key: string; entry: StoredChatMess
   return { key: chatKey, entry };
 }
 
+export function updateChatMessageAiSummary(phoneOrJid: string, messageId: string, aiSummary: string): boolean {
+  const cleanSummary = String(aiSummary || '').replace(/\s+/g, ' ').trim();
+  if (!messageId || !cleanSummary) return false;
+  let updated = false;
+  for (const list of chatHistoryByKey.values()) {
+    for (const item of list) {
+      if (item.id === messageId) {
+        item.aiSummary = cleanSummary;
+        updated = true;
+      }
+    }
+  }
+  if (!updated) {
+    const cKey = resolveCanonicalChatHistoryKey(phoneOrJid);
+    if (cKey) {
+      const list = chatHistoryByKey.get(cKey) || [];
+      const found = list.find((m) => m.id === messageId);
+      if (found) {
+        found.aiSummary = cleanSummary;
+        updated = true;
+      }
+    }
+  }
+  if (updated) saveChatHistoryToFile();
+  return updated;
+}
+
+function enqueueChatMediaUnderstanding(params: {
+  chatKey: string;
+  messageId: string;
+  kind: 'audio' | 'image' | 'pdf';
+  mimeType: string;
+  base64: string;
+}) {
+  if (!params.messageId || !params.base64 || transcribedMediaMsgIds.has(params.messageId)) return;
+  const existing = (chatHistoryByKey.get(params.chatKey) || []).find((m) => m.id === params.messageId);
+  if (existing?.aiSummary) {
+    transcribedMediaMsgIds.add(params.messageId);
+    return;
+  }
+  transcribedMediaMsgIds.add(params.messageId);
+  if (transcribedMediaMsgIds.size > 600) {
+    const first = transcribedMediaMsgIds.values().next().value;
+    if (first) transcribedMediaMsgIds.delete(first);
+  }
+
+  mediaTranscribeChain = mediaTranscribeChain
+    .then(async () => {
+      try {
+        const prompt =
+          params.kind === 'audio'
+            ? 'Transcreva fielmente em português tudo o que foi falado neste áudio de WhatsApp. Retorne apenas a fala transcrita, sem comentários extras.'
+            : 'Descreva de forma objetiva e curta (1 a 2 frases) o conteúdo desta imagem/documento recebido no WhatsApp da EuDorama: se for comprovante PIX informe valor, data e nome; se for TV informe marca, código ou erro na tela; se for print, resuma o texto principal.';
+
+        const res = await callGeminiWithFallback({
+          feature: 'privado_credenciais',
+          parts: [
+            { text: prompt },
+            { inlineData: { mimeType: params.mimeType, data: params.base64 } }
+          ],
+          temperature: 0.1,
+          maxOutputTokens: 240,
+          jsonMode: false
+        });
+
+        const summaryText = String(res.text || '').replace(/\s+/g, ' ').trim();
+        if (res.ok && summaryText) {
+          const prefix = params.kind === 'audio' ? 'Áudio transcrito' : params.kind === 'pdf' ? 'PDF analisado' : 'Imagem analisada';
+          updateChatMessageAiSummary(params.chatKey, params.messageId, `${prefix}: "${summaryText}"`);
+        }
+      } catch { }
+    })
+    .catch(() => { });
+}
+
+export function getAllActiveLabelsWithContacts(): Array<{
+  labelName: string;
+  contacts: Array<{ jid: string; phoneDigits: string }>;
+}> {
+  const byLabel = new Map<string, Map<string, { jid: string; phoneDigits: string }>>();
+  for (const assocKey of chatLabelAssociations.keys()) {
+    const sepIdx = assocKey.indexOf('::');
+    if (sepIdx <= 0) continue;
+    const chatId = assocKey.slice(0, sepIdx);
+    const labelId = assocKey.slice(sepIdx + 2);
+    if (!chatId || chatId.endsWith('@g.us')) continue;
+    const lbl = labelsById.get(labelId);
+    if (!lbl || lbl.deleted || !lbl.name) continue;
+    const labelName = lbl.name.trim();
+
+    let phoneDigits = chatId.split('@')[0].split(':')[0].replace(/\D/g, '');
+    let resolvedJid = chatId;
+    if (chatId.endsWith('@lid')) {
+      const resolvedPn = resolveLidToPhoneDigits(phoneDigits);
+      if (resolvedPn) {
+        phoneDigits = resolvedPn.startsWith('55') ? resolvedPn : `55${resolvedPn}`;
+        resolvedJid = `${phoneDigits}@s.whatsapp.net`;
+      }
+    } else if (phoneDigits.length >= 10 && !phoneDigits.startsWith('55')) {
+      phoneDigits = `55${phoneDigits}`;
+    }
+
+    let mapForLabel = byLabel.get(labelName);
+    if (!mapForLabel) {
+      mapForLabel = new Map();
+      byLabel.set(labelName, mapForLabel);
+    }
+    const dedupeKey = phoneDigits || chatId;
+    if (!mapForLabel.has(dedupeKey)) {
+      mapForLabel.set(dedupeKey, { jid: resolvedJid, phoneDigits });
+    }
+  }
+
+  return Array.from(byLabel.entries()).map(([labelName, cmap]) => ({
+    labelName,
+    contacts: Array.from(cmap.values())
+  }));
+}
+
+export function getAllStoredChatSummaries(limit = 40): Array<{
+  phoneKey: string;
+  messageCount: number;
+  lastMessageAt: number;
+  lastFromMe: boolean;
+  lastPreview: string;
+  messages: StoredChatMessage[];
+}> {
+  const rows: Array<{
+    phoneKey: string;
+    messageCount: number;
+    lastMessageAt: number;
+    lastFromMe: boolean;
+    lastPreview: string;
+    messages: StoredChatMessage[];
+  }> = [];
+
+  for (const [k, msgs] of chatHistoryByKey.entries()) {
+    if (!msgs || msgs.length === 0) continue;
+    const last = msgs[msgs.length - 1];
+    const previewParts = [last.mediaLabel, last.text, last.aiSummary ? `(${last.aiSummary})` : ''].filter(Boolean);
+    rows.push({
+      phoneKey: k,
+      messageCount: msgs.length,
+      lastMessageAt: last.timestampMs,
+      lastFromMe: last.fromMe,
+      lastPreview: previewParts.join(' ').slice(0, 200),
+      messages: msgs
+    });
+  }
+
+  return rows
+    .sort((a, b) => b.lastMessageAt - a.lastMessageAt)
+    .slice(0, Math.max(1, limit));
+}
+
 export function getChatTranscript(phoneOrJid: string): StoredChatMessage[] {
   const input = String(phoneOrJid || '').trim();
   if (!input) return [];
@@ -777,6 +936,8 @@ export type IncomingWhatsAppMessageEvent = {
   timestampMs: number;
   imageBase64?: string;
   imageMimeType?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
   documentBase64?: string;
   documentMimeType?: string;
   documentFileName?: string;
@@ -1201,10 +1362,15 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
               }
             }
 
-            const msgContent = msg?.message;
+            const msgContent =
+              msg?.message?.ephemeralMessage?.message ||
+              msg?.message?.viewOnceMessage?.message ||
+              msg?.message?.viewOnceMessageV2?.message ||
+              msg?.message;
             const docMsg =
               msgContent?.documentMessage ||
               msgContent?.documentWithCaptionMessage?.message?.documentMessage;
+            const audioMsg = msgContent?.audioMessage;
             const text = String(
               msgContent?.conversation ||
               msgContent?.extendedTextMessage?.text ||
@@ -1214,16 +1380,66 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
               ''
             ).trim();
 
+            const myPhoneClean = String(connectedUserPhone || '').replace(/\D/g, '');
+            const isOwnerSelfChat = Boolean(
+              msg?.key?.fromMe &&
+              myPhoneClean &&
+              phoneDigits &&
+              getPhoneDigitsVariants(myPhoneClean).some((v) => getPhoneDigitsVariants(phoneDigits).includes(v))
+            );
+            const shouldDownloadForHandlers = !msg?.key?.fromMe || isOwnerSelfChat;
+            const chatHistKey = resolveCanonicalChatHistoryKey(remoteJid, remoteJidAlt);
+            const msgIdStr = String(msg?.key?.id || '').trim();
+
             const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
             let imageBase64: string | undefined;
             let imageMimeType: string | undefined;
-            if (!msg?.key?.fromMe && msgContent?.imageMessage) {
+            if (msgContent?.imageMessage) {
               const imgLen = Number(msgContent.imageMessage.fileLength || 0);
-              if (imgLen <= MAX_MEDIA_BYTES) {
+              if (imgLen <= MAX_MEDIA_BYTES && (shouldDownloadForHandlers || imgLen <= 5 * 1024 * 1024)) {
                 const buf = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
                 if (buf && Buffer.isBuffer(buf)) {
-                  imageBase64 = buf.toString('base64');
-                  imageMimeType = msgContent.imageMessage.mimetype || 'image/jpeg';
+                  const b64 = buf.toString('base64');
+                  const mime = msgContent.imageMessage.mimetype || 'image/jpeg';
+                  if (shouldDownloadForHandlers) {
+                    imageBase64 = b64;
+                    imageMimeType = mime;
+                  }
+                  if (chatHistKey && msgIdStr && !isOwnerSelfChat) {
+                    enqueueChatMediaUnderstanding({
+                      chatKey: chatHistKey,
+                      messageId: msgIdStr,
+                      kind: 'image',
+                      mimeType: mime,
+                      base64: b64
+                    });
+                  }
+                }
+              }
+            }
+
+            let audioBase64: string | undefined;
+            let audioMimeType: string | undefined;
+            if (audioMsg) {
+              const audLen = Number(audioMsg.fileLength || 0);
+              if (audLen <= MAX_MEDIA_BYTES) {
+                const buf = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
+                if (buf && Buffer.isBuffer(buf)) {
+                  const b64 = buf.toString('base64');
+                  const mime = String(audioMsg.mimetype || 'audio/ogg').split(';')[0].trim() || 'audio/ogg';
+                  if (shouldDownloadForHandlers) {
+                    audioBase64 = b64;
+                    audioMimeType = mime;
+                  }
+                  if (chatHistKey && msgIdStr && !isOwnerSelfChat) {
+                    enqueueChatMediaUnderstanding({
+                      chatKey: chatHistKey,
+                      messageId: msgIdStr,
+                      kind: 'audio',
+                      mimeType: mime,
+                      base64: b64
+                    });
+                  }
                 }
               }
             }
@@ -1231,25 +1447,49 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
             let documentBase64: string | undefined;
             let documentMimeType: string | undefined;
             let documentFileName: string | undefined;
-            if (!msg?.key?.fromMe && docMsg) {
+            if (docMsg) {
               const docLen = Number(docMsg.fileLength || 0);
               const mime = String(docMsg.mimetype || '').toLowerCase();
               const fileName = String(docMsg.fileName || '');
               const isPdf = mime.includes('pdf') || /\.pdf$/i.test(fileName);
               const isImageDoc = mime.startsWith('image/') || /\.(jpe?g|png|webp|gif)$/i.test(fileName);
-              if (docLen <= MAX_MEDIA_BYTES && (isPdf || isImageDoc)) {
+              if (docLen <= MAX_MEDIA_BYTES && (isPdf || isImageDoc) && (shouldDownloadForHandlers || docLen <= 5 * 1024 * 1024)) {
                 const targetMsg = msgContent?.documentWithCaptionMessage?.message
                   ? ({ ...msg, message: msgContent.documentWithCaptionMessage.message } as proto.IWebMessageInfo)
                   : msg;
                 const buf = await downloadMediaMessage(targetMsg, 'buffer', {}).catch(() => null);
                 if (buf && Buffer.isBuffer(buf)) {
+                  const b64 = buf.toString('base64');
                   if (isPdf) {
-                    documentBase64 = buf.toString('base64');
-                    documentMimeType = 'application/pdf';
-                    documentFileName = fileName || 'documento.pdf';
-                  } else if (!imageBase64) {
-                    imageBase64 = buf.toString('base64');
-                    imageMimeType = mime || 'image/jpeg';
+                    if (shouldDownloadForHandlers) {
+                      documentBase64 = b64;
+                      documentMimeType = 'application/pdf';
+                      documentFileName = fileName || 'documento.pdf';
+                    }
+                    if (chatHistKey && msgIdStr && !isOwnerSelfChat) {
+                      enqueueChatMediaUnderstanding({
+                        chatKey: chatHistKey,
+                        messageId: msgIdStr,
+                        kind: 'pdf',
+                        mimeType: 'application/pdf',
+                        base64: b64
+                      });
+                    }
+                  } else {
+                    const imgMime = mime || 'image/jpeg';
+                    if (shouldDownloadForHandlers && !imageBase64) {
+                      imageBase64 = b64;
+                      imageMimeType = imgMime;
+                    }
+                    if (chatHistKey && msgIdStr && !isOwnerSelfChat) {
+                      enqueueChatMediaUnderstanding({
+                        chatKey: chatHistKey,
+                        messageId: msgIdStr,
+                        kind: 'image',
+                        mimeType: imgMime,
+                        base64: b64
+                      });
+                    }
                   }
                 }
               }
@@ -1267,6 +1507,8 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
               timestampMs,
               imageBase64,
               imageMimeType,
+              audioBase64,
+              audioMimeType,
               documentBase64,
               documentMimeType,
               documentFileName,
