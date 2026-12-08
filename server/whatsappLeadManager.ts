@@ -74,7 +74,9 @@ export type WhatsAppLeadRecord = {
 
 let leadsMap = new Map<string, WhatsAppLeadRecord>();
 let leadsLoaded = false;
+let supabaseLeadsSynced = false;
 let leadCycleRunning = false;
+const SUPABASE_LEADS_KEY = 'whatsapp_leads_v1';
 
 let cachedClientPhoneSet: { variants: Set<string>; fetchedAt: number } | null = null;
 const CLIENT_PHONE_CACHE_MS = 10 * 1000;
@@ -93,7 +95,7 @@ function loadLeadsFromFile() {
   } catch {}
 }
 
-function saveLeadsToFile() {
+function writeLeadsFileOnly() {
   try {
     const dir = path.dirname(LEADS_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -102,6 +104,65 @@ function saveLeadsToFile() {
     fs.renameSync(tmp, LEADS_FILE);
   } catch (err: any) {
     console.warn('[Leads] Erro ao salvar arquivo de leads:', err?.message || err);
+  }
+}
+
+async function saveLeadsToSupabase(): Promise<void> {
+  try {
+    const payload = JSON.stringify(Array.from(leadsMap.values()));
+    const { error } = await supabase
+      .from('history_settings')
+      .upsert({ key: SUPABASE_LEADS_KEY, value: payload }, { onConflict: 'key' });
+    if (error) {
+      console.warn('[Leads] Erro ao salvar leads no Supabase:', error.message);
+    }
+  } catch (err: any) {
+    console.warn('[Leads] Falha ao persistir leads no Supabase:', err?.message || err);
+  }
+}
+
+function saveLeadsToFile() {
+  writeLeadsFileOnly();
+  void saveLeadsToSupabase();
+}
+
+async function syncLeadsFromSupabase(force = false): Promise<void> {
+  loadLeadsFromFile();
+  if (supabaseLeadsSynced && !force) return;
+  try {
+    const { data, error } = await supabase
+      .from('history_settings')
+      .select('value')
+      .eq('key', SUPABASE_LEADS_KEY)
+      .maybeSingle();
+    supabaseLeadsSynced = true;
+    if (error || !data?.value) {
+      if (leadsMap.size > 0) await saveLeadsToSupabase();
+      return;
+    }
+    const parsed = JSON.parse(String(data.value));
+    if (!Array.isArray(parsed)) return;
+    let merged = false;
+    for (const item of parsed) {
+      if (!item?.id) continue;
+      const id = String(item.id);
+      const local = leadsMap.get(id);
+      if (!local) {
+        leadsMap.set(id, item);
+        merged = true;
+      } else {
+        const remoteTs = new Date(item.updatedAt || 0).getTime();
+        const localTs = new Date(local.updatedAt || 0).getTime();
+        if (remoteTs > localTs) {
+          leadsMap.set(id, item);
+          merged = true;
+        }
+      }
+    }
+    if (merged) writeLeadsFileOnly();
+    else if (leadsMap.size > parsed.length) await saveLeadsToSupabase();
+  } catch (err: any) {
+    console.warn('[Leads] Falha ao carregar leads do Supabase:', err?.message || err);
   }
 }
 
@@ -294,6 +355,7 @@ async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent):
 
 export function initWhatsAppLeadListener() {
   loadLeadsFromFile();
+  void syncLeadsFromSupabase();
   registerIncomingMessageHandler(handleIncomingWhatsAppEvent);
 }
 
@@ -344,6 +406,7 @@ export async function runLeadAutomationCycle(): Promise<{
   converted: number;
 }> {
   loadLeadsFromFile();
+  await syncLeadsFromSupabase();
   if (syncLabeledLeadsFromWhatsApp()) saveLeadsToFile();
   if (leadCycleRunning) {
     return { checked: 0, step1Sent: 0, step2Sent: 0, deleted: 0, converted: 0 };
@@ -436,6 +499,7 @@ export async function getLeadsNotPurchasedList(): Promise<
   Array<WhatsAppLeadRecord & { isProtectedAcompanhar: boolean }>
 > {
   loadLeadsFromFile();
+  await syncLeadsFromSupabase();
   let changed = syncLabeledLeadsFromWhatsApp();
   const clientVariants = await getAllClientPhoneVariants(true);
 
