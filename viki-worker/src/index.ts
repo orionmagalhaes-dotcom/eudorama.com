@@ -1047,6 +1047,39 @@ export default {
 			return new Response(null, { status: 204, headers: JSON_HEADERS });
 		}
 
+		if (url.pathname.startsWith('/api/whatsapp/')) {
+			const motorUrl = resolvePatchrightMotorUrl(env);
+			if (!motorUrl) {
+				return withJson({ success: false, message: 'VIKI_PATCHRIGHT_MOTOR_URL nao configurado no Worker.' }, 503);
+			}
+			const targetUrl = `${motorUrl}${url.pathname}${url.search}`;
+			const fwdHeaders = new Headers();
+			const contentType = request.headers.get('content-type');
+			if (contentType) fwdHeaders.set('content-type', contentType);
+			const motorToken = String(env.VIKI_PATCHRIGHT_MOTOR_TOKEN || '').trim();
+			if (motorToken) fwdHeaders.set('x-viki-motor-token', motorToken);
+			try {
+				const init: RequestInit = {
+					method: request.method,
+					headers: fwdHeaders,
+				};
+				if (request.method !== 'GET' && request.method !== 'HEAD') {
+					init.body = await request.arrayBuffer();
+				}
+				const upstream = await fetch(targetUrl, init);
+				const respText = await upstream.text();
+				return new Response(respText, {
+					status: upstream.status,
+					headers: {
+						...JSON_HEADERS,
+						'content-type': upstream.headers.get('content-type') || 'application/json; charset=utf-8',
+					},
+				});
+			} catch (err: any) {
+				return withJson({ success: false, message: err?.message || 'Falha ao conectar no motor via tunnel.' }, 502);
+			}
+		}
+
 		const unauthorized = authorizeIfNeeded(request, env, url.pathname);
 		if (unauthorized) return unauthorized;
 
