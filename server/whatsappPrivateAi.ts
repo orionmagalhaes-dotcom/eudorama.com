@@ -1,6 +1,8 @@
 import { getServerSupabase } from './supabaseServer.ts';
 import { isAuthorizedAdminPhone, isStudyAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import {
+  getChatLabelsForContact,
+  getChatTranscript,
   getPhoneDigitsVariants,
   registerIncomingMessageHandler,
   replyToGroupMessage,
@@ -178,21 +180,58 @@ async function getActiveServicesAndCredentialsForClient(client: any): Promise<
   }
 
   if (manualUpdated && client.id) {
-    await supabase.from('clients').update({ manual_credentials: nextManual }).eq('id', client.id).catch(() => {});
+    try {
+      await supabase.from('clients').update({ manual_credentials: nextManual }).eq('id', client.id);
+    } catch { }
   }
 
   return result;
 }
 
-async function callGeminiJson(parts: any[], feature: GeminiFeatureKey): Promise<any | null> {
+async function callGeminiJson(parts: any[], feature: GeminiFeatureKey, maxOutputTokens = 750): Promise<any | null> {
   const res = await callGeminiWithFallback({
     feature,
     parts,
-    temperature: 0.1,
-    maxOutputTokens: 300,
+    temperature: 0.15,
+    maxOutputTokens,
     jsonMode: true
   });
   return res.ok ? res.json ?? null : null;
+}
+
+function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
+  transcriptText: string;
+  lastOutgoingMinutesAgo: number | null;
+  labels: string[];
+} {
+  const msgs = getChatTranscript(event.jid || event.phoneDigits);
+  const labels = getChatLabelsForContact(event.jid || event.phoneDigits);
+  let lastOutgoingTs = 0;
+  for (const m of msgs) {
+    if (m.fromMe && m.timestampMs > lastOutgoingTs) lastOutgoingTs = m.timestampMs;
+  }
+  const lastOutgoingMinutesAgo =
+    lastOutgoingTs > 0 ? Math.max(0, Math.round((Date.now() - lastOutgoingTs) / 60_000)) : null;
+
+  if (msgs.length === 0) {
+    return {
+      transcriptText: '(Sem mensagens anteriores gravadas nesta sessão)',
+      lastOutgoingMinutesAgo,
+      labels
+    };
+  }
+
+  const transcriptText = msgs
+    .slice(-14)
+    .map((m) => {
+      const brTime = new Date(m.timestampMs - 3 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ');
+      const who = m.fromMe ? 'EuDorama (Atendente/Sistema)' : 'Cliente';
+      const content = [m.mediaLabel, m.text, m.aiSummary ? `[${m.aiSummary}]` : ''].filter(Boolean).join(' ');
+      return `[${brTime}] ${who}: ${content.slice(0, 350)}`;
+    })
+    .join('\n');
+
+  return { transcriptText, lastOutgoingMinutesAgo, labels };
 }
 
 async function replyPrivate(event: IncomingWhatsAppMessageEvent, text: string) {
@@ -514,10 +553,11 @@ Responda APENAS JSON: {"tvModel": "samsung" | "lg" | "android" | null}`
   if (!localTv) {
     if (!looksLikeTvCodeMessage(text)) return false;
 
-    const prompt = `Mensagem privada: "${text}"
-"isTvCodeMessage": true SOMENTE se enviar código de ativação de TV (4-8 letras/números), NÃO confundir com senha/valor/telefone.
+    const { transcriptText } = buildRecentConversationBlock(event);
+    const prompt = `Histórico recente da conversa:\n${transcriptText}\n\nNova mensagem da cliente: "${text}"
+"isTvCodeMessage": true SOMENTE se a cliente estiver enviando agora um código de ativação de TV (4-8 letras/números exibido na TV Viki ou iQIYI). Se pelo contexto da conversa for valor, PIX, senha, protocolo, resposta a uma pergunta do atendente ou outro assunto, retorne false!
 "tvCode": 4-8 letras/números sem espaço/hífen.
-"app": "viki"|"iqiyi"|null (só se citado).
+"app": "viki"|"iqiyi"|null (use o contexto da conversa se o app já tiver sido citado).
 "tvModel": "samsung"|"lg"|"android"|null.
 JSON: {"isTvCodeMessage": boolean, "tvCode": string|null, "app": "viki"|"iqiyi"|null, "tvModel": "samsung"|"lg"|"android"|null}`;
 
@@ -592,8 +632,9 @@ async function handleCredentialRequestFlow(event: IncomingWhatsAppMessageEvent, 
     );
 
   if (!obviousCredRequest) {
-    const prompt = `Mensagem privada: "${event.text}"\nA cliente está pedindo e-mail/senha/login da conta dela?\nJSON: {"wantsCredentials": boolean}`;
-    const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais');
+    const { transcriptText } = buildRecentConversationBlock(event);
+    const prompt = `Histórico recente da conversa:\n${transcriptText}\n\nÚltima mensagem da cliente: "${event.text}"\nAnalisando o contexto real da conversa acima, a cliente está pedindo agora que enviemos o e-mail/senha/login de acesso dela (e isso ainda não acabou de ser respondido na mensagem anterior)?\nJSON: {"wantsCredentials": boolean}`;
+    const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais', 250);
     if (!parsed?.wantsCredentials) return false;
   }
 
@@ -654,11 +695,11 @@ function buildClientOwnMonthlySubsSummary(client: any): Array<{
     const serviceName = String(p[0] || '').trim();
     const startDateStr = String(p[1] || '').trim();
     const duration = parseInt(p[3] || String(client.duration_months || 1)) || 1;
-    // Garante estritamente apenas assinaturas mensais da própria cliente
+    // Garante estritamente apenas assinaturas mensais da própria cliente (1 mês = 30 dias, igual ao AdminPanel)
     if (duration > 1 || !serviceName || !startDateStr) continue;
     const expiryDate = new Date(startDateStr);
     if (Number.isNaN(expiryDate.getTime())) continue;
-    expiryDate.setMonth(expiryDate.getMonth() + duration);
+    expiryDate.setDate(expiryDate.getDate() + duration * 30);
 
     const now = new Date();
     const todayMid = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -700,8 +741,8 @@ async function handleClientAccountQuestionFlow(
   const ownSubs = buildClientOwnMonthlySubsSummary(client);
   if (ownSubs.length === 0) return false;
 
-  const wantsCredentials = /email|e-mail|senha|login|credencial|dados de acesso/i.test(clean);
-  const creds = wantsCredentials ? await getActiveServicesAndCredentialsForClient(client) : [];
+  const creds = await getActiveServicesAndCredentialsForClient(client);
+  const { transcriptText, lastOutgoingMinutesAgo, labels } = buildRecentConversationBlock(event);
 
   const firstName = String(client.client_name || 'Dorameira').trim().split(' ')[0];
   const subsLines = ownSubs.map((s) => {
@@ -716,40 +757,48 @@ async function handleClientAccountQuestionFlow(
           ? 'vence HOJE'
           : `vencido há ${Math.abs(s.daysRemaining)} dia(s)`;
     const tolTxt = s.toleranceStr ? ` | tolerância até ${new Date(s.toleranceStr).toLocaleDateString('pt-BR')}` : '';
-    return `- ${s.serviceName}: vence em ${expBr} (${statusTxt}, último pagamento/início em ${paidBr}${tolTxt})`;
+    return `- ${s.serviceName}: vence em ${expBr} (${statusTxt}, início/último pagamento em ${paidBr}${tolTxt})`;
   });
 
   const credLines = creds.map((c) => `- ${c.serviceName}: e-mail ${c.email} | senha ${c.password}`);
 
-  const prompt = `Você é a atendente virtual da *EuDorama* respondendo no WhatsApp para a cliente *${firstName}* (telefone ${client.phone_number}).
-REGRA DE PRIVACIDADE ABSOLUTA: você só tem acesso aos dados da PRÓPRIA cliente *${firstName}* abaixo e NUNCA deve falar sobre terceiros, regras financeiras internas ou planos anuais.
-Hoje é ${new Date().toLocaleDateString('pt-BR')}.
+  const prompt = `Você é a atendente inteligente da *EuDorama* analisando uma conversa de WhatsApp com a cliente *${firstName}* (${client.phone_number}).
+REGRA DE PRIVACIDADE ABSOLUTA: você só enxerga os dados vinculados ao número da PRÓPRIA cliente *${firstName}* abaixo e NUNCA deve citar terceiros, regras internas ou planos anuais.
+Hoje é ${new Date().toLocaleDateString('pt-BR')}. Etiquetas do chat: [${labels.join(', ') || 'nenhuma'}].${lastOutgoingMinutesAgo !== null ? ` Última mensagem enviada por EuDorama há ${lastOutgoingMinutesAgo} min.` : ''}
 
-Pergunta da cliente:
+=== HISTÓRICO RECENTE DA CONVERSA ===
+${transcriptText}
+
+=== NOVA MENSAGEM DA CLIENTE ===
 "${clean}"
 
-DADOS EXCLUSIVOS DA CLIENTE ${firstName}:
-Assinaturas mensais cadastradas (${ownSubs.length}):
+=== DADOS REAIS DO CADASTRO DA CLIENTE ${firstName} ===
+Assinaturas mensais (${ownSubs.length}):
 ${subsLines.join('\n')}
-${credLines.length > 0 ? `\nCredenciais solicitadas:\n${credLines.join('\n')}` : ''}
 
-Responda de forma simpática, clara e direta em português do Brasil para WhatsApp (use *negrito* nas datas e nomes de apps, sem inventar nenhum dado que não esteja listado acima).
-Se a pergunta NÃO for sobre a conta/assinaturas/apps/vencimento/acessos dela (ex.: for apenas "oi" ou conversa aleatória), retorne {"shouldReply": false, "replyText": ""}.
-Caso contrário, retorne {"shouldReply": true, "replyText": "..."}.`;
+Credenciais ativas vinculadas ao cadastro dela (SÓ informe e-mail/senha se ela pedir login/senha/acesso!):
+${credLines.join('\n') || 'nenhuma'}
 
-  const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais');
-  if (parsed && parsed.shouldReply === false) return false;
+REGRAS CRÍTICAS DE INTELIGÊNCIA E CONTEXTO (NUNCA RESPONDA NADA SEM SENTIDO!):
+1. Leia TODA a conversa recente acima antes de decidir.
+2. Retorne \`"shouldReply": false\` (FIQUE EM SILÊNCIO para o humano atender) nos seguintes casos:
+   - Se a mensagem da cliente for continuação/resposta a uma conversa manual ativa com o atendente (ex.: negociando valor/PIX/combo/desconto, escolhendo qual app quer contratar, respondendo uma pergunta do atendente, agradecendo, confirmando "ok/obrigada/vou olhar", reclamando de erro complexo que exige humano, ou falando de dorama/assunto que não é consulta dos dados acima);
+   - Se a resposta que você daria já acabou de ser informada nas últimas mensagens acima (evite repetição robótica!);
+   - Se você não tiver 100% de certeza de que a resposta faz total sentido dentro do fluxo da conversa.
+3. Retorne \`"shouldReply": true\` SOMENTE quando a cliente estiver genuinamente fazendo uma pergunta direta sobre os próprios dados cadastrais acima (ex.: "quando vence meu Viki?", "quais aplicativos eu tenho?", "quanto tempo falta pra minha assinatura vencer?", "qual meu login/senha do IQIYI?") e a sua resposta encaixar perfeitamente no contexto da conversa.
+4. Quando \`shouldReply = true\`, escreva \`replyText\` em português do Brasil, natural, simpática, objetiva e conectada ao que ela perguntou (não despeje dados que ela não pediu — se ela perguntou só quando vence o Viki, responda direto do Viki!).
 
-  const fallbackReply = `Olá, ${firstName}! 🌸 Aqui estão os detalhes da sua assinatura na *EuDorama*:\n\n${subsLines
-    .map((l) => l.replace(/^- /, '• '))
-    .join('\n')}${
-    credLines.length > 0 ? `\n\n🔑 *Seus acessos:*\n${credLines.map((l) => l.replace(/^- /, '• ')).join('\n')}` : ''
-  }\n\nSe precisar de qualquer ajuda, estou por aqui! 💜`;
+Responda APENAS JSON válido: {"shouldReply": boolean, "replyText": "string"}`;
 
-  const finalReply = String(parsed?.replyText || '').trim() || fallbackReply;
+  const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais', 800);
+  if (!parsed || parsed.shouldReply !== true || !String(parsed.replyText || '').trim()) {
+    return false;
+  }
+
+  const finalReply = String(parsed.replyText).trim();
   privateCredCooldowns.set(client.id, Date.now());
   await replyPrivate(event, finalReply);
-  console.log(`[Privado IA] 📋 Dúvida de conta respondida para ${client.client_name} (${ownSubs.length} apps).`);
+  console.log(`[Privado IA] 📋 Dúvida contextual respondida para ${client.client_name}.`);
   return true;
 }
 
