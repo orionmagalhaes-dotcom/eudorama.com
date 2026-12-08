@@ -191,6 +191,36 @@ export function hasChatOrMessageLabel(phoneOrJid: string, labelName: string): bo
   return false;
 }
 
+export function getJidsWithChatLabel(labelName: string): string[] {
+  const targetNorm = normalizeLabelName(labelName);
+  if (!targetNorm) return [];
+  const matchingLabelIds = new Set<string>();
+  for (const l of labelsById.values()) {
+    if (!l.deleted && normalizeLabelName(l.name) === targetNorm) {
+      matchingLabelIds.add(String(l.id));
+    }
+  }
+  if (matchingLabelIds.size === 0) return [];
+  const result = new Set<string>();
+  for (const assocKey of chatLabelAssociations.keys()) {
+    const sepIdx = assocKey.indexOf('::');
+    if (sepIdx <= 0) continue;
+    const chatId = assocKey.slice(0, sepIdx);
+    const labelId = assocKey.slice(sepIdx + 2);
+    if (!matchingLabelIds.has(labelId)) continue;
+    if (chatId.endsWith('@lid')) {
+      const lidDigits = chatId.split('@')[0].split(':')[0].replace(/\D/g, '');
+      const resolvedPn = resolveLidToPhoneDigits(lidDigits);
+      if (resolvedPn) {
+        result.add(`${resolvedPn}@s.whatsapp.net`);
+        continue;
+      }
+    }
+    result.add(chatId);
+  }
+  return Array.from(result);
+}
+
 function normalizeLabelName(name: string): string {
   return String(name || '')
     .trim()
