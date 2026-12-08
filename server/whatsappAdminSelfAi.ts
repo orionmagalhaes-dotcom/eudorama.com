@@ -277,6 +277,7 @@ async function replySelf(event: IncomingWhatsAppMessageEvent, text: string) {
   const res = await replyToGroupMessage(event.jid, clean);
   if (res.messageId) {
     registerSentSelfText(clean, res.messageId);
+    console.log(`[Admin Self IA] 📤 Resposta enviada via JID ${event.jid} (msgId=${res.messageId})`);
     return;
   }
   if (!res.success) {
@@ -284,8 +285,10 @@ async function replySelf(event: IncomingWhatsAppMessageEvent, text: string) {
   }
   if (!res.success && event.phoneDigits) {
     const fallback = await sendWhatsAppTextMessage(event.phoneDigits, clean);
-    if (fallback.messageId) registerSentSelfText(clean, fallback.messageId);
-    else if (!fallback.success) {
+    if (fallback.messageId) {
+      registerSentSelfText(clean, fallback.messageId);
+      console.log(`[Admin Self IA] 📤 Resposta enviada via fallback ${event.phoneDigits} (msgId=${fallback.messageId})`);
+    } else if (!fallback.success) {
       console.error(`[Admin Self IA] ❌ Fallback também falhou para ${event.phoneDigits}: ${fallback.error || 'erro desconhecido'}`);
     }
   }

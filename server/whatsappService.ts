@@ -806,8 +806,24 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
               rawMessage: msg
             };
 
+            try {
+              const dbgLine = JSON.stringify({
+                ts: new Date().toISOString(),
+                remoteJid,
+                remoteJidAlt: remoteJidAlt || undefined,
+                phoneDigits: phoneDigits || undefined,
+                fromMe: Boolean(msg?.key?.fromMe),
+                text: text.slice(0, 80)
+              });
+              fs.appendFileSync(path.resolve(process.cwd(), 'artifacts/whatsapp-incoming-debug.log'), dbgLine + '\n');
+            } catch { }
+
             for (const handler of incomingMessageHandlers) {
-              await handler(eventPayload);
+              try {
+                await handler(eventPayload);
+              } catch (handlerErr: any) {
+                console.warn('[WhatsApp Server] Erro em handler de mensagem recebida:', handlerErr?.message || handlerErr);
+              }
             }
           } catch (err: any) {
             console.warn('[WhatsApp Server] Erro ao processar mensagem recebida para leads:', err?.message || err);
