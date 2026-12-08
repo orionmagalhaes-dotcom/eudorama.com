@@ -940,7 +940,7 @@ async function markClientAsCharged(
 // Mensagem 1: Pergunta interesse na promoção (respeita limite diário)
 // Mensagem 2: 1 dia útil depois — Viki Pass + Kocowa Plus + WeTV VIP por R$ 29,90 (válido por 3 meses)
 // Mensagem 3: 1 dia útil após a 2ª — Desconto para R$ 24,90 (válido por 3 meses nos 3 apps, prazo de até 7 dias)
-// Pós-campanha: 7 dias após a Mensagem 3, se não houver compra, apaga a conversa no WhatsApp automaticamente.
+// Pós-campanha: 3 dias após a Mensagem 3, se não houver compra, apaga a conversa no WhatsApp automaticamente.
 
 let reactivationState = { sentToday: 0, lastRunDate: '', lastRunAt: '' };
 let clientPromoState = { sentToday: 0, lastRunDate: '', lastRunAt: '' };
@@ -1117,7 +1117,7 @@ export async function getReactivationQueue(): Promise<ReactivationQueueItem[]> {
       messageStep = 3;
     } else if (step3SentAt) {
       currentStep = 'completed';
-      nextEligibleDate = addCalendarDaysSp(step3SentAt, 7);
+      nextEligibleDate = addCalendarDaysSp(step3SentAt, 3);
       eligibleNow = todaySp >= nextEligibleDate;
       messageStep = 3;
     } else if (step2SentAt) {
@@ -1278,10 +1278,10 @@ export async function runReactivationCampaign(manualTrigger: boolean = false): P
   let failed = 0;
   let skipped = 0;
 
-  // 1. Auto-exclusão de conversas 7 dias após a 3ª mensagem se o número não realizou nenhuma compra
+  // 1. Auto-exclusão de conversas 3 dias após a 3ª mensagem se o número não realizou nenhuma compra
   const chatsToDelete = fullQueue.filter((item) => item.currentStep === 'completed' && item.eligibleNow);
   if (chatsToDelete.length > 0) {
-    console.log(`[Reativação] ${chatsToDelete.length} conversa(s) elegíveis para exclusão automática (7 dias após 3ª mensagem sem compra).`);
+    console.log(`[Reativação] ${chatsToDelete.length} conversa(s) elegíveis para exclusão automática (3 dias após 3ª mensagem sem compra).`);
   }
   for (const target of chatsToDelete) {
     if (isPhoneActiveCustomer(target.phoneNumber, activePhoneKeys)) {
@@ -1309,7 +1309,7 @@ export async function runReactivationCampaign(manualTrigger: boolean = false): P
           phoneNumber: target.phoneNumber,
           clientName: target.clientName,
           service: 'Campanha',
-          stage: 'Promoção - Conversa Apagada (7d sem compra)',
+          stage: 'Promoção - Conversa Apagada (3d sem compra)',
           status: 'success'
         });
         console.log(`[Reativação] 🗑️ Conversa apagada para ${target.clientName} (${target.phoneNumber})`);
@@ -1332,7 +1332,7 @@ export async function runReactivationCampaign(manualTrigger: boolean = false): P
           phoneNumber: target.phoneNumber,
           clientName: target.clientName,
           service: 'Campanha',
-          stage: 'Promoção - Conversa Apagada (7d sem compra)',
+          stage: 'Promoção - Conversa Apagada (3d sem compra)',
           status: 'failed',
           error: delRes.error
         });
@@ -1739,7 +1739,7 @@ export function startDailyChargeScheduler() {
 // Verifica os apps que o cliente já possui e oferece os demais com valores promocionais
 // + opção de levar todos os que faltam com desconto do valor original.
 // Ordem: clientes mais antigos para os mais recentes.
-// Se não comprar em 7 dias após o envio, apaga a conversa do WhatsApp automaticamente.
+// Se não comprar em 3 dias após o envio, apaga a conversa do WhatsApp automaticamente.
 
 function extractOwnedAppKeys(subs: string[]): { ownedKeys: Set<string>; ownedLabels: string[] } {
   const ownedKeys = new Set<string>();
@@ -1858,7 +1858,7 @@ export async function getClientPromoQueue(): Promise<ClientPromoQueueItem[]> {
     const purchasedAt: string | null =
       progress._client_promo_purchased_at || (boughtOfferedApp ? new Date().toISOString() : null);
 
-    const deleteEligibleDate = sentAt && !purchasedAt && !chatDeletedAt ? addCalendarDaysSp(sentAt, 7) : null;
+    const deleteEligibleDate = sentAt && !purchasedAt && !chatDeletedAt ? addCalendarDaysSp(sentAt, 3) : null;
 
     items.push({
       clientId: c.id,
@@ -1988,7 +1988,7 @@ export async function runClientPromoCampaign(manualTrigger: boolean = false): Pr
   let failed = 0;
   let skipped = 0;
 
-  // 1. Apagar conversa 7 dias após o envio se não comprou nenhum dos apps oferecidos
+  // 1. Apagar conversa 3 dias após o envio se não comprou nenhum dos apps oferecidos
   const chatsToDelete = fullQueue.filter(
     (item) => item.alreadySent && !item.purchasedAt && !item.chatDeletedAt && item.deleteEligibleDate && today >= item.deleteEligibleDate
   );
@@ -2014,7 +2014,7 @@ export async function runClientPromoCampaign(manualTrigger: boolean = false): Pr
           phoneNumber: target.phoneNumber,
           clientName: target.clientName,
           service: target.missingApps.map((a) => a.label).join(', '),
-          stage: 'Promo Cliente - Conversa Apagada (7d sem compra)',
+          stage: 'Promo Cliente - Conversa Apagada (3d sem compra)',
           status: 'success'
         });
         console.log(`[Promo Cliente] 🗑️ Conversa apagada para ${target.clientName} (${target.phoneNumber})`);
@@ -2037,7 +2037,7 @@ export async function runClientPromoCampaign(manualTrigger: boolean = false): Pr
           phoneNumber: target.phoneNumber,
           clientName: target.clientName,
           service: target.missingApps.map((a) => a.label).join(', '),
-          stage: 'Promo Cliente - Conversa Apagada (7d sem compra)',
+          stage: 'Promo Cliente - Conversa Apagada (3d sem compra)',
           status: 'failed',
           error: delRes.error
         });
