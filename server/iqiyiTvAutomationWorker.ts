@@ -135,10 +135,13 @@ const getPatchrightProxyConfig = (): { server: string; username?: string; passwo
 
 const dismissCookieBanner = async (page: any): Promise<void> => {
   try {
-    const acceptCookies = page.locator('.accept-all').or(page.getByText(/Aceitar todos os cookies|Accept all/i));
+    const acceptCookies = page
+      .locator('.accept-all, button:has-text("Aceitar todos os cookies"), button:has-text("Accept all")')
+      .or(page.getByText(/Aceitar todos os cookies|Accept all/i));
+    await acceptCookies.first().waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
     if (await acceptCookies.count()) {
-      await acceptCookies.first().click({ timeout: 2000 }).catch(() => {});
-      await page.waitForTimeout(400);
+      await acceptCookies.first().click({ force: true, timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout(600);
     }
   } catch {
     // ignore
@@ -239,26 +242,33 @@ export const runIqiyiTvAutomationJob = async (
         (await loginLandingBtn.first().isVisible().catch(() => false));
 
       if (hasLoginLanding) {
+        await dismissCookieBanner(page);
+        await loginLandingBtn.first().click({ timeout: 5000 }).catch(() => loginLandingBtn.first().click({ force: true, timeout: 5000 }));
+        await page.waitForTimeout(1200);
 
-      await loginLandingBtn.first().click({ force: true, timeout: 5000 });
-      await page.waitForTimeout(500);
+        const loginModal = page.locator('#login-sdk-container');
 
-      const loginModal = page.locator('#login-sdk-container');
+        const passOptionBtn = loginModal
+          .locator('.passport-btn-login:has(.passport-icon_password), .passport-btn:has(.passport-icon_password)')
+          .or(loginModal.locator('.passport-btn', { hasText: /password|palavra-passe|palavra passe|senha/i }))
+          .or(loginModal.getByText(/log in with password|sign in with password|iniciar sess[aã]o com palavra-passe|entrar com senha/i));
 
-      const passOptionBtn = loginModal
-        .locator('.passport-btn-login:has(.passport-icon_password), .passport-btn:has(.passport-icon_password)')
-        .or(loginModal.locator('.passport-btn', { hasText: /password|palavra-passe|palavra passe|senha/i }))
-        .or(loginModal.getByText(/log in with password|sign in with password|iniciar sess[aã]o com palavra-passe|entrar com senha/i));
-
-      try {
-        await passOptionBtn.first().waitFor({ state: 'visible', timeout: 10000 });
-      } catch {
-        const visibleLoginText = String(await loginModal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
-        const fs = await import('fs');
-        if (!fs.existsSync('artifacts')) fs.mkdirSync('artifacts', { recursive: true });
-        await page.screenshot({ path: 'artifacts/iqiyi_tv_password_option_missing.png', fullPage: true }).catch(() => undefined);
-        throw new Error(`Opcao de login por palavra-passe nao encontrada na IQIYI. Tela: ${visibleLoginText || 'sem conteudo'}`);
-      }
+        try {
+          await passOptionBtn.first().waitFor({ state: 'visible', timeout: 6000 });
+        } catch {
+          // Caso o banner de cookies tenha bloqueado o primeiro clique, fecha cookies e clica novamente
+          await dismissCookieBanner(page);
+          if (await loginLandingBtn.first().isVisible().catch(() => false)) {
+            await loginLandingBtn.first().click({ force: true, timeout: 5000 }).catch(() => {});
+          }
+          await passOptionBtn.first().waitFor({ state: 'visible', timeout: 10000 }).catch(async () => {
+            const visibleLoginText = String(await loginModal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+            const fs = await import('fs');
+            if (!fs.existsSync('artifacts')) fs.mkdirSync('artifacts', { recursive: true });
+            await page.screenshot({ path: 'artifacts/iqiyi_tv_password_option_missing.png', fullPage: true }).catch(() => undefined);
+            throw new Error(`Opcao de login por palavra-passe nao encontrada na IQIYI. Tela: ${visibleLoginText || 'sem conteudo'}`);
+          });
+        }
 
       await passOptionBtn.first().click({ force: true });
       await page.waitForTimeout(1800);
