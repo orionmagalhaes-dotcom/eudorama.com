@@ -66,7 +66,7 @@ function loadAdminLearnings(): AdminLearningEntry[] {
 }
 
 function saveAdminLearnings(entries: AdminLearningEntry[]) {
-  const trimmed = entries.slice(-100);
+  const trimmed = entries.slice(-150);
   try {
     const dir = path.dirname(LEARNINGS_FILE);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -194,13 +194,80 @@ type SelfChatTurn = {
   ts: number;
 };
 
+const ADMIN_HISTORY_FILE = path.resolve(process.cwd(), 'artifacts/admin-ai-history.json');
+const SUPABASE_ADMIN_HISTORY_KEY = 'admin_ai_history_v1';
 const selfChatHistoryBySender = new Map<string, SelfChatTurn[]>();
+let adminHistoryLoaded = false;
+let adminHistorySupabaseSynced = false;
 const sentAiMsgIds = new Set<string>();
 const recentSentAiTexts = new Map<string, number>();
 const processedIncomingIds = new Set<string>();
 
+function loadAdminHistoryFromFile() {
+  if (adminHistoryLoaded) return;
+  adminHistoryLoaded = true;
+  try {
+    if (!fs.existsSync(ADMIN_HISTORY_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(ADMIN_HISTORY_FILE, 'utf-8'));
+    if (raw && typeof raw === 'object') {
+      for (const [k, list] of Object.entries(raw)) {
+        if (Array.isArray(list)) selfChatHistoryBySender.set(k, list as SelfChatTurn[]);
+      }
+    }
+  } catch { }
+}
+
+function saveAdminHistory() {
+  try {
+    const dir = path.dirname(ADMIN_HISTORY_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const obj: Record<string, SelfChatTurn[]> = {};
+    for (const [k, list] of selfChatHistoryBySender.entries()) {
+      obj[k] = list.slice(-24);
+    }
+    const serialized = JSON.stringify(obj);
+    const tmp = `${ADMIN_HISTORY_FILE}.tmp`;
+    fs.writeFileSync(tmp, serialized, 'utf-8');
+    fs.renameSync(tmp, ADMIN_HISTORY_FILE);
+    void supabase
+      .from('history_settings')
+      .upsert({ key: SUPABASE_ADMIN_HISTORY_KEY, value: serialized }, { onConflict: 'key' })
+      .then(() => { });
+  } catch { }
+}
+
+async function syncAdminHistoryFromSupabase(): Promise<void> {
+  loadAdminHistoryFromFile();
+  if (adminHistorySupabaseSynced) return;
+  adminHistorySupabaseSynced = true;
+  try {
+    const { data, error } = await supabase
+      .from('history_settings')
+      .select('value')
+      .eq('key', SUPABASE_ADMIN_HISTORY_KEY)
+      .maybeSingle();
+    if (error || !data?.value) return;
+    const parsed = JSON.parse(String(data.value));
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [k, list] of Object.entries(parsed)) {
+      if (!Array.isArray(list)) continue;
+      const local = selfChatHistoryBySender.get(k) || [];
+      if (list.length > local.length) {
+        selfChatHistoryBySender.set(k, (list as SelfChatTurn[]).slice(-24));
+      }
+    }
+  } catch { }
+}
+
+function getHistoryKeyForEvent(event: IncomingWhatsAppMessageEvent): string {
+  const speaker = getAdminSpeakerName(event.phoneDigits, event.fromMe);
+  if (speaker === 'Orion' || event.fromMe) return 'orion';
+  return String(event.phoneDigits || event.jid || 'iohanna');
+}
+
 function getSenderHistory(event: IncomingWhatsAppMessageEvent): SelfChatTurn[] {
-  const key = event.fromMe ? 'owner-self' : String(event.phoneDigits || event.jid || 'admin-partner');
+  loadAdminHistoryFromFile();
+  const key = getHistoryKeyForEvent(event);
   let list = selfChatHistoryBySender.get(key);
   if (!list) {
     list = [];
@@ -325,7 +392,8 @@ async function replySelf(event: IncomingWhatsAppMessageEvent, text: string) {
 
   const history = getSenderHistory(event);
   history.push({ role: 'assistant', text: clean, ts: Date.now() });
-  while (history.length > 12) history.shift();
+  while (history.length > 24) history.shift();
+  saveAdminHistory();
 
   const res = await replyToGroupMessage(event.jid, clean);
   if (res.messageId) {
@@ -2037,6 +2105,7 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
   }
 
   await syncAdminLearningsFromSupabase();
+  await syncAdminHistoryFromSupabase();
 
   let mediaExtractedText = '';
   if (hasMedia) {
@@ -2061,16 +2130,17 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
   }
 
   const history = getSenderHistory(event);
-  const cutoff = Date.now() - 30 * 60 * 1000;
+  const cutoff = Date.now() - 6 * 60 * 60 * 1000;
   while (history.length > 0 && history[0].ts < cutoff) {
     history.shift();
   }
 
   history.push({ role: 'admin', text: cleanText, ts: Date.now() });
-  while (history.length > 12) history.shift();
+  while (history.length > 24) history.shift();
+  saveAdminHistory();
 
   const historyText = history
-    .slice(-8)
+    .slice(-14)
     .map((t) => `${t.role === 'admin' ? speakerName : 'Assistente'}: ${t.text}`)
     .join('\n');
 
@@ -2119,12 +2189,15 @@ Escolha EXATAMENTE uma action:
 - "finance_query": qualquer pergunta sobre finanças, lucro líquido, receitas, quanto o Orion/Iohanna tem a receber nos próximos X dias/hoje, vendas do dia, quem pagou/renovou em uma data (ex: "quem renovou no dia 01/12"), clientes novos, lixeira automática, ou projeção futura.
 - "system_knowledge": qualquer pergunta sobre COMO o sistema eudorama.com funciona (cadastro de clientes, contas ativas, credenciais, capacidade/vencimento das contas, financeiro, cobranças, etiquetas, leads, promoções, comprovantes PIX, conexão de TV, infraestrutura AWS/Cloudflare/Supabase/Gemini, consumo da EC2/Gemini, status do agendador ou leads).
 - "learn_note": quando o Orion estiver te ensinando uma regra, correção, observação ou pedindo para lembrar/anotar/esquecer algo (ex: "aprenda que...", "lembre que...", "toda vez que...", "na verdade...", "a partir de agora...", "liste o que você aprendeu", "esqueça a regra X").
-- "clarify": se faltar alguma informação importante para executar uma ação em uma cliente (ex: pediu para adicionar app mas não disse qual cliente).
-- "general_reply": apenas saudações simples (ex: "oi", "bom dia", "obrigado").
+- "clarify": somente se faltar uma informação essencial para alterar o banco (ex: pediu para adicionar app mas não disse qual cliente).
+- "free_chat": conversa livre, saudações, brainstorm, ideias, opiniões, textos de atendimento/marketing, dúvidas gerais, feedback ou comentários naturais do Orion/admin. NUNCA responda de forma robótica.
+
+REGRA DE APRENDIZADO CONTÍNUO (quando falando com Orion):
+Sempre que o Orion expressar qualquer preferência de estilo/tom, correção, regra de negócio, exceção de cliente ou instrução reutilizável (mesmo junto com outro pedido), preencha "implicitRuleToRemember" com uma frase curta e clara para salvar na memória permanente!
 
 Responda APENAS JSON válido:
 {
-  "action": "acompanhar_review" | "acompanhar_send" | "read_chat" | "create_client" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_app_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "general_reply",
+  "action": "acompanhar_review" | "acompanhar_send" | "read_chat" | "create_client" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_app_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "free_chat",
   "clientName": string | null,
   "phoneNumber": string | null,
   "phoneSuffix": string | null,
@@ -2238,9 +2311,34 @@ Responda APENAS JSON válido:
       });
       return;
     }
-    case 'clarify':
-    case 'general_reply': {
-      await replySelf(event, parsed.replyText || 'Não entendi bem o pedido. Pode me dizer o que você precisa?');
+    case 'clarify': {
+      await replySelf(event, parsed.replyText || `Pode me dar só mais esse detalhe, ${speakerName}, para eu fazer certinho?`);
+      return;
+    }
+    case 'free_chat': {
+      const freePrompt = `Você é a parceira de IA pessoal e administrativa do *${speakerName}* na *EuDorama* no WhatsApp.
+Você é livre, inteligente, natural, proativa e bem-humorada na medida certa — sem respostas robóticas.${onlyMonthly ? '\nRESTRIÇÃO OBRIGATÓRIA: Iohanna não pode ver nem receber informações sobre contas anuais/não mensais.' : ''}
+
+O que você já aprendeu com o Orion (aplique sempre):
+${formatLearningsBlock()}
+
+Conversa recente:
+${historyText}
+
+Mensagem atual de ${speakerName}:
+"${cleanText}"
+
+Responda de forma natural, útil e direta em português do Brasil (formatado para WhatsApp). Se percebeu que precisa de dados exatos de clientes/finanças do banco, responda que pode consultar ou peça o detalhe mínimo se necessário. Retorne APENAS JSON válido: {"replyText": "string"}`;
+
+      const freeRes = await callGeminiWithFallback({
+        feature: 'privado_credenciais',
+        parts: [{ text: freePrompt }],
+        temperature: 0.45,
+        maxOutputTokens: 1200,
+        jsonMode: true
+      });
+      const replyTxt = String(freeRes.json?.replyText || parsed.replyText || '').trim();
+      await replySelf(event, replyTxt || `Tô por aqui, ${speakerName}! Me fala o que você tá pensando.`);
       return;
     }
     case 'finance_query':
@@ -2353,5 +2451,6 @@ Responda APENAS JSON válido:
 
 export function initWhatsAppAdminSelfAi() {
   void syncAdminLearningsFromSupabase();
+  void syncAdminHistoryFromSupabase();
   registerIncomingMessageHandler(handleSelfChatMessage);
 }
