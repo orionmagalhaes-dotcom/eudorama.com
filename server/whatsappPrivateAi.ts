@@ -614,6 +614,145 @@ async function handleCredentialRequestFlow(event: IncomingWhatsAppMessageEvent, 
   return true;
 }
 
+async function transcribeClientAudio(event: IncomingWhatsAppMessageEvent): Promise<string> {
+  if (!event.audioBase64) return '';
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) return '';
+  const res = await callGeminiWithFallback({
+    feature: 'privado_credenciais',
+    parts: [
+      { text: 'Transcreva fielmente em português o que a cliente falou neste áudio de WhatsApp. Retorne apenas a transcrição.' },
+      { inlineData: { mimeType: event.audioMimeType || 'audio/ogg', data: event.audioBase64 } }
+    ],
+    temperature: 0.1,
+    maxOutputTokens: 300,
+    jsonMode: false
+  });
+  return res.ok ? String(res.text || '').replace(/\s+/g, ' ').trim() : '';
+}
+
+function buildClientOwnMonthlySubsSummary(client: any): Array<{
+  serviceName: string;
+  startDateStr: string;
+  paidAtStr: string;
+  expiryDate: Date;
+  daysRemaining: number;
+  toleranceStr: string;
+}> {
+  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+  const out: Array<{
+    serviceName: string;
+    startDateStr: string;
+    paidAtStr: string;
+    expiryDate: Date;
+    daysRemaining: number;
+    toleranceStr: string;
+  }> = [];
+
+  for (const s of subs) {
+    const p = s.split('|');
+    const serviceName = String(p[0] || '').trim();
+    const startDateStr = String(p[1] || '').trim();
+    const duration = parseInt(p[3] || String(client.duration_months || 1)) || 1;
+    // Garante estritamente apenas assinaturas mensais da própria cliente
+    if (duration > 1 || !serviceName || !startDateStr) continue;
+    const expiryDate = new Date(startDateStr);
+    if (Number.isNaN(expiryDate.getTime())) continue;
+    expiryDate.setMonth(expiryDate.getMonth() + duration);
+
+    const now = new Date();
+    const todayMid = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const expMid = new Date(expiryDate.getFullYear(), expiryDate.getMonth(), expiryDate.getDate()).getTime();
+    const daysRemaining = Math.round((expMid - todayMid) / 86400_000);
+
+    out.push({
+      serviceName,
+      startDateStr,
+      paidAtStr: String(p[5] || startDateStr).trim(),
+      expiryDate,
+      daysRemaining,
+      toleranceStr: String(p[4] || '').trim()
+    });
+  }
+  return out;
+}
+
+async function handleClientAccountQuestionFlow(
+  event: IncomingWhatsAppMessageEvent,
+  client: any,
+  queryText: string
+): Promise<boolean> {
+  const clean = String(queryText || '').trim();
+  if (!clean || clean.length < 3) return false;
+
+  // Pré-filtro barato para perguntas sobre vencimento, aplicativos ativos, assinatura, pagamento ou status
+  if (
+    !/venc|validade|expira|quando|quais|qual|aplicativo|app|assinatura|plano|tenho|ativo|ativa|renova|paguei|pagamento|falta|dias|em dia|acesso|conta|login|senha|e-?mail/i.test(
+      clean
+    )
+  ) {
+    return false;
+  }
+
+  const lastAt = privateCredCooldowns.get(client.id) || 0;
+  if (Date.now() - lastAt < 15 * 1000) return false;
+
+  const ownSubs = buildClientOwnMonthlySubsSummary(client);
+  if (ownSubs.length === 0) return false;
+
+  const wantsCredentials = /email|e-mail|senha|login|credencial|dados de acesso/i.test(clean);
+  const creds = wantsCredentials ? await getActiveServicesAndCredentialsForClient(client) : [];
+
+  const firstName = String(client.client_name || 'Dorameira').trim().split(' ')[0];
+  const subsLines = ownSubs.map((s) => {
+    const expBr = s.expiryDate.toLocaleDateString('pt-BR');
+    const paidBr = !Number.isNaN(new Date(s.paidAtStr).getTime())
+      ? new Date(s.paidAtStr).toLocaleDateString('pt-BR')
+      : '-';
+    const statusTxt =
+      s.daysRemaining > 0
+        ? `ativo (faltam ${s.daysRemaining} dia(s))`
+        : s.daysRemaining === 0
+          ? 'vence HOJE'
+          : `vencido há ${Math.abs(s.daysRemaining)} dia(s)`;
+    const tolTxt = s.toleranceStr ? ` | tolerância até ${new Date(s.toleranceStr).toLocaleDateString('pt-BR')}` : '';
+    return `- ${s.serviceName}: vence em ${expBr} (${statusTxt}, último pagamento/início em ${paidBr}${tolTxt})`;
+  });
+
+  const credLines = creds.map((c) => `- ${c.serviceName}: e-mail ${c.email} | senha ${c.password}`);
+
+  const prompt = `Você é a atendente virtual da *EuDorama* respondendo no WhatsApp para a cliente *${firstName}* (telefone ${client.phone_number}).
+REGRA DE PRIVACIDADE ABSOLUTA: você só tem acesso aos dados da PRÓPRIA cliente *${firstName}* abaixo e NUNCA deve falar sobre terceiros, regras financeiras internas ou planos anuais.
+Hoje é ${new Date().toLocaleDateString('pt-BR')}.
+
+Pergunta da cliente:
+"${clean}"
+
+DADOS EXCLUSIVOS DA CLIENTE ${firstName}:
+Assinaturas mensais cadastradas (${ownSubs.length}):
+${subsLines.join('\n')}
+${credLines.length > 0 ? `\nCredenciais solicitadas:\n${credLines.join('\n')}` : ''}
+
+Responda de forma simpática, clara e direta em português do Brasil para WhatsApp (use *negrito* nas datas e nomes de apps, sem inventar nenhum dado que não esteja listado acima).
+Se a pergunta NÃO for sobre a conta/assinaturas/apps/vencimento/acessos dela (ex.: for apenas "oi" ou conversa aleatória), retorne {"shouldReply": false, "replyText": ""}.
+Caso contrário, retorne {"shouldReply": true, "replyText": "..."}.`;
+
+  const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais');
+  if (parsed && parsed.shouldReply === false) return false;
+
+  const fallbackReply = `Olá, ${firstName}! 🌸 Aqui estão os detalhes da sua assinatura na *EuDorama*:\n\n${subsLines
+    .map((l) => l.replace(/^- /, '• '))
+    .join('\n')}${
+    credLines.length > 0 ? `\n\n🔑 *Seus acessos:*\n${credLines.map((l) => l.replace(/^- /, '• ')).join('\n')}` : ''
+  }\n\nSe precisar de qualquer ajuda, estou por aqui! 💜`;
+
+  const finalReply = String(parsed?.replyText || '').trim() || fallbackReply;
+  privateCredCooldowns.set(client.id, Date.now());
+  await replyPrivate(event, finalReply);
+  console.log(`[Privado IA] 📋 Dúvida de conta respondida para ${client.client_name} (${ownSubs.length} apps).`);
+  return true;
+}
+
 async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Promise<void> {
   if (event.fromMe || !getGeminiApiKey()) return;
   if (!event.phoneDigits || isAuthorizedAdminPhone(event.phoneDigits) || isStudyAiPhone(event.phoneDigits)) return;
@@ -637,10 +776,19 @@ async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Prom
     if (handledPhoto) return;
   }
 
-  if (event.text) {
-    const handledTvText = await handleTvTextFlow(event, client);
+  let effectiveText = String(event.text || '').trim();
+  if (!effectiveText && event.audioBase64) {
+    effectiveText = await transcribeClientAudio(event);
+    if (mentionsNonMonthlyPlan(effectiveText)) return;
+  }
+
+  if (effectiveText) {
+    const textEvent = effectiveText === event.text ? event : { ...event, text: effectiveText };
+    const handledTvText = await handleTvTextFlow(textEvent, client);
     if (handledTvText) return;
-    await handleCredentialRequestFlow(event, client);
+    const handledAccountQuestion = await handleClientAccountQuestionFlow(textEvent, client, effectiveText);
+    if (handledAccountQuestion) return;
+    await handleCredentialRequestFlow(textEvent, client);
   }
 }
 
