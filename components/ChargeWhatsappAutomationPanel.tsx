@@ -462,7 +462,11 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
 
   // Configuração de URL do motor
   const [motorBaseUrl, setMotorBaseUrl] = useState<string>(() => {
-    return localStorage.getItem('whatsapp_motor_base_url') || '';
+    const saved = (localStorage.getItem('whatsapp_motor_base_url') || '').trim();
+    if (!saved || saved === 'https://viki-motor.eudorama.com') {
+      return 'https://viki-worker.orionmagalhaes.workers.dev';
+    }
+    return saved;
   });
 
   const getApiUrl = useCallback(
@@ -3718,11 +3722,11 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                   setMotorBaseUrl(e.target.value);
                   localStorage.setItem('whatsapp_motor_base_url', e.target.value);
                 }}
-                placeholder="Ex: https://viki-motor.eudorama.com"
+                placeholder="Ex: https://viki-worker.orionmagalhaes.workers.dev"
                 className="w-full p-3 bg-gray-50 dark:bg-slate-800 rounded-2xl text-xs font-bold border border-gray-200 dark:border-slate-700 outline-none"
               />
               <p className="text-[11px] text-gray-400">
-                Cole aqui a URL do túnel Cloudflare: <code className="bg-gray-100 dark:bg-slate-700 px-1 py-0.5 rounded">https://viki-motor.eudorama.com</code>
+                URL do Worker Cloudflare (sincronizado automaticamente pelo <code className="bg-gray-100 dark:bg-slate-700 px-1 py-0.5 rounded">LIGAR_MOTOR_TUNNEL.bat</code>): <code className="bg-gray-100 dark:bg-slate-700 px-1 py-0.5 rounded">https://viki-worker.orionmagalhaes.workers.dev</code>
               </p>
             </div>
 
