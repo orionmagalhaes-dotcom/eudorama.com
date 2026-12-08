@@ -454,7 +454,7 @@ async function searchClients(params: { clientName?: string | null; phoneSuffix?:
 
   const { data, error } = await supabase
     .from('clients')
-    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials,game_progress')
+    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials,game_progress,created_at,purchase_date')
     .order('deleted', { ascending: true });
   if (error || !Array.isArray(data)) return [];
 
@@ -509,7 +509,7 @@ async function findClientByExactPhoneDigits(phoneDigits: string): Promise<any | 
   if (variants.size === 0) return null;
   const { data, error } = await supabase
     .from('clients')
-    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials,game_progress')
+    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials,game_progress,created_at,purchase_date')
     .order('deleted', { ascending: true });
   if (error || !Array.isArray(data)) return null;
   return (
@@ -996,41 +996,94 @@ async function executeGetExpiry(
 ) {
   const allSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
   const subs = onlyMonthly ? filterMonthlySubs(allSubs, client.duration_months || 1) : allSubs;
-  if (subs.length === 0) {
-    await replySelf(
-      event,
-      `*${client.client_name || 'Sem nome'}* (${client.phone_number})${client.deleted ? ' [Lixeira]' : ''} não tem nenhuma assinatura cadastrada no momento.`
-    );
-    return;
-  }
+  const gp = (client.game_progress || {}) as Record<string, any>;
 
   const filterKeys = apps.length > 0 ? new Set(apps.map((a) => getCanonicalServiceKey(a))) : null;
   const filtered = filterKeys ? subs.filter((s) => filterKeys.has(getCanonicalServiceKey(s.split('|')[0]))) : subs;
 
-  if (filtered.length === 0) {
-    await replySelf(event, `*${client.client_name || client.phone_number}* não possui assinatura do(s) app(s) consultado(s).`);
-    return;
-  }
+  const lines: string[] = [];
 
-  const lines = filtered.map((s) => {
+  for (const s of filtered) {
     const parts = s.split('|');
     const name = parts[0];
     const duration = parseInt(parts[3] || String(client.duration_months || 1)) || 1;
     const expiry = calculateExpiry(parts[1], duration);
     const days = getDaysRemaining(expiry);
+    const paidAt = parts[5] && !Number.isNaN(new Date(parts[5]).getTime())
+      ? new Date(parts[5]).toLocaleDateString('pt-BR')
+      : null;
+    const tol = parts[4] && !Number.isNaN(new Date(parts[4]).getTime())
+      ? new Date(parts[4]).toLocaleDateString('pt-BR')
+      : null;
     const status =
       days > 0
         ? `faltam ${days} dia(s)`
         : days === 0
           ? 'vence HOJE'
           : `vencida há ${Math.abs(days)} dia(s)`;
-    return `• *${name}* (${duration} mês/es): vence em *${expiry.toLocaleDateString('pt-BR')}* (${status})`;
-  });
+    lines.push(
+      `• *${name}* (${duration} mês/es): vence em *${expiry.toLocaleDateString('pt-BR')}* (${status})${paidAt ? ` | pago em ${paidAt}` : ''}${tol ? ` | tolerância até ${tol}` : ''}`
+    );
+  }
 
-  await replySelf(
-    event,
-    `Vencimentos de *${client.client_name || 'Sem nome'}* (${client.phone_number})${client.deleted ? ' [Lixeira]' : ''}:\n\n${lines.join('\n')}`
-  );
+  // Se estiver na lixeira ou sem assinaturas ativas, mostra histórico de vencimento e envio para lixeira
+  const extraLines: string[] = [];
+  if (client.deleted) {
+    const trashMode = gp._manual_deleted ? 'Manual' : 'Automática';
+    const deletedAtBr =
+      gp._deleted_at && !Number.isNaN(new Date(gp._deleted_at).getTime())
+        ? new Date(gp._deleted_at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })
+        : 'data não registrada em _deleted_at';
+    extraLines.push(`🗑️ *Enviada para a lixeira:* ${deletedAtBr} (${trashMode})`);
+  }
+  if (gp._expired_at && !Number.isNaN(new Date(gp._expired_at).getTime())) {
+    extraLines.push(`⏳ *Venceu em:* ${new Date(gp._expired_at).toLocaleDateString('pt-BR')}`);
+  }
+  if (Array.isArray(gp._last_services) && gp._last_services.length > 0) {
+    const lastServicesClean = gp._last_services.map((item: any) => String(item).split('|')[0]).filter(Boolean);
+    if (lastServicesClean.length > 0) {
+      extraLines.push(`📦 *Últimos apps registrados:* ${lastServicesClean.join(', ')}`);
+    }
+  }
+  if (gp._observation) {
+    extraLines.push(`📝 *Observação:* ${String(gp._observation).slice(0, 180)}`);
+  }
+
+  // Consulta history_logs para complementar datas de lixeira/vencimento/renovação
+  const clientNameLow = String(client.client_name || '').trim().toLowerCase();
+  const phoneLast4 = String(client.phone_number || '').replace(/\D/g, '').slice(-4);
+  const { data: logsData } = await supabase
+    .from('history_logs')
+    .select('action,details,created_at')
+    .order('created_at', { ascending: false })
+    .limit(120);
+  const matchedLogs = (Array.isArray(logsData) ? logsData : [])
+    .filter((l: any) => {
+      const det = String(l.details || '').toLowerCase();
+      return (clientNameLow.length >= 3 && det.includes(clientNameLow)) || (phoneLast4.length === 4 && det.includes(phoneLast4));
+    })
+    .slice(0, 4)
+    .map(
+      (l: any) =>
+        `  - ${new Date(l.created_at).toLocaleDateString('pt-BR')}: [${l.action}] ${String(l.details || '').slice(0, 110)}`
+    );
+
+  if (lines.length === 0 && extraLines.length === 0 && matchedLogs.length === 0) {
+    await replySelf(
+      event,
+      `*${client.client_name || 'Sem nome'}* (${client.phone_number})${client.deleted ? ' [Lixeira]' : ''} não tem nenhuma assinatura ou histórico de vencimento registrado no momento.`
+    );
+    return;
+  }
+
+  const sections: string[] = [
+    `📅 *Situação e Vencimentos de ${client.client_name || 'Sem nome'}* (${client.phone_number})${client.deleted ? ' [Lixeira]' : ''}:`
+  ];
+  if (lines.length > 0) sections.push(lines.join('\n'));
+  if (extraLines.length > 0) sections.push(extraLines.join('\n'));
+  if (matchedLogs.length > 0) sections.push(`📜 *Histórico recente no sistema:*\n${matchedLogs.join('\n')}`);
+
+  await replySelf(event, sections.join('\n\n'));
 }
 
 async function executeConnectTv(
@@ -1657,8 +1710,12 @@ async function executeDeepTriangulatedQuery(
 
     const gp = c.game_progress || {};
     const statusStr = c.deleted
-      ? `Lixeira(${gp._manual_deleted ? 'Manual' : 'Auto'}${gp._deleted_at ? ` ${getBrasiliaDateKey(new Date(gp._deleted_at))}` : ''})`
+      ? `Lixeira(${gp._manual_deleted ? 'Manual' : 'Auto'}${gp._deleted_at ? ` ${getBrasiliaDateKey(new Date(gp._deleted_at))}` : ''}${gp._expired_at ? `,expirou=${getBrasiliaDateKey(new Date(gp._expired_at))}` : ''})`
       : 'Ativo';
+    const lastAppsStr =
+      c.deleted && Array.isArray(gp._last_services) && gp._last_services.length > 0
+        ? ` | exApps=${gp._last_services.map((x: any) => String(x).split('|')[0]).filter(Boolean).join(',')}`
+        : '';
     const orig = c.created_at
       ? getBrasiliaDateKey(new Date(c.created_at))
       : c.purchase_date
@@ -1666,7 +1723,7 @@ async function executeDeepTriangulatedQuery(
         : '?';
     const promoTag = gp._promo_3m_plan ? ' [Promo3M]' : '';
 
-    return `${c.client_name || 'Sem nome'} | ${c.phone_number || ''} | ${statusStr}${promoTag} | orig=${orig}${labels.length ? ` | etq=${labels.join(',')}` : ''} | apps=${subParts.join('; ') || 'nenhum'}${credPairs.length ? ` | creds=${credPairs.join(',')}` : ''}`;
+    return `${c.client_name || 'Sem nome'} | ${c.phone_number || ''} | ${statusStr}${promoTag} | orig=${orig}${labels.length ? ` | etq=${labels.join(',')}` : ''} | apps=${subParts.join('; ') || 'nenhum'}${lastAppsStr}${credPairs.length ? ` | creds=${credPairs.join(',')}` : ''}`;
   };
 
   const credentialsTable = s.allCreds
@@ -1958,6 +2015,8 @@ Apps oficiais do sistema (chaves válidas):
 Histórico recente:
 ${historyText}
 ${pendingAcompContext}
+Regras e aprendizados salvos do Orion:
+${formatLearningsBlock()}
 Última mensagem do Admin:
 "${cleanText}"
 
@@ -1971,7 +2030,7 @@ Escolha EXATAMENTE uma action:
 - "remove_app": remover app(s) da conta de uma cliente.
 - "move_to_trash": mover uma cliente para a lixeira (ex: "mande a Maria para a lixeira", "coloca a cliente final 1234 na lixeira").
 - "get_credential": consultar e-mail/senha de credencial(is) de uma cliente.
-- "get_expiry": consultar quando vence(m) a(s) conta(s)/assinatura(s) de uma cliente.
+- "get_expiry": consultar quando vence(m) ou venceu(ram) a(s) conta(s)/assinatura(s) de uma cliente, ou quando uma cliente foi enviada para a lixeira (ex: "quando vence a Maria?", "quando a assinatura da Ana venceu?", "quando a cliente final 1234 foi enviada para a lixeira?").
 - "connect_tv": conectar a TV de uma cliente (Viki ou iQIYI) usando um código de TV (ex: "conecte a cliente Maria no Viki samsung codigo 123456").
 - "calculate_commission": calcular divisão de ganhos/comissão entre Orion e Iohanna sobre apps renovados.
 - "finance_query": qualquer pergunta sobre finanças, lucro líquido, receitas, quanto o Orion/Iohanna tem a receber nos próximos X dias/hoje, vendas do dia, quem pagou/renovou em uma data (ex: "quem renovou no dia 01/12"), clientes novos, lixeira automática, ou projeção futura.
