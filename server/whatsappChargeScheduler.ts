@@ -1463,14 +1463,14 @@ export function getReactivationStatus(): ReactivationCampaignStatus {
 
 // Verifica clientes ativos com etiqueta "Cobrança"/"Cobranças" ou "Promoção"/"Promoção Cliente"/"promo cliente":
 // - Remove "Cobrança"/"Cobranças" se todas as assinaturas estiverem em dia (> 5 dias ou em tolerância).
-function hasAllAppsRenewed(
+function hasPendingRenewalOrTolerance(
   client: { deleted?: boolean; subscriptions?: any; duration_months?: number },
   nowMs: number = Date.now()
 ): boolean {
-  if (client.deleted) return false;
+  if (client.deleted) return true;
   const subs = normalizeSubscriptions(client.subscriptions);
-  if (subs.length === 0) return false;
-  const hasUnpaidDueOrSoon = subs.some((sub) => {
+  if (subs.length === 0) return true;
+  return subs.some((sub) => {
     const parts = sub.split('|');
     const serviceName = String(parts[0] || '').trim();
     const startDateStr = String(parts[1] || '').trim();
@@ -1481,17 +1481,17 @@ function hasAllAppsRenewed(
       const tolDate = new Date(toleranceStr);
       if (!Number.isNaN(tolDate.getTime())) {
         tolDate.setHours(23, 59, 59, 999);
-        if (tolDate.getTime() >= nowMs) return false;
+        // Em período de tolerância: ainda está pendente, não apagar
+        if (tolDate.getTime() >= nowMs) return true;
       }
     }
     const expiry = calculateExpiry(startDateStr, duration);
     const daysRemaining = getDaysRemaining(expiry);
     return daysRemaining <= 5;
   });
-  return !hasUnpaidDueOrSoon;
 }
 
-export async function cleanupOverdueUnrenewedChargeChats(): Promise<{ deleted: number; skipped: number }> {
+export async function cleanupRenewedChargeChats(): Promise<{ deleted: number; skipped: number }> {
   const wsStatus = getWhatsAppStatus();
   if (wsStatus.state !== 'connected') return { deleted: 0, skipped: 0 };
 
@@ -1516,8 +1516,8 @@ export async function cleanupOverdueUnrenewedChargeChats(): Promise<{ deleted: n
     const eligibleDate = addCalendarDaysSp(lastChargeAt, 3);
     if (todaySp < eligibleDate) continue;
 
-    // Verificação obrigatória: nunca excluir se todos os apps já foram renovados
-    if (hasAllAppsRenewed(client, nowMs)) continue;
+    // Não apagar se ainda houver apps pendentes de renovação ou em período de tolerância
+    if (hasPendingRenewalOrTolerance(client, nowMs)) continue;
 
     // Revalida no Supabase antes de apagar para garantir estado atualizado
     const { data: fresh } = await supabase
@@ -1529,7 +1529,7 @@ export async function cleanupOverdueUnrenewedChargeChats(): Promise<{ deleted: n
     if (!fresh || fresh.deleted) continue;
     const freshGp = ((fresh as any).game_progress || {}) as Record<string, any>;
     if (freshGp._charge_chat_deleted_at) continue;
-    if (hasAllAppsRenewed(fresh as any)) continue;
+    if (hasPendingRenewalOrTolerance(fresh as any)) continue;
 
     const delRes = await deleteWhatsAppChat(client.phone_number);
     if (delRes.success) {
@@ -1545,11 +1545,11 @@ export async function cleanupOverdueUnrenewedChargeChats(): Promise<{ deleted: n
         phoneNumber: client.phone_number,
         clientName: client.client_name || client.phone_number,
         service: freshGp._charge_whatsapp_last_service || 'Cobrança',
-        stage: 'Cobrança - Conversa Apagada (3d sem renovar)',
+        stage: 'Cobrança - Conversa Apagada (3d após renovação)',
         status: 'success'
       });
       saveLogsToFile();
-      console.log(`[Scheduler] 🗑️ Conversa de cobrança apagada (3d sem renovar): ${client.client_name || client.phone_number}`);
+      console.log(`[Scheduler] 🗑️ Conversa de cobrança apagada (3d após renovação): ${client.client_name || client.phone_number}`);
     } else if (delRes.skippedProtectedLabel) {
       skipped++;
       recentLogs.unshift({
@@ -1596,7 +1596,7 @@ export async function cleanupPaidChargeLabels(): Promise<number> {
     const subs = normalizeSubscriptions(client.subscriptions);
 
     if (hasCobranca || hasCobrancas) {
-      if (hasAllAppsRenewed(client, nowMs)) {
+      if (!hasPendingRenewalOrTolerance(client, nowMs)) {
         if (hasCobranca) await removeChatLabelByName(client.phone_number, 'Cobrança');
         if (hasCobrancas) await removeChatLabelByName(client.phone_number, 'Cobranças');
         removedCount += 1;
@@ -1680,7 +1680,7 @@ export async function runDailyChargeCycle(manualTrigger: boolean = false): Promi
 
   try {
     await cleanupPaidChargeLabels();
-    await cleanupOverdueUnrenewedChargeChats();
+    await cleanupRenewedChargeChats();
     const queue = await getChargeQueue();
     const pendingItems = queue.filter((item) => {
       if (item.alreadySentToday) return false;
