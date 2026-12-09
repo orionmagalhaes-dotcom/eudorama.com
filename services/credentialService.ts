@@ -1,295 +1,72 @@
 import { AppCredential, User, ClientDBRow } from '../types';
 import { supabase } from './clientService';
 import { getAccountCycleDays } from './financeConfig';
+import {
+    CREDENTIAL_EXIT_HISTORY_KEY,
+    type CredentialExitRecord,
+    type CredentialOccupancyStats,
+    type DistributionClientRow,
+    type RebalanceCredentialResult,
+    safeDateMs,
+    getCredentialVersionKey,
+    fetchCredentialExitHistoryWithClient,
+    saveCredentialExitHistoryWithClient,
+    normalizeSubscriptions,
+    getCanonicalServiceKey,
+    matchesServiceName,
+    getAssignedCredentialId,
+    normalizePhoneKey,
+    getToleranceEndDate,
+    isToleranceActive,
+    calculateExpiry,
+    getDaysRemaining,
+    isSubscriptionActiveNow,
+    getServiceCredentials,
+    getClientServiceExpiryMs,
+    buildServiceCredentialOccupancy,
+    pickLeastActiveCredential,
+    rebalanceOverloadedCredentialsWithClient
+} from './credentialRebalance';
+
+export {
+    CREDENTIAL_EXIT_HISTORY_KEY,
+    type CredentialExitRecord,
+    type CredentialOccupancyStats,
+    type DistributionClientRow,
+    type RebalanceCredentialResult,
+    safeDateMs,
+    getCredentialVersionKey,
+    normalizeSubscriptions,
+    getCanonicalServiceKey,
+    matchesServiceName,
+    getAssignedCredentialId,
+    normalizePhoneKey,
+    getToleranceEndDate,
+    isToleranceActive,
+    calculateExpiry,
+    getDaysRemaining,
+    isSubscriptionActiveNow,
+    getServiceCredentials,
+    buildServiceCredentialOccupancy
+};
 
 // Credential cache
 let credentialsCache: { data: AppCredential[]; timestamp: number } | null = null;
 const CREDENTIALS_CACHE_TTL = 2 * 60 * 1000; // 2 minutes
 
 // Distribution clients cache (minimal columns only)
-type DistributionClientRow = Pick<ClientDBRow, 'id' | 'phone_number' | 'subscriptions' | 'duration_months' | 'deleted' | 'manual_credentials'>;
 let distributionClientsCache: { data: DistributionClientRow[]; timestamp: number } | null = null;
 const DISTRIBUTION_CLIENTS_CACHE_TTL = 30 * 1000; // 30 seconds
+let lastCredentialRebalanceResult: RebalanceCredentialResult | null = null;
 
-export const CREDENTIAL_EXIT_HISTORY_KEY = 'credential_exit_history_v2';
-
-export interface CredentialExitRecord {
-    eventKey: string;
-    clientId: string;
-    name: string;
-    phoneNumber: string;
-    serviceLower: string;
-    serviceName: string;
-    reason: string;
-    leftAt: string;
-    expiredAt?: string;
-}
-
-export const safeDateMs = (dateStr?: string | null): number => {
-    const ms = new Date(dateStr || '').getTime();
-    return Number.isNaN(ms) ? 0 : ms;
-};
-
-export const getCredentialVersionKey = (credential: Pick<AppCredential, 'id' | 'publishedAt'>): string => {
-    return `${credential.id}::${safeDateMs(credential.publishedAt)}`;
-};
+export const getLastCredentialRebalanceResult = (): RebalanceCredentialResult | null => lastCredentialRebalanceResult;
 
 export const fetchCredentialExitHistory = async (): Promise<Record<string, CredentialExitRecord[]>> => {
-    try {
-        const { data } = await supabase
-            .from('history_settings')
-            .select('value')
-            .eq('key', CREDENTIAL_EXIT_HISTORY_KEY)
-            .maybeSingle();
-        if (!data?.value) return {};
-        const parsed = JSON.parse(data.value);
-        return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch {
-        return {};
-    }
+    return fetchCredentialExitHistoryWithClient(supabase);
 };
 
 export const saveCredentialExitHistory = async (history: Record<string, CredentialExitRecord[]>): Promise<void> => {
-    try {
-        await supabase
-            .from('history_settings')
-            .upsert({ key: CREDENTIAL_EXIT_HISTORY_KEY, value: JSON.stringify(history) }, { onConflict: 'key' });
-    } catch (err) {
-        console.error('Erro ao salvar historico de saidas de credenciais:', err);
-    }
-};
-
-export const normalizeSubscriptions = (subs: any, defaultDuration: number = 1): string[] => {
-    let list: any[] = [];
-
-    if (Array.isArray(subs)) {
-        list = subs;
-    } else if (typeof subs === 'string') {
-        const cleaned = String(subs).replace(/^\{|\}$/g, '');
-        if (!cleaned) list = [];
-        else if (cleaned.includes(';')) list = cleaned.split(';');
-        else if (cleaned.includes(',')) list = cleaned.split(',');
-        else if (cleaned.includes('+')) list = cleaned.split('+');
-        else list = [cleaned];
-    }
-
-    const result = (list || []).map((s: any) => {
-        const str = String(s || '').trim().replace(/^"|"$/g, '');
-        if (!str) return '';
-        const parts = str.split('|');
-        const name = parts[0] || 'Desconhecido';
-        const date = parts[1] || '1970-01-01T00:00:00.000Z';
-        const status = parts[2] || '0';
-        const duration = (parts[3] && parts[3].trim() !== '') ? parts[3] : String(defaultDuration || 1);
-        const tolerance = parts[4] || '';
-        const originalPaymentDate = parts[5] || date;
-        return `${name}|${date}|${status}|${duration}|${tolerance}|${originalPaymentDate}`;
-    });
-
-    return result.filter((s: string) => s.length > 0 && s.toLowerCase() !== 'null' && s !== '""' && !s.startsWith('|'));
-};
-
-export const getCanonicalServiceKey = (service: string): string => {
-    const clean = String(service || '').split('|')[0].trim().toLowerCase();
-    if (clean.includes('viki')) return 'viki';
-    if (clean.includes('kocowa')) return 'kocowa';
-    if (clean.includes('iqiyi')) return 'iqiyi';
-    if (clean.includes('wetv')) return 'wetv';
-    if (clean.includes('dramabox')) return 'dramabox';
-    if (clean.includes('youku')) return 'youku';
-    return clean;
-};
-
-export const matchesServiceName = (credentialService: string, serviceLower: string) => {
-    const dbService = String(credentialService || '').toLowerCase().trim();
-    const subService = String(serviceLower || '').toLowerCase().trim();
-    if (!dbService || !subService) return false;
-    return dbService.includes(subService) || subService.includes(dbService) || getCanonicalServiceKey(dbService) === getCanonicalServiceKey(subService);
-};
-
-export const getAssignedCredentialId = (manualCreds?: Record<string, string> | null, serviceName?: string): string | null => {
-    if (!manualCreds || typeof manualCreds !== 'object' || !serviceName) return null;
-    const clean = serviceName.split('|')[0].trim();
-    const canonical = getCanonicalServiceKey(clean);
-
-    if (manualCreds[clean]) return manualCreds[clean];
-    if (manualCreds[canonical]) return manualCreds[canonical];
-
-    for (const [key, credId] of Object.entries(manualCreds)) {
-        if (!credId) continue;
-        if (key.toLowerCase() === clean.toLowerCase() || getCanonicalServiceKey(key) === canonical) {
-            return credId;
-        }
-    }
-    return null;
-};
-
-export const normalizePhoneKey = (value: string | undefined | null) => {
-    const raw = String(value || '').trim();
-    const digits = raw.replace(/\D/g, '');
-    return digits || raw;
-};
-
-export const getToleranceEndDate = (raw?: string | null) => {
-    if (!raw) return null;
-    const toleranceDate = new Date(raw);
-    if (Number.isNaN(toleranceDate.getTime())) return null;
-    toleranceDate.setHours(23, 59, 59, 999);
-    return toleranceDate;
-};
-
-export const isToleranceActive = (raw?: string | null, nowRef?: Date) => {
-    const toleranceDate = getToleranceEndDate(raw);
-    if (!toleranceDate) return false;
-    const now = nowRef ? new Date(nowRef) : new Date();
-    return toleranceDate.getTime() >= now.getTime();
-};
-
-export const calculateExpiry = (dateStr: string, months: number) => {
-    const date = new Date(dateStr);
-    if (Number.isNaN(date.getTime())) return new Date();
-    date.setDate(date.getDate() + ((months || 1) * 30));
-    return date;
-};
-
-export const getDaysRemaining = (expiryDate: Date) => {
-    const now = new Date();
-    const expiry = new Date(expiryDate);
-    expiry.setHours(0, 0, 0, 0);
-    now.setHours(0, 0, 0, 0);
-    return Math.ceil((expiry.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-};
-
-export const isSubscriptionActiveNow = (startDate: string, duration: number, toleranceRaw?: string | null, nowRef?: Date) => {
-    const expiryDate = calculateExpiry(startDate, duration);
-    const daysLeft = getDaysRemaining(expiryDate);
-    if (daysLeft >= 0) return true;
-    return isToleranceActive(toleranceRaw, nowRef);
-};
-
-export const getServiceCredentials = (credentialsList: AppCredential[], serviceLower: string) => {
-    return credentialsList
-        .filter(c => {
-            if (!c.isVisible) return false;
-            if ((c.email || '').toLowerCase().includes('demo')) return false;
-            return matchesServiceName(c.service, serviceLower);
-        })
-        .sort((a, b) => new Date(a.publishedAt).getTime() - new Date(b.publishedAt).getTime());
-};
-
-const getClientServiceExpiryMs = (client: Pick<DistributionClientRow, 'subscriptions' | 'duration_months'>, serviceLower: string): { hasService: boolean; isActive: boolean; expiryMs: number } => {
-    const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-    let fallback: { hasService: boolean; isActive: boolean; expiryMs: number } = { hasService: false, isActive: false, expiryMs: 0 };
-
-    for (const sub of subs) {
-        const parts = sub.split('|');
-        const subService = (parts[0] || '').trim().toLowerCase();
-        if (!subService || !matchesServiceName(subService, serviceLower)) continue;
-        const startDate = parts[1] || '1970-01-01T00:00:00.000Z';
-        const duration = parseInt(parts[3] || String(client.duration_months || 1));
-        const toleranceUntil = parts[4] || '';
-        const expiryMs = calculateExpiry(startDate, duration).getTime();
-        const isActive = isSubscriptionActiveNow(startDate, duration, toleranceUntil);
-        if (isActive) {
-            return { hasService: true, isActive: true, expiryMs };
-        }
-        if (!fallback.hasService || expiryMs > fallback.expiryMs) {
-            fallback = { hasService: true, isActive: false, expiryMs };
-        }
-    }
-
-    return fallback;
-};
-
-export interface CredentialOccupancyStats {
-    activeCount: number;
-    formerCount: number;
-}
-
-/**
- * Counts per credential:
- * - activeCount: active linked clients
- * - formerCount: inactive/expired linked clients (expired after last password change) + exited clients in history for current password
- */
-export const buildServiceCredentialOccupancy = (
-    serviceCreds: AppCredential[],
-    clients: DistributionClientRow[],
-    cleanServiceName: string,
-    exitHistory: Record<string, CredentialExitRecord[]>
-): Map<string, CredentialOccupancyStats> => {
-    const activeByCred = new Map<string, Set<string>>();
-    const formerByCred = new Map<string, Set<string>>();
-    const credById = new Map<string, AppCredential>();
-
-    serviceCreds.forEach(c => {
-        activeByCred.set(c.id, new Set<string>());
-        formerByCred.set(c.id, new Set<string>());
-        credById.set(c.id, c);
-
-        const versionKey = getCredentialVersionKey(c);
-        const exits = Array.isArray(exitHistory[versionKey]) ? exitHistory[versionKey] : [];
-        exits.forEach(ex => {
-            const occupantKey = ex.clientId || normalizePhoneKey(ex.phoneNumber) || ex.eventKey;
-            if (occupantKey) formerByCred.get(c.id)?.add(occupantKey);
-        });
-    });
-
-    clients.forEach(client => {
-        if (client.deleted) return;
-        const credId = getAssignedCredentialId(client.manual_credentials, cleanServiceName);
-        if (!credId) return;
-        const cred = credById.get(credId);
-        if (!cred) return;
-
-        const subInfo = getClientServiceExpiryMs(client, cleanServiceName);
-        if (!subInfo.hasService) return;
-
-        const clientKey = client.id || normalizePhoneKey(client.phone_number);
-        if (subInfo.isActive) {
-            activeByCred.get(cred.id)?.add(clientKey);
-            formerByCred.get(cred.id)?.delete(clientKey);
-            return;
-        }
-
-        const credPublishedMs = safeDateMs(cred.publishedAt);
-        // If expired after the credential's current password was set, they still know the current password
-        if (subInfo.expiryMs >= credPublishedMs) {
-            formerByCred.get(cred.id)?.add(clientKey);
-        }
-    });
-
-    const statsMap = new Map<string, CredentialOccupancyStats>();
-    serviceCreds.forEach(c => {
-        statsMap.set(c.id, {
-            activeCount: activeByCred.get(c.id)?.size || 0,
-            formerCount: formerByCred.get(c.id)?.size || 0
-        });
-    });
-    return statsMap;
-};
-
-const pickLeastActiveCredential = (
-    serviceCreds: AppCredential[],
-    statsMap: Map<string, CredentialOccupancyStats>
-): AppCredential => {
-    let minActive = Infinity;
-    let minFormer = Infinity;
-
-    serviceCreds.forEach(c => {
-        const stats = statsMap.get(c.id) || { activeCount: 0, formerCount: 0 };
-        if (stats.activeCount < minActive) {
-            minActive = stats.activeCount;
-            minFormer = stats.formerCount;
-        } else if (stats.activeCount === minActive && stats.formerCount < minFormer) {
-            minFormer = stats.formerCount;
-        }
-    });
-
-    const candidates = serviceCreds.filter(c => {
-        const stats = statsMap.get(c.id) || { activeCount: 0, formerCount: 0 };
-        return stats.activeCount === minActive && stats.formerCount === minFormer;
-    });
-    return candidates[Math.floor(Math.random() * candidates.length)];
+    return saveCredentialExitHistoryWithClient(supabase, history);
 };
 
 /**
@@ -408,7 +185,31 @@ export const fetchCredentials = async (retries = 3): Promise<AppCredential[]> =>
 };
 
 export const saveCredential = async (cred: AppCredential): Promise<string | null> => {
+    lastCredentialRebalanceResult = null;
     try {
+        const isExistingId = Boolean(cred.id && cred.id.trim() !== '');
+        let wasVisibleBefore = false;
+        let existedBefore = isExistingId;
+
+        if (isExistingId) {
+            const { data: prevById } = await supabase
+                .from('credentials')
+                .select('is_visible')
+                .eq('id', cred.id.trim())
+                .maybeSingle();
+            wasVisibleBefore = Boolean(prevById?.is_visible);
+        } else if (cred.email) {
+            const { data: prevByEmail } = await supabase
+                .from('credentials')
+                .select('id,is_visible')
+                .ilike('email', cred.email.trim())
+                .maybeSingle();
+            if (prevByEmail?.id) {
+                existedBefore = true;
+                wasVisibleBefore = Boolean(prevByEmail.is_visible);
+            }
+        }
+
         const payload: any = {
             service: cred.service,
             email: cred.email,
@@ -417,7 +218,7 @@ export const saveCredential = async (cred: AppCredential): Promise<string | null
             is_visible: cred.isVisible
         };
 
-        if (cred.id && cred.id.trim() !== '') payload.id = cred.id;
+        if (isExistingId) payload.id = cred.id;
 
         const { data, error } = await supabase
             .from('credentials')
@@ -431,6 +232,20 @@ export const saveCredential = async (cred: AppCredential): Promise<string | null
         }
 
         credentialsCache = null;
+
+        const isNewOrNewlyVisible = (!existedBefore || !wasVisibleBefore) && Boolean(cred.isVisible);
+        const isNonDemo = !String(cred.email || '').toLowerCase().includes('demo');
+        if (isNewOrNewlyVisible && isNonDemo && data?.id) {
+            try {
+                lastCredentialRebalanceResult = await rebalanceOverloadedCredentialsWithClient(supabase, cred.service, {
+                    preferredCredId: String(data.id)
+                });
+                distributionClientsCache = null;
+            } catch (rebalanceErr: any) {
+                console.warn('Falha ao remanejar clientes automaticamente apos nova conta:', rebalanceErr?.message || rebalanceErr);
+            }
+        }
+
         return data.id;
     } catch (e: any) {
         console.error('Excecao ao salvar credencial:', e.message);
