@@ -29,7 +29,12 @@ import {
 } from '../services/financeConfig.ts';
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
-import { callGeminiWithFallback } from './geminiClient.ts';
+import {
+  callGeminiWithFallback,
+  callGeminiWithTools,
+  type GeminiContentMessage,
+  type GeminiFunctionDeclaration
+} from './geminiClient.ts';
 import {
   getAdminSpeakerName,
   IOHANNA_NOTIFY_PHONE,
@@ -186,63 +191,6 @@ function formatLearningsBlock(): string {
   const items = loadAdminLearnings();
   if (items.length === 0) return 'Nenhum ensinamento extra salvo ainda.';
   return items.map((item, i) => `${i + 1}. ${item.text}`).join('\n');
-}
-
-async function executeLearnNote(
-  event: IncomingWhatsAppMessageEvent,
-  mode: 'add' | 'list' | 'remove',
-  text: string | null,
-  rawUserText: string
-) {
-  const items = loadAdminLearnings();
-
-  if (mode === 'list') {
-    if (items.length === 0) {
-      await replySelf(event, 'Ainda não há regras extras salvas por você aqui. Pode me ensinar qualquer regra dizendo, por exemplo: _"aprenda que..."_ ou _"lembre que..."_!');
-      return;
-    }
-    const list = items.map((it, idx) => `*${idx + 1}.* ${it.text}`).join('\n');
-    await replySelf(event, `🧠 *O que você já me ensinou (${items.length}):*\n\n${list}`);
-    return;
-  }
-
-  if (mode === 'remove') {
-    const query = String(text || rawUserText).toLowerCase().trim();
-    const numMatch = query.match(/\b(\d{1,2})\b/);
-    let next = items;
-    if (numMatch) {
-      const idx = parseInt(numMatch[1], 10) - 1;
-      if (idx >= 0 && idx < items.length) {
-        next = items.filter((_, i) => i !== idx);
-      }
-    } else {
-      next = items.filter((it) => !it.text.toLowerCase().includes(query));
-    }
-    if (next.length === items.length) {
-      await replySelf(event, 'Não encontrei qual ensinamento apagar. Diga *"liste o que você aprendeu"* para ver os números.');
-      return;
-    }
-    saveAdminLearnings(next);
-    await replySelf(event, `🗑️ Pronto! Removi da minha memória. Agora tenho *${next.length}* ensinamento(s) salvo(s).`);
-    return;
-  }
-
-  const ruleText = String(text || rawUserText).trim();
-  if (!ruleText) {
-    await replySelf(event, 'O que você quer que eu aprenda? Pode me dizer a regra completa.');
-    return;
-  }
-
-  items.push({
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    text: ruleText,
-    createdAt: new Date().toISOString()
-  });
-  saveAdminLearnings(items);
-  await replySelf(
-    event,
-    `🧠 *Aprendido e salvo permanentemente!*\n\n_"${ruleText}"_\n\nVou considerar essa informação em todas as próximas conversas e análises.`
-  );
 }
 
 const CANONICAL_TO_NAME: Record<string, string> = {
@@ -754,15 +702,116 @@ export async function runCredentialExpiryAlertCheck(force = false): Promise<numb
   }
 }
 
-async function callGeminiAdminJson(prompt: string, maxOutputTokens = 700): Promise<any | null> {
-  const res = await callGeminiWithFallback({
-    feature: 'privado_credenciais',
-    parts: [{ text: prompt }],
-    temperature: 0.15,
-    maxOutputTokens,
-    jsonMode: true
+async function replySelfChunked(event: IncomingWhatsAppMessageEvent, fullText: string) {
+  const MAX_LEN = 3800;
+  const clean = fullText.trim();
+  if (clean.length <= MAX_LEN) {
+    await replySelf(event, clean);
+    return;
+  }
+  const blocks = clean.split('\n\n');
+  let buffer = '';
+  for (const b of blocks) {
+    if (!buffer) {
+      buffer = b;
+    } else if (buffer.length + 2 + b.length <= MAX_LEN) {
+      buffer += '\n\n' + b;
+    } else {
+      await replySelf(event, buffer);
+      buffer = b;
+    }
+  }
+  if (buffer) await replySelf(event, buffer);
+}
+
+function filterMonthlySubs(subs: string[], defaultDuration: number): string[] {
+  return subs.filter((s) => (parseInt(s.split('|')[3] || String(defaultDuration || 1)) || 1) === 1);
+}
+
+function parseAdminTargetDate(rawDate: string | null | undefined, rawText: string): Date | null {
+  const candidates = [String(rawDate || '').trim(), String(rawText || '').trim()].filter(Boolean);
+  for (const src of candidates) {
+    const isoMatch = src.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
+    if (isoMatch) {
+      const d = new Date(`${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}T12:00:00-03:00`);
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+    const slashMatch = src.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(20\d{2}|\d{2}))?\b/);
+    if (slashMatch) {
+      const day = parseInt(slashMatch[1], 10);
+      const month = parseInt(slashMatch[2], 10);
+      let year = new Date().getFullYear();
+      if (slashMatch[3]) {
+        year = slashMatch[3].length === 2 ? 2000 + parseInt(slashMatch[3], 10) : parseInt(slashMatch[3], 10);
+      }
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
+        if (!Number.isNaN(d.getTime())) return d;
+      }
+    }
+    const dashWithYear = src.match(/\b(\d{1,2})-(\d{1,2})-(20\d{2})\b/);
+    if (dashWithYear) {
+      const day = parseInt(dashWithYear[1], 10);
+      const month = parseInt(dashWithYear[2], 10);
+      const year = parseInt(dashWithYear[3], 10);
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
+        if (!Number.isNaN(d.getTime())) return d;
+      }
+    }
+    const dayOnlyMatch = src.match(/\b(?:pro|para\s+o|no)\s+dia\s+(\d{1,2})\b(?!\s*[\/\-]\s*\d)/i);
+    if (dayOnlyMatch) {
+      const day = parseInt(dayOnlyMatch[1], 10);
+      const nowSp = new Date(Date.now() - 3 * 3600_000);
+      const year = nowSp.getUTCFullYear();
+      const month = nowSp.getUTCMonth() + 1;
+      if (day >= 1 && day <= 31) {
+        const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
+        if (!Number.isNaN(d.getTime())) return d;
+      }
+    }
+  }
+  return null;
+}
+
+function parseDaysDeltaFromText(explicitDelta: number | null | undefined, rawText: string): number | null {
+  if (typeof explicitDelta === 'number' && !Number.isNaN(explicitDelta) && explicitDelta !== 0) {
+    return Math.trunc(explicitDelta);
+  }
+  const m = String(rawText || '').match(/([+-]?\d{1,4})\s*dias?\b/i);
+  if (!m) return null;
+  let val = parseInt(m[1], 10);
+  if (!val || Number.isNaN(val)) return null;
+  if (val > 0 && /\b(remov|tir|subtra|diminu|reduz|menos|descont)\w*/i.test(rawText) && !rawText.includes('+')) {
+    val = -val;
+  }
+  return val;
+}
+
+async function cleanupChargeLabelsIfUpToDate(phoneNumber: string | null | undefined, subs: string[], defaultDuration: number) {
+  if (!phoneNumber) return;
+  const hasUnpaidDueOrSoon = subs.some((s) => {
+    const p = s.split('|');
+    const dur = parseInt(p[3] || String(defaultDuration || 1)) || 1;
+    const tol = p[4] || '';
+    if (tol) {
+      const tolDate = new Date(tol);
+      if (!Number.isNaN(tolDate.getTime())) {
+        tolDate.setHours(23, 59, 59, 999);
+        if (tolDate.getTime() >= Date.now()) return false;
+      }
+    }
+    return getDaysRemaining(calculateExpiry(p[1] || '', dur)) <= 5;
   });
-  return res.ok ? res.json ?? null : null;
+
+  if (!hasUnpaidDueOrSoon) {
+    if (hasChatOrMessageLabel(phoneNumber, 'Cobrança')) {
+      await removeChatLabelByName(phoneNumber, 'Cobrança');
+    }
+    if (hasChatOrMessageLabel(phoneNumber, 'Cobranças')) {
+      await removeChatLabelByName(phoneNumber, 'Cobranças');
+    }
+  }
 }
 
 async function searchClients(params: { clientName?: string | null; phoneSuffix?: string | null }): Promise<any[]> {
@@ -836,1808 +885,6 @@ async function findClientByExactPhoneDigits(phoneDigits: string): Promise<any | 
       return getPhoneDigitsVariants(rowDigits).some((v) => variants.has(v));
     }) || null
   );
-}
-
-async function executeCreateClient(
-  event: IncomingWhatsAppMessageEvent,
-  params: {
-    clientName: string | null;
-    phoneNumber: string | null;
-    phoneSuffix: string | null;
-    apps: string[];
-    durationMonths: number;
-  }
-) {
-  const rawPhone = String(params.phoneNumber || params.phoneSuffix || '').replace(/\D/g, '');
-  if (rawPhone.length < 8) {
-    const label = params.clientName ? ` de *${params.clientName}*` : '';
-    await replySelf(
-      event,
-      `Para criar o perfil${label}, me informe o *número de WhatsApp* com DDD (ex: 88999998888).`
-    );
-    return;
-  }
-
-  const existing = await findClientByExactPhoneDigits(rawPhone);
-  if (existing) {
-    if (params.apps.length > 0) {
-      await executeAddOrRenewApps(event, existing, params.apps, params.durationMonths, 'add');
-      return;
-    }
-    await replySelf(
-      event,
-      `Já existe um perfil cadastrado com esse número:\n• *${existing.client_name || 'Sem nome'}* (${existing.phone_number})${existing.deleted ? ' [Lixeira]' : ''}\n\nSe quiser adicionar ou renovar algum aplicativo, é só me dizer qual.`
-    );
-    return;
-  }
-
-  const formattedPhone = formatBrazilianPhone(rawPhone);
-  const displayName = formatClientDisplayName(params.clientName || '');
-  const months = Math.max(1, Number(params.durationMonths || 1));
-
-  const { data: created, error } = await supabase
-    .from('clients')
-    .insert({
-      client_name: displayName,
-      phone_number: formattedPhone,
-      subscriptions: [],
-      duration_months: months,
-      deleted: false,
-      manual_credentials: {},
-      game_progress: {}
-    })
-    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials,game_progress')
-    .single();
-
-  if (error || !created) {
-    await replySelf(event, `❌ Erro ao criar perfil no Supabase: ${error?.message || 'falha desconhecida'}`);
-    return;
-  }
-
-  console.log(`[Admin Self IA] 🆕 Novo perfil criado: ${created.client_name} (${created.phone_number})`);
-
-  if (params.apps.length > 0) {
-    await executeAddOrRenewApps(event, created, params.apps, months, 'add');
-    return;
-  }
-
-  await replySelf(
-    event,
-    `🆕 *Perfil criado com sucesso!*\n\n• Nome: *${created.client_name}*\n• WhatsApp: *${created.phone_number}*\n\nSe quiser adicionar algum aplicativo, é só pedir.`
-  );
-}
-
-async function replySelfChunked(event: IncomingWhatsAppMessageEvent, fullText: string) {
-  const MAX_LEN = 3800;
-  const clean = fullText.trim();
-  if (clean.length <= MAX_LEN) {
-    await replySelf(event, clean);
-    return;
-  }
-  const blocks = clean.split('\n\n');
-  let buffer = '';
-  for (const b of blocks) {
-    if (!buffer) {
-      buffer = b;
-    } else if (buffer.length + 2 + b.length <= MAX_LEN) {
-      buffer += '\n\n' + b;
-    } else {
-      await replySelf(event, buffer);
-      buffer = b;
-    }
-  }
-  if (buffer) await replySelf(event, buffer);
-}
-
-async function executeReadSingleChatContext(
-  event: IncomingWhatsAppMessageEvent,
-  params: { clientName: string | null; phoneNumber: string | null; phoneSuffix: string | null; userQuestion: string; speakerName: string; onlyMonthly: boolean }
-) {
-  let targetPhone = String(params.phoneNumber || '').replace(/\D/g, '');
-  let client: any = null;
-
-  if (targetPhone.length >= 8) {
-    client = await findClientByExactPhoneDigits(targetPhone);
-  } else if (params.clientName || params.phoneSuffix) {
-    const matches = await searchClients({ clientName: params.clientName, phoneSuffix: params.phoneSuffix });
-    if (matches.length === 1) {
-      client = matches[0];
-      targetPhone = String(client.phone_number || '').replace(/\D/g, '');
-    } else if (matches.length > 1) {
-      client = await resolveSingleClientOrAsk(event, params.clientName, params.phoneSuffix);
-      if (!client) return;
-      targetPhone = String(client.phone_number || '').replace(/\D/g, '');
-    } else if (params.phoneSuffix) {
-      const leads = await getLeadsNotPurchasedList().catch(() => []);
-      const sfx = String(params.phoneSuffix).replace(/\D/g, '');
-      const leadMatch = leads.find((l) => l.phoneNumber.endsWith(sfx));
-      if (leadMatch) targetPhone = leadMatch.phoneNumber;
-    }
-  }
-
-  if (targetPhone.length < 8) {
-    await replySelf(event, 'De qual contato você quer que eu leia a conversa? Me informe o *nome*, o *número completo* ou os *últimos 4 dígitos*.');
-    return;
-  }
-
-  if (params.onlyMonthly && client) {
-    const rawSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-    const monthlySubs = filterMonthlySubs(rawSubs, client.duration_months || 1);
-    if (rawSubs.length > 0 && monthlySubs.length === 0) {
-      await replySelf(event, 'Oi, Iohanna! 😊 Eu não tenho permissão para compartilhar informações sobre contas não mensais/anuais.');
-      return;
-    }
-  }
-
-  const normalizedPhone = targetPhone.startsWith('55') ? targetPhone : `55${targetPhone}`;
-  const jid = `${normalizedPhone}@s.whatsapp.net`;
-  let transcript = getChatTranscript(jid);
-  const gp = (client?.game_progress || {}) as Record<string, any>;
-  if (transcript.length < 3) {
-    if (transcript.length > 0) {
-      const oldest = transcript[0];
-      await requestOnDemandChatHistory({
-        jid: oldest.remoteJid || jid,
-        anchorMsgId: oldest.id,
-        anchorFromMe: oldest.fromMe,
-        anchorTimestampMs: oldest.timestampMs,
-        count: 25,
-        waitMs: 2500
-      });
-    } else if (gp._client_promo_last_msg_id && gp._client_promo_last_msg_ts) {
-      await requestOnDemandChatHistory({
-        jid: gp._client_promo_last_jid || jid,
-        anchorMsgId: String(gp._client_promo_last_msg_id),
-        anchorFromMe: true,
-        anchorTimestampMs: Number(gp._client_promo_last_msg_ts) * 1000,
-        count: 25,
-        waitMs: 2500
-      });
-    } else if (gp._reactivation_last_msg_id && gp._reactivation_last_msg_ts) {
-      await requestOnDemandChatHistory({
-        jid: gp._reactivation_last_jid || jid,
-        anchorMsgId: String(gp._reactivation_last_msg_id),
-        anchorFromMe: true,
-        anchorTimestampMs: Number(gp._reactivation_last_msg_ts) * 1000,
-        count: 25,
-        waitMs: 2500
-      });
-    }
-    transcript = getChatTranscript(jid);
-  }
-
-  const labels = getChatLabelsForContact(jid);
-  const transcriptLines = transcript.length
-    ? transcript
-        .slice(-25)
-        .map((m) => `[${new Date(m.timestampMs - 3 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ')}] ${m.fromMe ? 'EuDorama' : 'Cliente'}: ${[m.mediaLabel, m.text, m.aiSummary ? `[${m.aiSummary}]` : ''].filter(Boolean).join(' ')}`)
-        .join('\n')
-    : '(Nenhuma mensagem sincronizada do aparelho para este chat até o momento)';
-
-  const prompt = `Você é o assistente administrativo da EuDorama falando com *${params.speakerName}*.
-Pedido do admin: "${params.userQuestion}"
-
-Dados do contato:
-- Nome: ${client?.client_name || 'Não cadastrado em clients'}
-- Telefone: ${formatBrazilianPhone(normalizedPhone)}
-- Etiquetas no WhatsApp: ${labels.join(', ') || 'nenhuma'}
-- Status no banco: ${!client ? 'Lead/Não cadastrado' : client.deleted ? 'Ex-cliente na lixeira' : `Ativo (${(client.subscriptions || []).length} assinatura(s))`}
-- Conversa no WhatsApp (${transcript.length} mensagens carregadas):
-${transcriptLines}
-
-Faça um resumo claro do que você entendeu dessa conversa e, se fizer sentido, sugira uma mensagem amigável que o admin pode enviar. Responda APENAS JSON válido: {"replyText": "string"}`;
-
-  const res = await callGeminiAdminJson(prompt, 1200);
-  await replySelf(event, res?.replyText || `Encontrei ${transcript.length} mensagem(ns) salvas para ${formatBrazilianPhone(normalizedPhone)} (etiquetas: ${labels.join(', ') || 'nenhuma'}).`);
-}
-
-const pendingClientChoicesBySender = new Map<
-  string,
-  { choices: any[]; expiresAt: number; savedParsed?: any; savedRawText?: string }
->();
-
-async function resolveSingleClientOrAsk(
-  event: IncomingWhatsAppMessageEvent,
-  clientName?: string | null,
-  phoneSuffix?: string | null,
-  phoneNumber?: string | null
-): Promise<any | null> {
-  const historyKey = getHistoryKeyForEvent(event);
-  const fullDigits = String(phoneNumber || '').replace(/\D/g, '');
-  if (fullDigits.length >= 8) {
-    const exact = await findClientByExactPhoneDigits(fullDigits);
-    if (exact) {
-      pendingClientChoicesBySender.delete(historyKey);
-      return exact;
-    }
-  }
-
-  const effectiveSuffix = phoneSuffix || (fullDigits.length >= 4 ? fullDigits.slice(-4) : null);
-  if (!clientName && !effectiveSuffix) {
-    await replySelf(event, 'Qual é a cliente? Me informe o *nome* ou os *últimos 4 dígitos do WhatsApp* dela.');
-    return null;
-  }
-
-  const matches = await searchClients({ clientName, phoneSuffix: effectiveSuffix });
-  if (matches.length === 0) {
-    const ref = [clientName, effectiveSuffix ? `final ${effectiveSuffix}` : ''].filter(Boolean).join(' / ');
-    await replySelf(event, `Não encontrei nenhuma cliente no banco de dados para *${ref}*. Pode conferir o nome ou o final do número?`);
-    return null;
-  }
-
-  if (matches.length > 1) {
-    pendingClientChoicesBySender.set(historyKey, {
-      choices: matches.slice(0, 6),
-      expiresAt: Date.now() + 10 * 60 * 1000
-    });
-    const listText = matches
-      .slice(0, 6)
-      .map((c, idx) => `*${idx + 1}* - ${c.client_name || 'Sem nome'} (${c.phone_number})${c.deleted ? ' [Lixeira]' : ''}`)
-      .join('\n');
-    await replySelf(
-      event,
-      `Encontrei *${matches.length}* clientes parecidas:\n\n${listText}\n\nQual delas você quer? Pode me responder com o número (1, 2...) ou o telefone completo.`
-    );
-    return null;
-  }
-
-  pendingClientChoicesBySender.delete(historyKey);
-  return matches[0];
-}
-
-function parseAdminTargetDate(rawDate: string | null | undefined, rawText: string): Date | null {
-  const candidates = [String(rawDate || '').trim(), String(rawText || '').trim()].filter(Boolean);
-  for (const src of candidates) {
-    const isoMatch = src.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
-    if (isoMatch) {
-      const d = new Date(`${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}T12:00:00-03:00`);
-      if (!Number.isNaN(d.getTime())) return d;
-    }
-    // Prioriza barra DD/MM(/YYYY) para nunca confundir com hífen de telefone
-    const slashMatch = src.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(20\d{2}|\d{2}))?\b/);
-    if (slashMatch) {
-      const day = parseInt(slashMatch[1], 10);
-      const month = parseInt(slashMatch[2], 10);
-      let year = new Date().getFullYear();
-      if (slashMatch[3]) {
-        year = slashMatch[3].length === 2 ? 2000 + parseInt(slashMatch[3], 10) : parseInt(slashMatch[3], 10);
-      }
-      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-        const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
-        if (!Number.isNaN(d.getTime())) return d;
-      }
-    }
-    // Aceita hífen DD-MM-YYYY apenas quando houver ano explícito de 4 dígitos
-    const dashWithYear = src.match(/\b(\d{1,2})-(\d{1,2})-(20\d{2})\b/);
-    if (dashWithYear) {
-      const day = parseInt(dashWithYear[1], 10);
-      const month = parseInt(dashWithYear[2], 10);
-      const year = parseInt(dashWithYear[3], 10);
-      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-        const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
-        if (!Number.isNaN(d.getTime())) return d;
-      }
-    }
-    // Suporta "pro dia 20" / "para o dia 15" (usa o mês atual de Brasília)
-    const dayOnlyMatch = src.match(/\b(?:pro|para\s+o|no)\s+dia\s+(\d{1,2})\b(?!\s*[\/\-]\s*\d)/i);
-    if (dayOnlyMatch) {
-      const day = parseInt(dayOnlyMatch[1], 10);
-      const nowSp = new Date(Date.now() - 3 * 3600_000);
-      const year = nowSp.getUTCFullYear();
-      const month = nowSp.getUTCMonth() + 1;
-      if (day >= 1 && day <= 31) {
-        const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
-        if (!Number.isNaN(d.getTime())) return d;
-      }
-    }
-  }
-  return null;
-}
-
-async function executeUndoLastMutation(
-  event: IncomingWhatsAppMessageEvent,
-  params: {
-    clientName: string | null;
-    phoneNumber: string | null;
-    phoneSuffix: string | null;
-    onlyMonthly: boolean;
-  }
-) {
-  const stack = loadUndoSnapshots();
-  if (stack.length === 0) {
-    await replySelf(event, '⚠️ Não encontrei nenhuma alteração recente feita por mim para reverter.');
-    return;
-  }
-
-  const wantedPhone = String(params.phoneNumber || params.phoneSuffix || '').replace(/\D/g, '');
-  const wantedName = String(params.clientName || '').trim().toLowerCase();
-
-  let targetIdx = -1;
-  for (let i = stack.length - 1; i >= 0; i--) {
-    const item = stack[i];
-    const itemDigits = item.phoneNumber.replace(/\D/g, '');
-    if (wantedPhone && itemDigits.endsWith(wantedPhone.slice(-8))) {
-      targetIdx = i;
-      break;
-    }
-    if (wantedName && item.clientName.toLowerCase().includes(wantedName)) {
-      targetIdx = i;
-      break;
-    }
-  }
-  if (targetIdx < 0) targetIdx = stack.length - 1;
-
-  const snap = stack[targetIdx];
-  const prevSubs = normalizeSubscriptions(snap.previousRow.subscriptions || [], snap.previousRow.duration_months || 1);
-  if (params.onlyMonthly && prevSubs.length > 0 && filterMonthlySubs(prevSubs, snap.previousRow.duration_months || 1).length === 0) {
-    await replySelf(event, 'Oi, Iohanna! 😊 Eu não tenho permissão para alterar contas não mensais/anuais.');
-    return;
-  }
-
-  const { error } = await supabase
-    .from('clients')
-    .update({
-      client_name: snap.previousRow.client_name,
-      phone_number: snap.previousRow.phone_number,
-      subscriptions: snap.previousRow.subscriptions,
-      duration_months: snap.previousRow.duration_months,
-      deleted: snap.previousRow.deleted,
-      manual_credentials: snap.previousRow.manual_credentials,
-      game_progress: snap.previousRow.game_progress
-    })
-    .eq('id', snap.clientId);
-
-  if (error) {
-    await replySelf(event, `❌ Erro ao reverter no Supabase: ${error.message}`);
-    return;
-  }
-
-  stack.splice(targetIdx, 1);
-  try {
-    fs.writeFileSync(UNDO_STACK_FILE, JSON.stringify(stack, null, 2), 'utf-8');
-  } catch { }
-
-  const restoredLines = prevSubs.map((s) => {
-    const p = s.split('|');
-    const dur = Math.max(1, parseInt(p[3] || '1') || 1);
-    const exp = calculateExpiry(p[1], dur);
-    return `• *${p[0]}*: vence em *${exp.toLocaleDateString('pt-BR')}*`;
-  });
-
-  await replySelf(
-    event,
-    `↩️ *Alteração revertida no banco de dados!*\nCliente: *${snap.clientName}* (${snap.phoneNumber})\nAção desfeita: _${snap.actionLabel}_\n\nEstado restaurado (${snap.previousRow.deleted ? 'Lixeira' : 'Ativa'}):\n${restoredLines.join('\n') || '• Sem assinaturas ativas'}`
-  );
-}
-
-async function executeUpdateSubscriptionDate(
-  event: IncomingWhatsAppMessageEvent,
-  client: any,
-  params: {
-    apps: string[];
-    dateType: 'expiry' | 'purchase';
-    targetDateStr: string | null;
-    rawText: string;
-  }
-) {
-  const targetDate = parseAdminTargetDate(params.targetDateStr, params.rawText);
-  if (!targetDate) {
-    await replySelf(event, 'Qual é a data desejada? Me informe no formato dia/mês (ex: *20/12* ou *20/12/2026*).');
-    return;
-  }
-
-  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-  if (subs.length === 0) {
-    await replySelf(
-      event,
-      `A cliente *${client.client_name || client.phone_number}* não possui nenhuma assinatura ativa no momento para alterar a data.`
-    );
-    return;
-  }
-
-  const filterKeys = params.apps.length > 0 ? new Set(params.apps.map((a) => getCanonicalServiceKey(a))) : null;
-  const updatedLines: string[] = [];
-  let changed = false;
-
-  for (let i = 0; i < subs.length; i++) {
-    const parts = subs[i].split('|');
-    const canonical = getCanonicalServiceKey(parts[0]);
-    if (filterKeys && !filterKeys.has(canonical)) continue;
-
-    const serviceName = CANONICAL_TO_NAME[canonical] || parts[0];
-    const duration = Math.max(1, parseInt(parts[3] || String(client.duration_months || 1)) || 1);
-
-    const newStart = new Date(targetDate);
-    if (params.dateType === 'expiry') {
-      // Vencimento = startDate + (duration * 30 dias) => startDate = targetExpiry - (duration * 30 dias)
-      newStart.setDate(newStart.getDate() - duration * 30);
-    }
-
-    const newStartIso = newStart.toISOString();
-    const resultingExpiry = calculateExpiry(newStartIso, duration);
-    const days = getDaysRemaining(resultingExpiry);
-
-    // Atualiza parts[5] (paidAt) junto com newStartIso para que ajustes retroativos de data não contem como venda nova hoje
-    subs[i] = `${parts[0]}|${newStartIso}|${parts[2] || '0'}|${duration}|${parts[4] || ''}|${newStartIso}`;
-    changed = true;
-
-    updatedLines.push(
-      `✅ *${serviceName}* (${duration} mês/es):\n   • Nova data de compra/início: *${newStart.toLocaleDateString('pt-BR')}*\n   • Novo vencimento: *${resultingExpiry.toLocaleDateString('pt-BR')}* (${days >= 0 ? `faltam ${days} dia(s)` : `vencido há ${Math.abs(days)} dia(s)`})`
-    );
-  }
-
-  if (!changed) {
-    await replySelf(
-      event,
-      `Não encontrei o aplicativo informado na conta de *${client.client_name || client.phone_number}*. Apps atuais: ${subs.map((s) => s.split('|')[0]).join(', ')}.`
-    );
-    return;
-  }
-
-  recordClientUndoSnapshot(client, `Alteração de data (${targetDate.toLocaleDateString('pt-BR')})`);
-
-  const progress = { ...(client.game_progress || {}) };
-  const hasAnyActive = subs.some((s) => {
-    const p = s.split('|');
-    return isSubscriptionActiveNow(p[1], parseInt(p[3] || String(client.duration_months || 1)) || 1, p[4]);
-  });
-  if (hasAnyActive) {
-    delete progress._manual_deleted;
-    delete progress._deleted_at;
-  }
-
-  const { error } = await supabase
-    .from('clients')
-    .update({
-      subscriptions: subs,
-      deleted: hasAnyActive ? false : client.deleted,
-      game_progress: progress
-    })
-    .eq('id', client.id);
-
-  if (error) {
-    await replySelf(event, `❌ Erro ao atualizar data no Supabase: ${error.message}`);
-    return;
-  }
-
-  await replySelf(
-    event,
-    `📅 *Data atualizada para ${client.client_name || 'Sem nome'}* (${client.phone_number}):\n\n${updatedLines.join('\n\n')}`
-  );
-}
-
-function parseDaysDeltaFromText(explicitDelta: number | null | undefined, rawText: string): number | null {
-  if (typeof explicitDelta === 'number' && !Number.isNaN(explicitDelta) && explicitDelta !== 0) {
-    return Math.trunc(explicitDelta);
-  }
-  const m = String(rawText || '').match(/([+-]?\d{1,4})\s*dias?\b/i);
-  if (!m) return null;
-  let val = parseInt(m[1], 10);
-  if (!val || Number.isNaN(val)) return null;
-  if (val > 0 && /\b(remov|tir|subtra|diminu|reduz|menos|descont)\w*/i.test(rawText) && !rawText.includes('+')) {
-    val = -val;
-  }
-  return val;
-}
-
-async function executeAdjustSubscriptionDays(
-  event: IncomingWhatsAppMessageEvent,
-  client: any,
-  params: {
-    apps: string[];
-    daysDelta: number | null;
-    rawText: string;
-    onlyMonthly: boolean;
-  }
-) {
-  const delta = parseDaysDeltaFromText(params.daysDelta, params.rawText);
-  if (!delta) {
-    await replySelf(
-      event,
-      'Quantos dias você quer adicionar ou remover? (ex: *"adicione 5 dias no Viki"* ou *"remova 3 dias do IQIYI"*)'
-    );
-    return;
-  }
-
-  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-  if (subs.length === 0) {
-    await replySelf(
-      event,
-      `A cliente *${client.client_name || client.phone_number}* não possui assinaturas cadastradas para ajustar dias.`
-    );
-    return;
-  }
-
-  if (params.onlyMonthly) {
-    const monthlySubs = filterMonthlySubs(subs, client.duration_months || 1);
-    if (monthlySubs.length === 0) {
-      await replySelf(
-        event,
-        'Oi, Iohanna! 😊 Eu não tenho permissão para alterar contas não mensais/anuais.'
-      );
-      return;
-    }
-  }
-
-  const filterKeys = params.apps.length > 0 ? new Set(params.apps.map((a) => getCanonicalServiceKey(a))) : null;
-  const updatedLines: string[] = [];
-  let changed = false;
-
-  for (let i = 0; i < subs.length; i++) {
-    const parts = subs[i].split('|');
-    const canonical = getCanonicalServiceKey(parts[0]);
-    if (filterKeys && !filterKeys.has(canonical)) continue;
-    const duration = Math.max(1, parseInt(parts[3] || String(client.duration_months || 1)) || 1);
-    if (params.onlyMonthly && duration > 1) continue;
-
-    const serviceName = CANONICAL_TO_NAME[canonical] || parts[0];
-    const oldStart = new Date(parts[1]);
-    const baseStart = Number.isNaN(oldStart.getTime()) ? new Date() : oldStart;
-    const oldExpiry = calculateExpiry(baseStart.toISOString(), duration);
-
-    const newStart = new Date(baseStart);
-    newStart.setDate(newStart.getDate() + delta);
-    const newStartIso = newStart.toISOString();
-    const newExpiry = calculateExpiry(newStartIso, duration);
-    const daysLeft = getDaysRemaining(newExpiry);
-
-    subs[i] = `${parts[0]}|${newStartIso}|${parts[2] || '0'}|${duration}|${parts[4] || ''}|${parts[5] || newStartIso}`;
-    changed = true;
-
-    const signStr = delta > 0 ? `+${delta}` : `${delta}`;
-    updatedLines.push(
-      `✅ *${serviceName}* (${signStr} dia(s)):\n   • Vencimento anterior: *${oldExpiry.toLocaleDateString('pt-BR')}*\n   • Novo vencimento: *${newExpiry.toLocaleDateString('pt-BR')}* (${daysLeft >= 0 ? `faltam ${daysLeft} dia(s)` : `vencido há ${Math.abs(daysLeft)} dia(s)`})`
-    );
-  }
-
-  if (!changed) {
-    await replySelf(
-      event,
-      `Não encontrei o aplicativo solicitado na conta de *${client.client_name || client.phone_number}*. Apps atuais: ${subs.map((s) => s.split('|')[0]).join(', ')}.`
-    );
-    return;
-  }
-
-  recordClientUndoSnapshot(client, `Ajuste de ${delta > 0 ? `+${delta}` : delta} dia(s)`);
-
-  const progress = { ...(client.game_progress || {}) };
-  const hasAnyActive = subs.some((s) => {
-    const p = s.split('|');
-    return isSubscriptionActiveNow(p[1], parseInt(p[3] || String(client.duration_months || 1)) || 1, p[4]);
-  });
-  if (hasAnyActive) {
-    delete progress._manual_deleted;
-    delete progress._deleted_at;
-  }
-
-  const { error } = await supabase
-    .from('clients')
-    .update({
-      subscriptions: subs,
-      deleted: hasAnyActive ? false : client.deleted,
-      game_progress: progress
-    })
-    .eq('id', client.id);
-
-  if (error) {
-    await replySelf(event, `❌ Erro ao salvar ajuste de dias no Supabase: ${error.message}`);
-    return;
-  }
-
-  const hasUnpaidDueOrSoon = subs.some((s) => {
-    const p = s.split('|');
-    const dur = parseInt(p[3] || String(client.duration_months || 1)) || 1;
-    const tol = p[4] || '';
-    if (tol) {
-      const tolDate = new Date(tol);
-      if (!Number.isNaN(tolDate.getTime())) {
-        tolDate.setHours(23, 59, 59, 999);
-        if (tolDate.getTime() >= Date.now()) return false;
-      }
-    }
-    return getDaysRemaining(calculateExpiry(p[1] || '', dur)) <= 5;
-  });
-
-  if (!hasUnpaidDueOrSoon && client.phone_number) {
-    if (hasChatOrMessageLabel(client.phone_number, 'Cobrança')) {
-      await removeChatLabelByName(client.phone_number, 'Cobrança');
-    }
-    if (hasChatOrMessageLabel(client.phone_number, 'Cobranças')) {
-      await removeChatLabelByName(client.phone_number, 'Cobranças');
-    }
-  }
-
-  await replySelf(
-    event,
-    `⏱️ *Dias ajustados para ${client.client_name || 'Sem nome'}* (${client.phone_number}):\n\n${updatedLines.join('\n\n')}`
-  );
-}
-
-async function executeUpdateClientProfile(
-  event: IncomingWhatsAppMessageEvent,
-  client: any,
-  params: {
-    apps: string[];
-    newClientName: string | null;
-    newPhoneNumber: string | null;
-    toleranceDateStr: string | null;
-    clearTolerance: boolean;
-    newDurationMonths: number | null;
-    observationText: string | null;
-    clearObservation: boolean;
-    restoreFromTrash: boolean;
-    swapCredential: boolean;
-    targetCredentialEmail: string | null;
-    rawText: string;
-    onlyMonthly: boolean;
-  }
-) {
-  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-  if (params.onlyMonthly) {
-    const monthlySubs = filterMonthlySubs(subs, client.duration_months || 1);
-    if ((subs.length > 0 && monthlySubs.length === 0) || (params.newDurationMonths && params.newDurationMonths > 1)) {
-      await replySelf(
-        event,
-        'Oi, Iohanna! 😊 Eu não tenho permissão para alterar contas não mensais/anuais.'
-      );
-      return;
-    }
-  }
-
-  const updatePayload: Record<string, any> = {};
-  const nextProgress: Record<string, any> = { ...(client.game_progress || {}) };
-  const nextManual: Record<string, string> = { ...(client.manual_credentials || {}) };
-  const changes: string[] = [];
-  let subsModified = false;
-  let progressModified = false;
-  let manualModified = false;
-
-  if (params.newClientName && params.newClientName.trim()) {
-    const formattedName = formatClientDisplayName(params.newClientName);
-    updatePayload.client_name = formattedName;
-    changes.push(`👤 *Nome:* ${client.client_name || 'Sem nome'} → *${formattedName}*`);
-  }
-
-  if (params.newPhoneNumber) {
-    const cleanDigits = String(params.newPhoneNumber).replace(/\D/g, '');
-    if (cleanDigits.length >= 10) {
-      const conflict = await findClientByExactPhoneDigits(cleanDigits);
-      if (conflict && conflict.id !== client.id) {
-        await replySelf(
-          event,
-          `⚠️ Já existe outro cadastro usando o número *${conflict.phone_number}* (*${conflict.client_name || 'Sem nome'}*).`
-        );
-        return;
-      }
-      const formattedPhone = formatBrazilianPhone(cleanDigits);
-      updatePayload.phone_number = formattedPhone;
-      changes.push(`📱 *Telefone:* ${client.phone_number} → *${formattedPhone}*`);
-    }
-  }
-
-  if (params.restoreFromTrash) {
-    updatePayload.deleted = false;
-    delete nextProgress._manual_deleted;
-    delete nextProgress._deleted_at;
-    progressModified = true;
-    changes.push(`♻️ *Restaurada da lixeira* para clientes ativas`);
-  }
-
-  if (params.clearObservation) {
-    delete nextProgress._observation;
-    progressModified = true;
-    changes.push(`📝 *Observação removida*`);
-  } else if (params.observationText && params.observationText.trim()) {
-    nextProgress._observation = params.observationText.trim();
-    progressModified = true;
-    changes.push(`📝 *Observação salva:* "${params.observationText.trim()}"`);
-  }
-
-  const filterKeys = params.apps.length > 0 ? new Set(params.apps.map((a) => getCanonicalServiceKey(a))) : null;
-
-  if (params.clearTolerance || params.toleranceDateStr) {
-    const parsedTol = params.clearTolerance ? null : parseAdminTargetDate(params.toleranceDateStr, params.rawText);
-    if (!params.clearTolerance && !parsedTol) {
-      await replySelf(event, 'Qual é a data de tolerância desejada? Informe no formato dia/mês (ex: *15/12*).');
-      return;
-    }
-    const tolIsoDate = parsedTol
-      ? `${parsedTol.getFullYear()}-${String(parsedTol.getMonth() + 1).padStart(2, '0')}-${String(parsedTol.getDate()).padStart(2, '0')}`
-      : '';
-    for (let i = 0; i < subs.length; i++) {
-      const parts = subs[i].split('|');
-      const canonical = getCanonicalServiceKey(parts[0]);
-      if (filterKeys && !filterKeys.has(canonical)) continue;
-      subs[i] = `${parts[0]}|${parts[1]}|${parts[2] || '0'}|${parts[3] || '1'}|${tolIsoDate}|${parts[5] || parts[1]}`;
-      subsModified = true;
-      const appLabel = CANONICAL_TO_NAME[canonical] || parts[0];
-      changes.push(
-        parsedTol
-          ? `⏳ *Tolerância (${appLabel}):* até *${parsedTol.toLocaleDateString('pt-BR')}*`
-          : `⏳ *Tolerância (${appLabel}):* removida`
-      );
-    }
-  }
-
-  if (params.newDurationMonths && params.newDurationMonths >= 1) {
-    const newDur = Math.max(1, Math.trunc(params.newDurationMonths));
-    for (let i = 0; i < subs.length; i++) {
-      const parts = subs[i].split('|');
-      const canonical = getCanonicalServiceKey(parts[0]);
-      if (filterKeys && !filterKeys.has(canonical)) continue;
-      subs[i] = `${parts[0]}|${parts[1]}|${parts[2] || '0'}|${newDur}|${parts[4] || ''}|${parts[5] || parts[1]}`;
-      subsModified = true;
-      const appLabel = CANONICAL_TO_NAME[canonical] || parts[0];
-      const newExp = calculateExpiry(parts[1], newDur);
-      changes.push(
-        `📆 *Duração (${appLabel}):* alterada para *${newDur} mês(es)* (vence em *${newExp.toLocaleDateString('pt-BR')}*)`
-      );
-    }
-    if (!filterKeys) {
-      updatePayload.duration_months = newDur;
-    }
-  }
-
-  if (params.swapCredential || (params.targetCredentialEmail && params.targetCredentialEmail.trim())) {
-    const [{ data: credsData }, { data: clientsData }] = await Promise.all([
-      supabase.from('credentials').select('id,service,email,password,is_visible'),
-      supabase.from('clients').select('id,manual_credentials').eq('deleted', false)
-    ]);
-    const allCreds = (Array.isArray(credsData) ? credsData : []).filter(
-      (c: any) => !String(c.email || '').toLowerCase().includes('demo')
-    );
-    const activeClients = Array.isArray(clientsData) ? clientsData : [];
-
-    if (params.targetCredentialEmail && params.targetCredentialEmail.trim()) {
-      const wantedEmail = params.targetCredentialEmail.trim().toLowerCase();
-      const matchedCred = allCreds.find((c: any) => String(c.email || '').trim().toLowerCase() === wantedEmail);
-      if (!matchedCred) {
-        await replySelf(event, `❌ Não encontrei nenhuma credencial cadastrada com o e-mail *${params.targetCredentialEmail}*.`);
-        return;
-      }
-      const canonical = getCanonicalServiceKey(matchedCred.service);
-      const serviceName = CANONICAL_TO_NAME[canonical] || matchedCred.service;
-      nextManual[canonical] = matchedCred.id;
-      nextManual[serviceName] = matchedCred.id;
-      manualModified = true;
-      changes.push(`🔑 *Credencial (${serviceName}):* vinculada para \`${matchedCred.email}\` | senha \`${matchedCred.password}\``);
-    } else {
-      const targetAppKeys =
-        params.apps.length > 0
-          ? params.apps.map((a) => getCanonicalServiceKey(a))
-          : Array.from(new Set(subs.map((s) => getCanonicalServiceKey(s.split('|')[0]))));
-      for (const canonical of targetAppKeys) {
-        const serviceName = CANONICAL_TO_NAME[canonical] || canonical;
-        const currentCredId = getAssignedCredId(nextManual, serviceName);
-        const candidates = allCreds.filter(
-          (c: any) => c.is_visible && getCanonicalServiceKey(c.service) === canonical && c.id !== currentCredId
-        );
-        if (candidates.length === 0) {
-          changes.push(`⚠️ *${serviceName}:* não há outra credencial visível diferente da atual para trocar.`);
-          continue;
-        }
-        const counts = new Map<string, number>();
-        candidates.forEach((c: any) => counts.set(c.id, 0));
-        for (const cRow of activeClients) {
-          const cid = getAssignedCredId(cRow.manual_credentials, serviceName);
-          if (cid && counts.has(cid)) counts.set(cid, (counts.get(cid) || 0) + 1);
-        }
-        candidates.sort((a: any, b: any) => (counts.get(a.id) || 0) - (counts.get(b.id) || 0));
-        const chosen = candidates[0];
-        nextManual[canonical] = chosen.id;
-        nextManual[serviceName] = chosen.id;
-        manualModified = true;
-        changes.push(`🔄 *Credencial trocada (${serviceName}):* \`${chosen.email}\` | senha \`${chosen.password}\``);
-      }
-    }
-  }
-
-  if (subsModified) {
-    updatePayload.subscriptions = subs;
-    const hasAnyActive = subs.some((s) => {
-      const p = s.split('|');
-      return isSubscriptionActiveNow(p[1], parseInt(p[3] || String(client.duration_months || 1)) || 1, p[4]);
-    });
-    if (hasAnyActive && client.deleted) {
-      updatePayload.deleted = false;
-      delete nextProgress._manual_deleted;
-      delete nextProgress._deleted_at;
-      progressModified = true;
-    }
-  }
-  if (progressModified) updatePayload.game_progress = nextProgress;
-  if (manualModified) updatePayload.manual_credentials = nextManual;
-
-  if (Object.keys(updatePayload).length === 0 || changes.length === 0) {
-    await replySelf(
-      event,
-      `O que você gostaria de alterar no cadastro de *${client.client_name || client.phone_number}*? Posso mudar nome, telefone, dias, datas, tolerância, duração, observação, credencial ou restaurar da lixeira.`
-    );
-    return;
-  }
-
-  recordClientUndoSnapshot(client, 'Edição de cadastro/perfil');
-  const { error } = await supabase.from('clients').update(updatePayload).eq('id', client.id);
-  if (error) {
-    await replySelf(event, `❌ Erro ao atualizar cadastro no Supabase: ${error.message}`);
-    return;
-  }
-
-  await replySelf(
-    event,
-    `✅ *Cadastro de ${updatePayload.client_name || client.client_name || 'Sem nome'} (${updatePayload.phone_number || client.phone_number}) atualizado:*\n\n${changes.join('\n')}`
-  );
-}
-
-async function executeSendToClient(
-  event: IncomingWhatsAppMessageEvent,
-  params: {
-    chosenClient: any | null;
-    clientName: string | null;
-    phoneNumber: string | null;
-    phoneSuffix: string | null;
-    apps: string[];
-    sendMode: 'credentials' | 'custom_message';
-    easyCopy: boolean;
-    customClientMessage: string | null;
-    targetCredentialEmail: string | null;
-    onlyMonthly: boolean;
-  }
-) {
-  let client = params.chosenClient;
-  let targetPhone = String(params.phoneNumber || '').replace(/\D/g, '');
-
-  if (!client) {
-    if (targetPhone.length >= 10) {
-      client = await findClientByExactPhoneDigits(targetPhone);
-    } else if (params.clientName || params.phoneSuffix) {
-      client = await resolveSingleClientOrAsk(event, params.clientName, params.phoneSuffix, params.phoneNumber);
-      if (!client) return;
-    }
-  }
-
-  if (client && !targetPhone) {
-    targetPhone = String(client.phone_number || '').replace(/\D/g, '');
-  }
-
-  if (targetPhone.length < 10) {
-    await replySelf(
-      event,
-      'Para qual cliente ou número de WhatsApp devo enviar? Informe o *nome*, o *número com DDD* ou os *últimos 4 dígitos*.'
-    );
-    return;
-  }
-
-  if (params.onlyMonthly && client) {
-    const rawSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-    const monthlySubs = filterMonthlySubs(rawSubs, client.duration_months || 1);
-    if (rawSubs.length > 0 && monthlySubs.length === 0) {
-      await replySelf(event, 'Oi, Iohanna! 😊 Eu não tenho permissão para gerenciar contas não mensais/anuais.');
-      return;
-    }
-  }
-
-  const displayPhone = client?.phone_number || formatBrazilianPhone(targetPhone);
-  const rawName = String(client?.client_name || '').trim();
-  const firstName = rawName && !/sem nome|cliente whatsapp/i.test(rawName) ? rawName.split(/\s+/)[0] : '';
-
-  if (params.sendMode === 'custom_message' && params.customClientMessage && params.customClientMessage.trim()) {
-    const msg = params.customClientMessage.trim();
-    const sent = await sendWhatsAppTextMessage(targetPhone, msg);
-    if (!sent.success) {
-      await replySelf(event, `❌ Falha ao enviar mensagem para *${displayPhone}*: ${sent.error || 'erro desconhecido'}`);
-      return;
-    }
-    await replySelf(
-      event,
-      `📨 *Mensagem enviada para ${rawName || displayPhone}* (${displayPhone}):\n\n"${msg}"`
-    );
-    return;
-  }
-
-  // Envio de credenciais (fácil de copiar e colar: e-mail e senha em mensagens limpas separadas!)
-  const [{ data: credsData }, { data: clientsData }] = await Promise.all([
-    supabase.from('credentials').select('id,service,email,password,is_visible'),
-    supabase.from('clients').select('id,manual_credentials').eq('deleted', false)
-  ]);
-  const allCreds = (Array.isArray(credsData) ? credsData : []).filter(
-    (c: any) => !String(c.email || '').toLowerCase().includes('demo')
-  );
-  const activeClients = Array.isArray(clientsData) ? clientsData : [];
-
-  let targetKeys: string[] = params.apps.map((a) => getCanonicalServiceKey(a));
-  if (targetKeys.length === 0 && client) {
-    const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-    targetKeys = Array.from(new Set(subs.map((s) => getCanonicalServiceKey(s.split('|')[0]))));
-  }
-
-  if (targetKeys.length === 0 && !params.targetCredentialEmail) {
-    await replySelf(
-      event,
-      `Qual aplicativo devo enviar para *${rawName || displayPhone}*? (*Viki Pass*, *IQIYI*, *WeTV*, *Kocowa+*, *DramaBox* ou *Youku*)`
-    );
-    return;
-  }
-
-  const credsToSend: Array<{ appLabel: string; email: string; password: string }> = [];
-
-  if (params.targetCredentialEmail && params.targetCredentialEmail.trim()) {
-    const found = allCreds.find(
-      (c: any) => String(c.email || '').trim().toLowerCase() === params.targetCredentialEmail!.trim().toLowerCase()
-    );
-    if (!found) {
-      await replySelf(event, `❌ Credencial *${params.targetCredentialEmail}* não encontrada no sistema.`);
-      return;
-    }
-    const canonical = getCanonicalServiceKey(found.service);
-    credsToSend.push({
-      appLabel: CANONICAL_TO_NAME[canonical] || found.service,
-      email: found.email,
-      password: found.password
-    });
-  } else {
-    for (const key of targetKeys) {
-      const appLabel = CANONICAL_TO_NAME[key] || key;
-      let chosenCred: any = null;
-      if (client) {
-        const assignedId = getAssignedCredId(client.manual_credentials, appLabel);
-        if (assignedId) chosenCred = allCreds.find((c: any) => c.id === assignedId) || null;
-      }
-      if (!chosenCred) {
-        const visibleServiceCreds = allCreds.filter(
-          (c: any) => c.is_visible && getCanonicalServiceKey(c.service) === key
-        );
-        if (visibleServiceCreds.length > 0) {
-          const counts = new Map<string, number>();
-          visibleServiceCreds.forEach((c: any) => counts.set(c.id, 0));
-          for (const cRow of activeClients) {
-            const cid = getAssignedCredId(cRow.manual_credentials, appLabel);
-            if (cid && counts.has(cid)) counts.set(cid, (counts.get(cid) || 0) + 1);
-          }
-          visibleServiceCreds.sort((a: any, b: any) => (counts.get(a.id) || 0) - (counts.get(b.id) || 0));
-          chosenCred = visibleServiceCreds[0];
-        }
-      }
-      if (chosenCred) {
-        credsToSend.push({ appLabel, email: chosenCred.email, password: chosenCred.password });
-      }
-    }
-  }
-
-  if (credsToSend.length === 0) {
-    await replySelf(event, `❌ Nenhuma credencial encontrada para enviar a *${rawName || displayPhone}*.`);
-    return;
-  }
-
-  const sentSummary: string[] = [];
-  for (const item of credsToSend) {
-    const intro = `Olá${firstName ? `, ${firstName}` : ''}! 🌸 Seguem os seus dados de acesso do *${item.appLabel}* (enviei o e-mail e a senha separados abaixo para você só tocar, copiar e colar facilmente):`;
-    const r1 = await sendWhatsAppTextMessage(targetPhone, intro);
-    if (!r1.success) {
-      await replySelf(event, `❌ Falha ao enviar acesso para *${displayPhone}*: ${r1.error || 'erro desconhecido'}`);
-      return;
-    }
-    await new Promise((r) => setTimeout(r, 550));
-    await sendWhatsAppTextMessage(targetPhone, String(item.email).trim());
-    await new Promise((r) => setTimeout(r, 550));
-    await sendWhatsAppTextMessage(targetPhone, String(item.password).trim());
-    await new Promise((r) => setTimeout(r, 400));
-    sentSummary.push(`• *${item.appLabel}*: \`${item.email}\` | \`${item.password}\``);
-  }
-
-  await replySelf(
-    event,
-    `✅ *Acessos enviados (prontos para copiar e colar) para ${rawName || displayPhone}* (${displayPhone}):\n\n${sentSummary.join('\n')}`
-  );
-}
-
-async function executeManageSystemCredential(
-  event: IncomingWhatsAppMessageEvent,
-  params: {
-    speakerName: string;
-    credentialMode: 'update_password' | 'create' | 'toggle_visibility' | 'renew_cycle' | 'delete';
-    apps: string[];
-    credentialEmail: string | null;
-    newPassword: string | null;
-    isVisible: boolean | null;
-    targetDateStr: string | null;
-    rawText: string;
-  }
-) {
-  if (params.speakerName !== 'Orion') {
-    await replySelf(event, 'Oi, Iohanna! 😊 Alterações globais nas contas/credenciais do sistema são restritas ao Orion.');
-    return;
-  }
-
-  const email = String(params.credentialEmail || '').trim().toLowerCase();
-  if (!email || !email.includes('@')) {
-    await replySelf(event, 'Qual é o *e-mail* da credencial do sistema que você quer gerenciar?');
-    return;
-  }
-
-  if (params.credentialMode === 'create') {
-    const appKey = params.apps[0] ? getCanonicalServiceKey(params.apps[0]) : null;
-    if (!appKey) {
-      await replySelf(event, `De qual aplicativo é a nova credencial *${email}*? (Viki Pass, IQIYI, WeTV, Kocowa+, DramaBox ou Youku)`);
-      return;
-    }
-    if (!params.newPassword || !params.newPassword.trim()) {
-      await replySelf(event, `Qual é a *senha* da nova credencial *${email}*?`);
-      return;
-    }
-    const serviceName = CANONICAL_TO_NAME[appKey] || appKey;
-    const { data: existing } = await supabase.from('credentials').select('id,email,service').ilike('email', email).maybeSingle();
-    if (existing) {
-      await replySelf(event, `⚠️ Já existe uma credencial com o e-mail *${existing.email}* (*${existing.service}*). Se quiser alterar a senha, é só pedir!`);
-      return;
-    }
-    const nowIso = new Date().toISOString();
-    const { error } = await supabase.from('credentials').insert({
-      service: serviceName,
-      email,
-      password: params.newPassword.trim(),
-      published_at: nowIso,
-      is_visible: params.isVisible ?? true
-    });
-    if (error) {
-      await replySelf(event, `❌ Erro ao criar credencial no Supabase: ${error.message}`);
-      return;
-    }
-    await replySelf(
-      event,
-      `🆕 *Nova credencial cadastrada no sistema!*\n\n• App: *${serviceName}*\n• E-mail: \`${email}\`\n• Senha: \`${params.newPassword.trim()}\`\n• Visível: *${(params.isVisible ?? true) ? 'Sim' : 'Não'}*`
-    );
-    return;
-  }
-
-  const { data: cred, error: fetchErr } = await supabase
-    .from('credentials')
-    .select('id,service,email,password,published_at,is_visible')
-    .ilike('email', email)
-    .maybeSingle();
-
-  if (fetchErr || !cred) {
-    await replySelf(event, `❌ Não encontrei nenhuma credencial no banco com o e-mail *${email}*.`);
-    return;
-  }
-
-  if (params.credentialMode === 'delete') {
-    const { error } = await supabase.from('credentials').delete().eq('id', cred.id);
-    if (error) {
-      await replySelf(event, `❌ Erro ao excluir credencial: ${error.message}`);
-      return;
-    }
-    await replySelf(event, `🗑️ Credencial \`${cred.email}\` (*${cred.service}*) excluída do sistema.`);
-    return;
-  }
-
-  const updateFields: Record<string, any> = {};
-  const summary: string[] = [];
-
-  if (params.newPassword && params.newPassword.trim()) {
-    updateFields.password = params.newPassword.trim();
-    summary.push(`🔑 *Nova senha:* \`${params.newPassword.trim()}\` (anterior: \`${cred.password}\`)`);
-  }
-  if (typeof params.isVisible === 'boolean') {
-    updateFields.is_visible = params.isVisible;
-    summary.push(`👁️ *Visibilidade:* *${params.isVisible ? 'Visível (ativa para distribuição)' : 'Oculta'}*`);
-  }
-  if (params.credentialMode === 'renew_cycle' || params.targetDateStr) {
-    const cycleDate = parseAdminTargetDate(params.targetDateStr, params.rawText) || new Date();
-    updateFields.published_at = cycleDate.toISOString();
-    summary.push(`🔄 *Ciclo da conta renovado em:* *${cycleDate.toLocaleDateString('pt-BR')}*`);
-  }
-
-  if (Object.keys(updateFields).length === 0) {
-    await replySelf(
-      event,
-      `O que você deseja alterar na credencial \`${cred.email}\` (*${cred.service}*)? Posso mudar a senha, renovar o ciclo de validade, ocultar/exibir ou excluir.`
-    );
-    return;
-  }
-
-  const { error } = await supabase.from('credentials').update(updateFields).eq('id', cred.id);
-  if (error) {
-    await replySelf(event, `❌ Erro ao atualizar credencial no Supabase: ${error.message}`);
-    return;
-  }
-
-  await replySelf(
-    event,
-    `✅ *Credencial ${cred.service} atualizada* (\`${cred.email}\`):\n\n${summary.join('\n')}`
-  );
-}
-
-async function executeManageChatLabel(
-  event: IncomingWhatsAppMessageEvent,
-  params: {
-    chosenClient: any | null;
-    clientName: string | null;
-    phoneNumber: string | null;
-    phoneSuffix: string | null;
-    targetLabel: string | null;
-    labelAction: 'add' | 'remove';
-    onlyMonthly: boolean;
-  }
-) {
-  const labelName = String(params.targetLabel || '').trim();
-  if (!labelName) {
-    await replySelf(event, 'Qual é o nome da *etiqueta* que você quer aplicar ou remover? (ex: *ACOMPANHAR*, *Cobrança*, *Atenção*)');
-    return;
-  }
-
-  let client = params.chosenClient;
-  let targetPhone = String(params.phoneNumber || '').replace(/\D/g, '');
-
-  if (!client) {
-    if (targetPhone.length >= 10) {
-      client = await findClientByExactPhoneDigits(targetPhone);
-    } else {
-      client = await resolveSingleClientOrAsk(event, params.clientName, params.phoneSuffix, params.phoneNumber);
-      if (!client) return;
-    }
-  }
-  if (client && !targetPhone) {
-    targetPhone = String(client.phone_number || '').replace(/\D/g, '');
-  }
-  if (targetPhone.length < 10) {
-    await replySelf(event, 'Em qual cliente ou número devo mexer na etiqueta? Informe o *nome* ou o *WhatsApp*.');
-    return;
-  }
-
-  if (params.onlyMonthly && client) {
-    const rawSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-    const monthlySubs = filterMonthlySubs(rawSubs, client.duration_months || 1);
-    if (rawSubs.length > 0 && monthlySubs.length === 0) {
-      await replySelf(event, 'Oi, Iohanna! 😊 Eu não tenho permissão para gerenciar contas não mensais/anuais.');
-      return;
-    }
-  }
-
-  const normalizedPhone = targetPhone.startsWith('55') ? targetPhone : `55${targetPhone}`;
-  const existingTranscript = getChatTranscript(normalizedPhone);
-  const jid = existingTranscript[existingTranscript.length - 1]?.remoteJid || `${normalizedPhone}@s.whatsapp.net`;
-
-  if (params.labelAction === 'remove') {
-    await removeChatLabelByName(jid, labelName);
-    await replySelf(
-      event,
-      `🏷️ Etiqueta *${labelName}* removida de *${client?.client_name || formatBrazilianPhone(normalizedPhone)}* (${formatBrazilianPhone(normalizedPhone)}).`
-    );
-  } else {
-    await applyChatLabelByName(jid, labelName);
-    await replySelf(
-      event,
-      `🏷️ Etiqueta *${labelName}* aplicada em *${client?.client_name || formatBrazilianPhone(normalizedPhone)}* (${formatBrazilianPhone(normalizedPhone)}).`
-    );
-  }
-}
-
-async function executeUpdateSchedulerConfig(
-  event: IncomingWhatsAppMessageEvent,
-  params: {
-    speakerName: string;
-    schedulerPatch: SchedulerConfigPatch | null;
-  }
-) {
-  if (params.speakerName !== 'Orion') {
-    await replySelf(event, 'Oi, Iohanna! 😊 As configurações globais do agendador automático são restritas ao Orion.');
-    return;
-  }
-  const patch = params.schedulerPatch || {};
-  const keys = Object.keys(patch).filter((k) => (patch as any)[k] !== null && (patch as any)[k] !== undefined);
-  if (keys.length === 0) {
-    const st = getSchedulerState();
-    await replySelf(
-      event,
-      `⚙️ *Configuração atual do Agendador:*\n• Cobranças ativas: *${st.enabled ? 'Sim' : 'Pausadas'}* (Lembrete: ${st.enableReminder ? 'ON' : 'OFF'} | Vence Hoje: ${st.enableDue ? 'ON' : 'OFF'} | Vencido: ${st.enableFollowup ? 'ON' : 'OFF'})\n• Reativação Lixeira: *${st.enableReactivation ? 'ON' : 'OFF'}* (limite: *${st.reactivationDailyLimit}/dia* | Etapa 2: ${fmtBrl(st.reactivationStep2Price)} | Etapa 3: ${fmtBrl(st.reactivationStep3Price)})\n• Promoção Cliente: *${st.enableClientPromo ? 'ON' : 'OFF'}* (limite: *${st.clientPromoDailyLimit}/dia* | Desconto combo: *${st.clientPromoDiscountPercent}%*)`
-    );
-    return;
-  }
-
-  const cleanPatch: SchedulerConfigPatch = {};
-  for (const k of keys) {
-    (cleanPatch as any)[k] = (patch as any)[k];
-  }
-  updateSchedulerConfig(cleanPatch);
-  const st = getSchedulerState();
-
-  await replySelf(
-    event,
-    `⚙️ *Agendador atualizado com sucesso!*\n\n• Cobranças automáticas: *${st.enabled ? 'ATIVAS' : 'PAUSADAS'}* (Lembrete: ${st.enableReminder ? 'ON' : 'OFF'} | Vence Hoje: ${st.enableDue ? 'ON' : 'OFF'} | Vencido: ${st.enableFollowup ? 'ON' : 'OFF'})\n• Reativação (Lixeira): *${st.enableReactivation ? 'ON' : 'OFF'}* — limite *${st.reactivationDailyLimit}/dia* (${fmtBrl(st.reactivationStep2Price)} / ${fmtBrl(st.reactivationStep3Price)})\n• Promoção Cliente: *${st.enableClientPromo ? 'ON' : 'OFF'}* — limite *${st.clientPromoDailyLimit}/dia* (combo *${st.clientPromoDiscountPercent}% OFF*)`
-  );
-}
-
-async function executeAddOrRenewApps(
-  event: IncomingWhatsAppMessageEvent,
-  client: any,
-  apps: string[],
-  durationMonths: number,
-  mode: 'add' | 'renew'
-) {
-  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-  const nextManual: Record<string, string> = { ...(client.manual_credentials || {}) };
-  const progress = { ...(client.game_progress || {}) };
-  delete progress._manual_deleted;
-  delete progress._deleted_at;
-
-  const { data: credsData } = await supabase
-    .from('credentials')
-    .select('id,service,email,password,published_at,is_visible')
-    .eq('is_visible', true);
-  const allCreds = (credsData || []).filter((c: any) => !String(c.email || '').toLowerCase().includes('demo'));
-
-  const { data: allClientsData } = await supabase
-    .from('clients')
-    .select('id,deleted,manual_credentials')
-    .eq('deleted', false);
-  const activeClients = Array.isArray(allClientsData) ? allClientsData : [];
-
-  const now = new Date();
-  const months = Math.max(1, Number(durationMonths || 1));
-  const summaryLines: string[] = [];
-
-  for (const appKey of apps) {
-    const canonical = getCanonicalServiceKey(appKey);
-    const serviceName = CANONICAL_TO_NAME[canonical] || appKey;
-    const existingIdx = subs.findIndex((s) => getCanonicalServiceKey(s.split('|')[0]) === canonical);
-
-    let newExpiry: Date;
-    let actionVerb = 'Adicionado';
-
-    if (existingIdx >= 0 && mode === 'renew') {
-      const parts = subs[existingIdx].split('|');
-      const curExpiry = calculateExpiry(parts[1], parseInt(parts[3] || '1') || 1);
-      const daysSince = -getDaysRemaining(curExpiry);
-      const nextStart = daysSince > 15 ? now : curExpiry;
-      const nextIso = nextStart.toISOString();
-      const paidNowIso = now.toISOString();
-      subs[existingIdx] = `${parts[0]}|${nextIso}|0|${months}||${paidNowIso}`;
-      newExpiry = calculateExpiry(nextIso, months);
-      actionVerb = 'Renovado';
-    } else if (existingIdx >= 0 && mode === 'add') {
-      const parts = subs[existingIdx].split('|');
-      const curExpiry = calculateExpiry(parts[1], parseInt(parts[3] || '1') || 1);
-      const daysLeft = getDaysRemaining(curExpiry);
-      if (daysLeft >= 0) {
-        newExpiry = curExpiry;
-        actionVerb = 'Já estava ativo';
-      } else {
-        const nowIso = now.toISOString();
-        subs[existingIdx] = `${parts[0]}|${nowIso}|0|${months}||${nowIso}`;
-        newExpiry = calculateExpiry(nowIso, months);
-        actionVerb = 'Reativado';
-      }
-    } else {
-      const nowIso = now.toISOString();
-      subs.push(`${serviceName}|${nowIso}|0|${months}||${nowIso}`);
-      newExpiry = calculateExpiry(nowIso, months);
-    }
-
-    const serviceCreds = allCreds.filter((c: any) => getCanonicalServiceKey(c.service) === canonical);
-    const existingCredId = getAssignedCredId(nextManual, serviceName);
-    let chosenCred = existingCredId ? serviceCreds.find((c: any) => c.id === existingCredId) : null;
-
-    if (!chosenCred && serviceCreds.length > 0) {
-      const counts = new Map<string, number>();
-      serviceCreds.forEach((c: any) => counts.set(c.id, 0));
-      for (const cRow of activeClients) {
-        const cid = getAssignedCredId(cRow.manual_credentials, serviceName);
-        if (cid && counts.has(cid)) counts.set(cid, (counts.get(cid) || 0) + 1);
-      }
-      let minCount = Infinity;
-      serviceCreds.forEach((c: any) => {
-        const cnt = counts.get(c.id) || 0;
-        if (cnt < minCount) minCount = cnt;
-      });
-      const leastCreds = serviceCreds.filter((c: any) => (counts.get(c.id) || 0) === minCount);
-      chosenCred = leastCreds[Math.floor(Math.random() * leastCreds.length)];
-      if (chosenCred) {
-        nextManual[canonical] = chosenCred.id;
-        nextManual[serviceName] = chosenCred.id;
-      }
-    }
-
-    const credTxt = chosenCred
-      ? `\n   📧 ${chosenCred.email} | 🔑 ${chosenCred.password}`
-      : '\n   ⚠️ Nenhuma credencial visível cadastrada para este app.';
-    summaryLines.push(`✅ *${serviceName}* (${actionVerb}) — vence em *${newExpiry.toLocaleDateString('pt-BR')}*${credTxt}`);
-  }
-
-  recordClientUndoSnapshot(client, `${mode === 'renew' ? 'Renovação' : 'Adição'} de app (${apps.join(', ')})`);
-
-  const { error } = await supabase
-    .from('clients')
-    .update({
-      subscriptions: subs,
-      deleted: false,
-      manual_credentials: nextManual,
-      game_progress: progress
-    })
-    .eq('id', client.id);
-
-  if (error) {
-    await replySelf(event, `❌ Erro ao salvar no Supabase: ${error.message}`);
-    return;
-  }
-
-  const hasUnpaidDueOrSoon = subs.some((s) => {
-    const p = s.split('|');
-    const start = p[1] || '';
-    const dur = parseInt(p[3] || String(client.duration_months || 1)) || 1;
-    const tol = p[4] || '';
-    if (tol) {
-      const tolDate = new Date(tol);
-      if (!Number.isNaN(tolDate.getTime())) {
-        tolDate.setHours(23, 59, 59, 999);
-        if (tolDate.getTime() >= Date.now()) return false;
-      }
-    }
-    const exp = calculateExpiry(start, dur);
-    return getDaysRemaining(exp) <= 5;
-  });
-
-  if (!hasUnpaidDueOrSoon && client.phone_number) {
-    if (hasChatOrMessageLabel(client.phone_number, 'Cobrança')) {
-      await removeChatLabelByName(client.phone_number, 'Cobrança');
-    }
-    if (hasChatOrMessageLabel(client.phone_number, 'Cobranças')) {
-      await removeChatLabelByName(client.phone_number, 'Cobranças');
-    }
-  }
-
-  await replySelf(
-    event,
-    `Feito! Cadastro de *${client.client_name || 'Sem nome'}* (${client.phone_number}) atualizado:\n\n${summaryLines.join('\n\n')}`
-  );
-}
-
-async function executeMoveToTrash(event: IncomingWhatsAppMessageEvent, client: any) {
-  if (client.deleted) {
-    await replySelf(event, `A cliente *${client.client_name || 'Sem nome'}* (${client.phone_number}) já está na *Lixeira*.`);
-    return;
-  }
-
-  const nextProgress = {
-    ...(client.game_progress || {}),
-    _manual_deleted: true,
-    _deleted_at: new Date().toISOString()
-  };
-
-  recordClientUndoSnapshot(client, 'Mover cliente para a lixeira');
-
-  const { error } = await supabase
-    .from('clients')
-    .update({
-      deleted: true,
-      game_progress: nextProgress
-    })
-    .eq('id', client.id);
-
-  if (error) {
-    await replySelf(event, `❌ Erro ao mover para a lixeira: ${error.message}`);
-    return;
-  }
-
-  await replySelf(
-    event,
-    `🗑️ Cliente *${client.client_name || 'Sem nome'}* (${client.phone_number}) movida para a *Lixeira* com sucesso!`
-  );
-}
-
-async function executeRemoveApps(event: IncomingWhatsAppMessageEvent, client: any, apps: string[]) {
-  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-  const removeKeys = new Set(apps.map((a) => getCanonicalServiceKey(a)));
-  const remaining = subs.filter((s) => !removeKeys.has(getCanonicalServiceKey(s.split('|')[0])));
-
-  if (remaining.length === subs.length) {
-    await replySelf(event, `A cliente *${client.client_name || client.phone_number}* não tinha nenhum desses apps cadastrados.`);
-    return;
-  }
-
-  recordClientUndoSnapshot(client, `Remoção de app (${apps.join(', ')})`);
-
-  const { error } = await supabase
-    .from('clients')
-    .update({ subscriptions: remaining })
-    .eq('id', client.id);
-
-  if (error) {
-    await replySelf(event, `❌ Erro ao remover app no Supabase: ${error.message}`);
-    return;
-  }
-
-  await replySelf(
-    event,
-    `✅ Removido(s) de *${client.client_name || client.phone_number}*: ${apps.map((a) => CANONICAL_TO_NAME[getCanonicalServiceKey(a)] || a).join(', ')}.`
-  );
-}
-
-function filterMonthlySubs(subs: string[], defaultDuration: number): string[] {
-  return subs.filter((s) => (parseInt(s.split('|')[3] || String(defaultDuration || 1)) || 1) === 1);
-}
-
-async function executeGetCredentials(
-  event: IncomingWhatsAppMessageEvent,
-  client: any,
-  apps: string[],
-  onlyMonthly = false
-) {
-  const allSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-  const subs = onlyMonthly ? filterMonthlySubs(allSubs, client.duration_months || 1) : allSubs;
-  const { data: credsData } = await supabase
-    .from('credentials')
-    .select('id,service,email,password,is_visible');
-  const allCreds = credsData || [];
-
-  const targetKeys =
-    apps.length > 0
-      ? apps.map((a) => getCanonicalServiceKey(a))
-      : Array.from(new Set(subs.map((s) => getCanonicalServiceKey(s.split('|')[0]))));
-
-  if (targetKeys.length === 0) {
-    await replySelf(event, `A cliente *${client.client_name || client.phone_number}* não possui assinaturas/credenciais vinculadas.`);
-    return;
-  }
-
-  const lines: string[] = [];
-  for (const key of targetKeys) {
-    const label = CANONICAL_TO_NAME[key] || key;
-    const credId = getAssignedCredId(client.manual_credentials, label);
-    const found = credId ? allCreds.find((c: any) => c.id === credId) : null;
-    if (found) {
-      lines.push(`🎬 *${label}*\n   📧 E-mail: \`${found.email}\`\n   🔑 Senha: \`${found.password}\``);
-    } else {
-      lines.push(`🎬 *${label}*: sem credencial vinculada no cadastro dela.`);
-    }
-  }
-
-  await replySelf(
-    event,
-    `Credenciais de *${client.client_name || 'Sem nome'}* (${client.phone_number}):\n\n${lines.join('\n\n')}`
-  );
-}
-
-async function executeGetAppCredential(
-  event: IncomingWhatsAppMessageEvent,
-  params: {
-    apps: string[];
-    selectionMode: 'least_used' | 'random';
-  }
-) {
-  const targetAppRaw = params.apps[0];
-  if (!targetAppRaw) {
-    await replySelf(
-      event,
-      'De qual aplicativo você quer uma credencial disponível? (*Viki Pass*, *IQIYI*, *WeTV*, *Kocowa+*, *DramaBox* ou *Youku*)'
-    );
-    return;
-  }
-
-  const canonical = getCanonicalServiceKey(targetAppRaw);
-  const appLabel = CANONICAL_TO_NAME[canonical] || targetAppRaw;
-
-  const [{ data: credsData }, { data: clientsData }] = await Promise.all([
-    supabase
-      .from('credentials')
-      .select('id,service,email,password,published_at,is_visible')
-      .eq('is_visible', true),
-    supabase
-      .from('clients')
-      .select('id,manual_credentials')
-      .eq('deleted', false)
-  ]);
-
-  const serviceCreds = (Array.isArray(credsData) ? credsData : []).filter(
-    (c: any) =>
-      getCanonicalServiceKey(c.service) === canonical &&
-      !String(c.email || '').toLowerCase().includes('demo')
-  );
-
-  if (serviceCreds.length === 0) {
-    await replySelf(event, `Nenhuma credencial visível cadastrada para *${appLabel}* no momento.`);
-    return;
-  }
-
-  const activeClients = Array.isArray(clientsData) ? clientsData : [];
-  const counts = new Map<string, number>();
-  for (const cred of serviceCreds) counts.set(String(cred.id), 0);
-
-  for (const row of activeClients) {
-    const cid = getAssignedCredId(row.manual_credentials, appLabel);
-    if (cid && counts.has(cid)) {
-      counts.set(cid, (counts.get(cid) || 0) + 1);
-    }
-  }
-
-  const cap = getCapacityLimit(appLabel);
-  const ranked = serviceCreds
-    .map((cred: any) => ({
-      cred,
-      used: counts.get(String(cred.id)) || 0,
-      daysLeft: cred.published_at ? getAccountDaysRemaining(cred.published_at, appLabel) : null
-    }))
-    .sort((a, b) => a.used - b.used);
-
-  let chosen: (typeof ranked)[number];
-  if (params.selectionMode === 'random') {
-    const available = ranked.filter((r) => cap >= 999 || r.used < cap);
-    const pool = available.length > 0 ? available : ranked.filter((r) => r.used === ranked[0].used);
-    chosen = pool[Math.floor(Math.random() * pool.length)];
-  } else {
-    const minUsed = ranked[0].used;
-    const leastPool = ranked.filter((r) => r.used === minUsed);
-    chosen = leastPool[Math.floor(Math.random() * leastPool.length)];
-  }
-
-  const capStr = cap < 999 ? `${chosen.used}/${cap}` : `${chosen.used}`;
-  const daysStr = chosen.daysLeft !== null ? ` | Validade: *${chosen.daysLeft}d*` : '';
-  const modeLabel = params.selectionMode === 'least_used' ? 'com menos clientes conectados' : 'disponível selecionada';
-
-  await replySelf(
-    event,
-    `🔑 *Credencial ${appLabel}* (${modeLabel}):\n\n📧 E-mail: \`${chosen.cred.email}\`\n🔑 Senha: \`${chosen.cred.password}\`\n👥 Uso atual: *${capStr} cliente(s)*${daysStr}`
-  );
-}
-
-async function executeGetExpiry(
-  event: IncomingWhatsAppMessageEvent,
-  client: any,
-  apps: string[],
-  onlyMonthly = false
-) {
-  const allSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-  const subs = onlyMonthly ? filterMonthlySubs(allSubs, client.duration_months || 1) : allSubs;
-  const gp = (client.game_progress || {}) as Record<string, any>;
-
-  const filterKeys = apps.length > 0 ? new Set(apps.map((a) => getCanonicalServiceKey(a))) : null;
-  const filtered = filterKeys ? subs.filter((s) => filterKeys.has(getCanonicalServiceKey(s.split('|')[0]))) : subs;
-
-  const lines: string[] = [];
-
-  for (const s of filtered) {
-    const parts = s.split('|');
-    const name = parts[0];
-    const duration = parseInt(parts[3] || String(client.duration_months || 1)) || 1;
-    const expiry = calculateExpiry(parts[1], duration);
-    const days = getDaysRemaining(expiry);
-    const paidAt = parts[5] && !Number.isNaN(new Date(parts[5]).getTime())
-      ? new Date(parts[5]).toLocaleDateString('pt-BR')
-      : null;
-    const tol = parts[4] && !Number.isNaN(new Date(parts[4]).getTime())
-      ? new Date(parts[4]).toLocaleDateString('pt-BR')
-      : null;
-    const status =
-      days > 0
-        ? `faltam ${days} dia(s)`
-        : days === 0
-          ? 'vence HOJE'
-          : `vencida há ${Math.abs(days)} dia(s)`;
-    lines.push(
-      `• *${name}* (${duration} mês/es): vence em *${expiry.toLocaleDateString('pt-BR')}* (${status})${paidAt ? ` | pago em ${paidAt}` : ''}${tol ? ` | tolerância até ${tol}` : ''}`
-    );
-  }
-
-  // Se estiver na lixeira ou sem assinaturas ativas, mostra histórico de vencimento e envio para lixeira
-  const extraLines: string[] = [];
-  if (client.deleted) {
-    const trashMode = gp._manual_deleted ? 'Manual' : 'Automática';
-    const deletedAtBr =
-      gp._deleted_at && !Number.isNaN(new Date(gp._deleted_at).getTime())
-        ? new Date(gp._deleted_at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })
-        : 'data exata não registrada no histórico';
-    extraLines.push(`🗑️ *Enviada para a lixeira:* ${deletedAtBr} (${trashMode})`);
-  }
-  if (gp._expired_at && !Number.isNaN(new Date(gp._expired_at).getTime())) {
-    extraLines.push(`⏳ *Venceu em:* ${new Date(gp._expired_at).toLocaleDateString('pt-BR')}`);
-  }
-  if (Array.isArray(gp._last_services) && gp._last_services.length > 0) {
-    const lastServicesClean = gp._last_services.map((item: any) => String(item).split('|')[0]).filter(Boolean);
-    if (lastServicesClean.length > 0) {
-      extraLines.push(`📦 *Últimos apps registrados:* ${lastServicesClean.join(', ')}`);
-    }
-  }
-  if (gp._observation) {
-    extraLines.push(`📝 *Observação:* ${String(gp._observation).slice(0, 180)}`);
-  }
-
-  // Consulta history_logs para complementar datas de lixeira/vencimento/renovação
-  const clientNameLow = String(client.client_name || '').trim().toLowerCase();
-  const phoneLast4 = String(client.phone_number || '').replace(/\D/g, '').slice(-4);
-  const { data: logsData } = await supabase
-    .from('history_logs')
-    .select('action,details,created_at')
-    .order('created_at', { ascending: false })
-    .limit(120);
-  const matchedLogs = (Array.isArray(logsData) ? logsData : [])
-    .filter((l: any) => {
-      const det = String(l.details || '').toLowerCase();
-      return (clientNameLow.length >= 3 && det.includes(clientNameLow)) || (phoneLast4.length === 4 && det.includes(phoneLast4));
-    })
-    .slice(0, 4)
-    .map(
-      (l: any) =>
-        `  - ${new Date(l.created_at).toLocaleDateString('pt-BR')}: [${l.action}] ${String(l.details || '').slice(0, 110)}`
-    );
-
-  if (lines.length === 0 && extraLines.length === 0 && matchedLogs.length === 0) {
-    await replySelf(
-      event,
-      `*${client.client_name || 'Sem nome'}* (${client.phone_number})${client.deleted ? ' [Lixeira]' : ''} não tem nenhuma assinatura ou histórico de vencimento registrado no momento.`
-    );
-    return;
-  }
-
-  const sections: string[] = [
-    `📅 *Situação e Vencimentos de ${client.client_name || 'Sem nome'}* (${client.phone_number})${client.deleted ? ' [Lixeira]' : ''}:`
-  ];
-  if (lines.length > 0) sections.push(lines.join('\n'));
-  if (extraLines.length > 0) sections.push(extraLines.join('\n'));
-  if (matchedLogs.length > 0) sections.push(`📜 *Histórico recente no sistema:*\n${matchedLogs.join('\n')}`);
-
-  await replySelf(event, sections.join('\n\n'));
-}
-
-async function executeConnectTv(
-  event: IncomingWhatsAppMessageEvent,
-  client: any,
-  appRaw: string | null,
-  tvModelRaw: string | null,
-  tvCodeRaw: string | null
-) {
-  const appKey = appRaw ? getCanonicalServiceKey(appRaw) : '';
-  const app: 'viki' | 'iqiyi' | null = appKey === 'viki' ? 'viki' : appKey === 'iqiyi' ? 'iqiyi' : null;
-  if (!app) {
-    await replySelf(event, `Para qual aplicativo você quer conectar a TV de *${client.client_name || client.phone_number}*: *Viki Pass* ou *iQIYI*?`);
-    return;
-  }
-
-  const tvCode = String(tvCodeRaw || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
-  if (!/^[a-zA-Z0-9]{4,8}$/.test(tvCode)) {
-    await replySelf(event, `Qual é o código de 4 a 8 dígitos exibido na TV de *${client.client_name || client.phone_number}*?`);
-    return;
-  }
-
-  let tvModel: VikiTvModel | null = null;
-  if (tvModelRaw) {
-    const m = tvModelRaw.toLowerCase();
-    if (m.includes('samsung')) tvModel = 'samsung';
-    else if (m.includes('lg')) tvModel = 'lg';
-    else if (m.includes('android') || m.includes('tcl') || m.includes('philips') || m.includes('sony') || m.includes('google')) tvModel = 'android';
-  }
-  if (app === 'viki' && !tvModel) {
-    await replySelf(event, `Qual é a marca da TV para o Viki Pass de *${client.client_name || client.phone_number}*? (Samsung, LG ou Android TV)`);
-    return;
-  }
-
-  const appLabel = app === 'viki' ? 'Viki Pass' : 'iQIYI';
-  const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
-  const hasSub = subs.some((s) => {
-    const p = s.split('|');
-    return getCanonicalServiceKey(p[0]) === app && isSubscriptionActiveNow(p[1], parseInt(p[3] || '1') || 1, p[4]);
-  });
-
-  const { data: credsData } = await supabase
-    .from('credentials')
-    .select('id,service,email,password,is_visible')
-    .eq('is_visible', true);
-  const allCreds = (credsData || []).filter((c: any) => !String(c.email || '').toLowerCase().includes('demo'));
-  const assignedId = getAssignedCredId(client.manual_credentials, appLabel);
-  const cred = assignedId ? allCreds.find((c: any) => c.id === assignedId) : allCreds.find((c: any) => getCanonicalServiceKey(c.service) === app);
-
-  if (!cred) {
-    await replySelf(event, `❌ Não encontrei nenhuma credencial ativa de *${appLabel}* para conectar a TV de *${client.client_name || client.phone_number}*.`);
-    return;
-  }
-
-  await replySelf(
-    event,
-    `Conectando a TV de *${client.client_name || client.phone_number}* no *${appLabel}*${app === 'viki' ? ` (${tvModel!.toUpperCase()})` : ''} com o código *${tvCode}*${!hasSub ? ' ⚠️ (assinatura vencida/ausente no cadastro, usando conta vinculada)' : ''}... ⏳`
-  );
-
-  void (async () => {
-    const requestId = `admin-${app}-tv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    let finalStatus = 'failed';
-    let finalMessage = '';
-
-    if (app === 'viki') {
-      const model = tvModel || 'android';
-      await runVikiTvAutomationJob(
-        {
-          requestId,
-          tvModel: model,
-          tvUrl: TV_URL_BY_MODEL[model],
-          tvCode: tvCode.toLowerCase(),
-          credentialEmail: cred.email,
-          credentialPassword: cred.password
-        },
-        (st) => {
-          finalStatus = st.status;
-          finalMessage = st.message;
-        }
-      );
-    } else {
-      await runIqiyiTvAutomationJob(
-        {
-          requestId,
-          tvCode,
-          credentialEmail: cred.email,
-          credentialPassword: cred.password
-        },
-        (st) => {
-          finalStatus = st.status;
-          finalMessage = st.message;
-        }
-      );
-    }
-
-    if (finalStatus === 'success') {
-      await replySelf(event, `✅ TV de *${client.client_name || client.phone_number}* conectada com sucesso no *${appLabel}* (código *${tvCode}*)!`);
-    } else {
-      await replySelf(event, `⚠️ Não foi possível conectar a TV com o código *${tvCode}*: ${finalMessage || 'código expirado ou erro temporário'}.`);
-    }
-  })();
-}
-
-async function executeCalculateCommission(
-  event: IncomingWhatsAppMessageEvent,
-  params: {
-    clientName?: string | null;
-    phoneSuffix?: string | null;
-    apps: string[];
-    isPromotional?: boolean;
-    splitPrimary?: number | null;
-    splitSecondary?: number | null;
-  }
-) {
-  let appKeys = params.apps.map((a) => getCanonicalServiceKey(a)).filter(Boolean);
-  let clientLabel = [params.clientName, params.phoneSuffix ? `final ${params.phoneSuffix}` : ''].filter(Boolean).join(' ');
-
-  if (appKeys.length === 0 && (params.clientName || params.phoneSuffix)) {
-    const matches = await searchClients({ clientName: params.clientName, phoneSuffix: params.phoneSuffix });
-    if (matches.length === 1) {
-      const c = matches[0];
-      clientLabel = `${c.client_name || 'Cliente'} (${c.phone_number})`;
-      const subs = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
-      appKeys = subs.map((s) => getCanonicalServiceKey(s.split('|')[0]));
-    }
-  }
-
-  if (appKeys.length === 0) {
-    if (!params.clientName && !params.phoneSuffix) {
-      return false;
-    }
-    await replySelf(event, 'Quais aplicativos ela renovou para eu calcular a divisão de ganhos?');
-    return true;
-  }
-
-  let totalGross = 0;
-  let totalOrion = 0;
-  let totalIohanna = 0;
-
-  const lines = appKeys.map((k) => {
-    const name = CANONICAL_TO_NAME[k] || k;
-    const price = getServicePrice(name, 1);
-    const split = params.splitPrimary
-      ? { orion: Number(params.splitPrimary) / 100, iohanna: Number(params.splitSecondary || (100 - Number(params.splitPrimary))) / 100 }
-      : params.isPromotional
-        ? { orion: 0.7, iohanna: 0.3 }
-        : getRevenueSplit(name);
-
-    const oVal = Number((price * split.orion).toFixed(2));
-    const iVal = Number((price - oVal).toFixed(2));
-    totalGross += price;
-    totalOrion += oVal;
-    totalIohanna += iVal;
-    return `• *${name}* (${fmtBrl(price)} | ${Math.round(split.orion * 100)}%/${Math.round(split.iohanna * 100)}%) → Orion: ${fmtBrl(oVal)} | Iohanna: ${fmtBrl(iVal)}`;
-  });
-
-  const header = clientLabel ? `Divisão para *${clientLabel}*:` : 'Cálculo da divisão de ganhos:';
-  await replySelf(
-    event,
-    `${header}\n\n${lines.join('\n')}\n\n💰 *Bruto Total:* ${fmtBrl(totalGross)}\n• *Orion:* *${fmtBrl(totalOrion)}*\n• *Iohanna:* *${fmtBrl(totalIohanna)}*`
-  );
-  return true;
 }
 
 type VerifiedSaleItem = {
@@ -3258,377 +1505,1998 @@ function parseRequestedDateRange(question: string): { startDateKey: string; endD
   return null;
 }
 
-async function tryDirectSimpleFinanceReply(
-  event: IncomingWhatsAppMessageEvent,
-  userQuestion: string,
-  historyText: string,
-  speakerName: 'Orion' | 'Iohanna'
-): Promise<boolean> {
-  const q = userQuestion.trim().toLowerCase();
-  const onlyMonthly = speakerName === 'Iohanna';
+type AdminToolCtx = {
+  event: IncomingWhatsAppMessageEvent;
+  speakerName: 'Orion' | 'Iohanna';
+  onlyMonthly: boolean;
+};
 
-  // Perguntas complexas/abertas (ex: "explique por que", "projeção", "lixeira", "credenciais", "comparar") vão para a análise completa
-  if (/\b(explique|por\s*qu[eê]|pq\b|lixeira|proje[cç][aã]o|credencia|capacidade|etiqueta|lead|ec2|gemini)\b/i.test(q)) {
-    return false;
-  }
+function serializeClientSummary(client: any, credsById: Map<string, any>, onlyMonthly: boolean) {
+  const rawSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+  const subs = onlyMonthly ? filterMonthlySubs(rawSubs, client.duration_months || 1) : rawSubs;
+  const gp = (client.game_progress || {}) as Record<string, any>;
+  const manual = (client.manual_credentials || {}) as Record<string, string>;
 
-  const s = await buildLiveFinanceSnapshot(onlyMonthly);
-  const lastTurns = historyText.split('\n').slice(-4).join('\n').toLowerCase();
+  const parsedSubs = subs.map((raw) => {
+    const p = raw.split('|');
+    const canonical = getCanonicalServiceKey(p[0]);
+    const serviceName = CANONICAL_TO_NAME[canonical] || p[0];
+    const startIso = p[1] || '';
+    const dur = Math.max(1, parseInt(p[3] || String(client.duration_months || 1)) || 1);
+    const exp = calculateExpiry(startIso, dur);
+    const daysLeft = getDaysRemaining(exp);
+    const tol = p[4] || '';
+    const paidAt = p[5] || '';
+    const assignedCredId = getAssignedCredId(manual, serviceName);
+    const cred = assignedCredId ? credsById.get(assignedCredId) : null;
+    return {
+      appKey: canonical,
+      serviceName,
+      durationMonths: dur,
+      startDateBr: !Number.isNaN(new Date(startIso).getTime()) ? new Date(startIso).toLocaleDateString('pt-BR') : null,
+      expiryDateBr: exp.toLocaleDateString('pt-BR'),
+      expiryIso: getBrasiliaDateKey(exp),
+      daysRemaining: daysLeft,
+      status: daysLeft > 0 ? `faltam ${daysLeft}d` : daysLeft === 0 ? 'vence HOJE' : `vencida há ${Math.abs(daysLeft)}d`,
+      toleranceBr: tol && !Number.isNaN(new Date(tol).getTime()) ? new Date(tol).toLocaleDateString('pt-BR') : null,
+      paidAtBr: paidAt && !Number.isNaN(new Date(paidAt).getTime()) ? new Date(paidAt).toLocaleDateString('pt-BR') : null,
+      credentialEmail: cred?.email || null,
+      credentialPassword: cred?.password || null
+    };
+  });
 
-  // 1) A RECEBER nos próximos X dias
-  const recMatch = q.match(/\b(?:a\s+receber|vencendo|vai\s+entrar|entradas?)\b.*?(?:pr[oó]ximos?\s+(\d{1,2})\s*dias?|\b(hoje)\b)/i);
-  if (recMatch) {
-    const days = recMatch[2] ? 0 : Math.min(30, Math.max(1, parseInt(recMatch[1] || '7', 10)));
-    const win = s.sumWindow(0, days);
-    const title = days === 0 ? 'A Receber Hoje' : `A Receber nos Próximos ${days} Dias`;
-    await replySelf(
-      event,
-      `📅 *${title}* (${win.count} assinatura(s) vencendo)\n\n• *Bruto Total:* *${fmtBrl(win.gross)}*\n• *Orion:* *${fmtBrl(win.orion)}*\n• *Iohanna:* *${fmtBrl(win.iohanna)}*`
-    );
-    return true;
-  }
-
-  // 2) VENDAS / RENOVAÇÕES / LUCRO DE UMA DATA OU PERÍODO ("hoje", "ontem", "dia 05/12", "do dia 3 pra cá", ou follow-up curto "os de hoje" / "e o bruto?" / "me dê o resultado")
-  let range = parseRequestedDateRange(userQuestion);
-  if (!range && q.length <= 45 && /\b(hoje|ontem|resultado|e\s+o\s+bruto|e\s+o\s+l[ií]quido|quais\s+contas|quem\s+pagou|quem\s+renovou)\b/i.test(q)) {
-    range = parseRequestedDateRange(lastTurns);
-  }
-
-  if (range) {
-    let logsForRange = s.logs;
-    const rangeStartMs = new Date(`${range.startDateKey}T00:00:00-03:00`).getTime();
-    if (!Number.isNaN(rangeStartMs) && Date.now() - rangeStartMs > 58 * 86400_000) {
-      const { data } = await supabase
-        .from('history_logs')
-        .select('action,details,created_at')
-        .gte('created_at', new Date(`${range.startDateKey}T00:00:00-03:00`).toISOString())
-        .lte('created_at', new Date(`${range.endDateKey}T23:59:59-03:00`).toISOString());
-      if (Array.isArray(data)) logsForRange = data;
-    }
-
-    const period = computeVerifiedSalesForRange({
-      startDateKey: range.startDateKey,
-      endDateKey: range.endDateKey,
-      allClients: s.allClients,
-      logs: logsForRange,
-      totalAccountCosts: s.totalAccountCosts,
-      orionMonthlyCosts: s.orionCosts,
-      iohannaMonthlyCosts: s.iohannaCosts,
-      onlyMonthly
-    });
-
-    const wantsClientList = /\b(quais|todas\s+as\s+contas|quem\s+(?:pagou|renovou|comprou)|lista|nomes|detalh)\b/i.test(q);
-    const wantsNewClients = /\b(clientes?\s+nov[oa]s?|nov[oa]s?\s+clientes?|entraram)\b/i.test(q);
-
-    const header = `📊 *Financeiro — ${range.label}*\n• Vendas/Renovações: *${period.salesCount}* (${period.uniqueClientsCount} cliente(s))${wantsNewClients || period.newClientsCount > 0 ? ` | Novos cadastros: *${period.newClientsCount}*` : ''}`;
-
-    const summaryBlock = [
-      `💰 *Total Geral:* Bruto *${fmtBrl(period.totalGross)}* | Líquido *${fmtBrl(period.totalNet)}*`,
-      `• *Orion:* Bruto *${fmtBrl(period.orionGross)}* | Líquido *${fmtBrl(period.orionNet)}*`,
-      `• *Iohanna:* Bruto *${fmtBrl(period.iohannaGross)}* | Líquido *${fmtBrl(period.iohannaNet)}*`,
-      `_(Custo das contas no período: ${fmtBrl(period.periodCost)} — Orion ${fmtBrl(period.orionCost)} / Iohanna ${fmtBrl(period.iohannaCost)})_`
-    ].join('\n');
-
-    if (wantsClientList && period.items.length > 0) {
-      const listLines = period.items.map(
-        (it, idx) => `${idx + 1}. *${it.clientName}* (${it.phoneNumber}) — ${it.serviceName} (${fmtBrl(it.gross)})`
-      );
-      await replySelfChunked(event, `${header}\n\n${summaryBlock}\n\n📋 *Contas vendidas/renovadas:*\n${listLines.join('\n')}`);
-      return true;
-    }
-
-    await replySelf(event, `${header}\n\n${summaryBlock}`);
-    return true;
-  }
-
-  // 3) RESUMO MENSAL ATUAL (renda mensal, lucro líquido mensal, bruto/líquido meu e da Iohanna)
-  if (/\b(renda|lucro|faturamento|receita|financeiro|valores?\s+l[ií]quidos?|bruto|resumo|mensal|resultado)\b/i.test(q)) {
-    const msg = [
-      `📊 *Financeiro Mensal Atual* (${s.activeSubCount} assinaturas mensais ativas)`,
-      ``,
-      `💰 *Total Geral:* Bruto *${fmtBrl(s.grossRevenue)}* | Custos *${fmtBrl(s.totalAccountCosts)}* | Líquido *${fmtBrl(s.netProfitNoAds)}*`,
-      ``,
-      `• *Orion:* Bruto *${fmtBrl(s.orionRevenue)}* | Custos *${fmtBrl(s.orionCosts)}* | Líquido *${fmtBrl(s.orionProfitNoAds)}*`,
-      `• *Iohanna:* Bruto *${fmtBrl(s.iohannaRevenue)}* | Custos *${fmtBrl(s.iohannaCosts)}* | Líquido *${fmtBrl(s.iohannaProfitNoAds)}*`
-    ].join('\n');
-    await replySelf(event, msg);
-    return true;
-  }
-
-  return false;
+  return {
+    id: client.id,
+    name: client.client_name || 'Sem nome',
+    phone: client.phone_number || '',
+    deleted: Boolean(client.deleted),
+    observation: gp._observation ? String(gp._observation) : null,
+    deletedAtBr:
+      client.deleted && gp._deleted_at && !Number.isNaN(new Date(gp._deleted_at).getTime())
+        ? new Date(gp._deleted_at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })
+        : null,
+    deleteMode: client.deleted ? (gp._manual_deleted ? 'manual' : 'automatico') : null,
+    expiredAtBr:
+      gp._expired_at && !Number.isNaN(new Date(gp._expired_at).getTime())
+        ? new Date(gp._expired_at).toLocaleDateString('pt-BR')
+        : null,
+    labels: client.phone_number ? getChatLabelsForContact(client.phone_number) : [],
+    subscriptions: parsedSubs
+  };
 }
 
-async function executeDeepTriangulatedQuery(
-  event: IncomingWhatsAppMessageEvent,
-  userQuestion: string,
-  historyText: string,
-  speakerName: 'Orion' | 'Iohanna',
-  conversational = false
-) {
+async function resolveClientForTool(params: {
+  clientId?: string | null;
+  clientName?: string | null;
+  phoneNumber?: string | null;
+  phoneSuffix?: string | null;
+  onlyMonthly: boolean;
+}): Promise<{ ok: true; client: any } | { ok: false; error: string; message: string; choices?: any[] }> {
+  let client: any = null;
+
+  if (params.clientId && String(params.clientId).trim()) {
+    const { data } = await supabase
+      .from('clients')
+      .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials,game_progress,created_at,purchase_date')
+      .eq('id', String(params.clientId).trim())
+      .maybeSingle();
+    if (data) client = data;
+  }
+
+  const fullDigits = String(params.phoneNumber || '').replace(/\D/g, '');
+  if (!client && fullDigits.length >= 8) {
+    client = await findClientByExactPhoneDigits(fullDigits);
+  }
+
+  if (!client) {
+    const effectiveSuffix = params.phoneSuffix || (fullDigits.length >= 4 ? fullDigits.slice(-4) : null);
+    if (!params.clientName && !effectiveSuffix) {
+      return {
+        ok: false,
+        error: 'MISSING_IDENTIFIER',
+        message: 'Falta informar o clientId, nome, telefone ou últimos 4 dígitos da cliente.'
+      };
+    }
+    const matches = await searchClients({ clientName: params.clientName, phoneSuffix: effectiveSuffix });
+    if (matches.length === 0) {
+      return {
+        ok: false,
+        error: 'CLIENT_NOT_FOUND',
+        message: `Nenhuma cliente encontrada para "${params.clientName || effectiveSuffix}".`
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        error: 'MULTIPLE_CLIENTS',
+        message: `Encontrei ${matches.length} clientes parecidas. Peça para o admin escolher uma da lista.`,
+        choices: matches.slice(0, 8).map((c, idx) => ({
+          index: idx + 1,
+          id: c.id,
+          name: c.client_name || 'Sem nome',
+          phone: c.phone_number,
+          deleted: Boolean(c.deleted)
+        }))
+      };
+    }
+    client = matches[0];
+  }
+
+  if (params.onlyMonthly) {
+    const rawSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+    if (rawSubs.length > 0 && filterMonthlySubs(rawSubs, client.duration_months || 1).length === 0) {
+      return {
+        ok: false,
+        error: 'FORBIDDEN_NON_MONTHLY',
+        message: 'Iohanna não tem permissão para consultar ou alterar contas não mensais/anuais.'
+      };
+    }
+  }
+
+  return { ok: true, client };
+}
+
+function buildAdminToolDeclarations(speakerName: 'Orion' | 'Iohanna'): GeminiFunctionDeclaration[] {
+  const appsEnum = ['viki', 'iqiyi', 'wetv', 'kocowa', 'dramabox', 'youku'];
+  const baseTools: GeminiFunctionDeclaration[] = [
+    {
+      name: 'search_clients',
+      description: 'Busca clientes ativos ou na lixeira por nome, telefone, final de número ou filtro de vencimento/novos cadastros.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientName: { type: 'STRING', description: 'Nome ou parte do nome da cliente.' },
+          phoneNumber: { type: 'STRING', description: 'Telefone completo ou parcial.' },
+          phoneSuffix: { type: 'STRING', description: 'Últimos 4 dígitos do WhatsApp.' },
+          filter: {
+            type: 'STRING',
+            enum: ['all_active', 'trash', 'expiring_today', 'expiring_soon_7d', 'expired_recently', 'new_today'],
+            description: 'Filtro opcional de listagem quando não buscar um nome específico.'
+          },
+          limit: { type: 'INTEGER', description: 'Máximo de resultados (padrão 25).' }
+        }
+      }
+    },
+    {
+      name: 'get_client_details',
+      description: 'Obtém ficha completa de UMA cliente (apps, vencimentos, lixeira, histórico history_logs, etiquetas e credenciais e-mail/senha).',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientId: { type: 'STRING' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' }
+        }
+      }
+    },
+    {
+      name: 'create_client',
+      description: 'Cria uma nova cliente no Supabase (com ou sem aplicativos ativados juntos).',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING', description: 'Número com DDD (obrigatório para cadastro novo).' },
+          apps: { type: 'ARRAY', items: { type: 'STRING', enum: appsEnum } },
+          durationMonths: { type: 'INTEGER', description: 'Duração em meses (padrão 1).' }
+        },
+        required: ['phoneNumber']
+      }
+    },
+    {
+      name: 'update_subscription_date',
+      description: 'Define EXATAMENTE a data de vencimento OU a data de compra/início de um app (ou de todos os apps da cliente com apps=[]). NUNCA use add_or_renew_apps quando o admin especificar uma data!',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientId: { type: 'STRING' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' },
+          apps: {
+            type: 'ARRAY',
+            items: { type: 'STRING', enum: appsEnum },
+            description: 'Lista de apps a alterar. Deixe vazio [] para alterar todos os apps que a cliente já possui.'
+          },
+          dateType: { type: 'STRING', enum: ['expiry', 'purchase'], description: 'Se a data informada é de vencimento ("expiry") ou de compra ("purchase").' },
+          targetDate: { type: 'STRING', description: 'Data desejada em DD/MM/AAAA ou AAAA-MM-DD.' }
+        },
+        required: ['dateType', 'targetDate']
+      }
+    },
+    {
+      name: 'adjust_subscription_days',
+      description: 'Adiciona (+N) ou remove (-N) dias específicos do vencimento de um ou mais apps (ou de todos os apps com apps=[]).',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientId: { type: 'STRING' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' },
+          apps: {
+            type: 'ARRAY',
+            items: { type: 'STRING', enum: appsEnum },
+            description: 'Deixe vazio [] para ajustar todos os apps da cliente.'
+          },
+          daysDelta: { type: 'INTEGER', description: 'Número inteiro de dias a somar (positivo) ou remover (negativo).' }
+        },
+        required: ['daysDelta']
+      }
+    },
+    {
+      name: 'add_or_renew_apps',
+      description: 'Adiciona novos apps ou renova (+30*meses dias) apps existentes de uma cliente. NÃO use quando for data específica ou ajuste de dias.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientId: { type: 'STRING' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' },
+          apps: { type: 'ARRAY', items: { type: 'STRING', enum: appsEnum } },
+          mode: { type: 'STRING', enum: ['add', 'renew'] },
+          durationMonths: { type: 'INTEGER' }
+        },
+        required: ['apps', 'mode']
+      }
+    },
+    {
+      name: 'remove_apps',
+      description: 'Remove aplicativo(s) específico(s) da assinatura de uma cliente.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientId: { type: 'STRING' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' },
+          apps: { type: 'ARRAY', items: { type: 'STRING', enum: appsEnum } }
+        },
+        required: ['apps']
+      }
+    },
+    {
+      name: 'update_client_profile',
+      description: 'Edita dados do perfil da cliente: renomear, mudar telefone, definir/remover data de tolerância, mudar duração em meses, editar/limpar observação, restaurar da lixeira ou trocar/vincular credencial.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientId: { type: 'STRING' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' },
+          apps: { type: 'ARRAY', items: { type: 'STRING', enum: appsEnum } },
+          newClientName: { type: 'STRING' },
+          newPhoneNumber: { type: 'STRING' },
+          toleranceDate: { type: 'STRING', description: 'Data de tolerância DD/MM/AAAA ou AAAA-MM-DD.' },
+          clearTolerance: { type: 'BOOLEAN' },
+          newDurationMonths: { type: 'INTEGER' },
+          observationText: { type: 'STRING' },
+          clearObservation: { type: 'BOOLEAN' },
+          restoreFromTrash: { type: 'BOOLEAN' },
+          swapCredential: { type: 'BOOLEAN', description: 'Se true, troca para outra credencial visível com menos clientes.' },
+          targetCredentialEmail: { type: 'STRING', description: 'E-mail específico de credencial para vincular à cliente.' }
+        }
+      }
+    },
+    {
+      name: 'move_to_trash',
+      description: 'Move uma cliente manualmente para a lixeira no Supabase.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientId: { type: 'STRING' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' }
+        }
+      }
+    },
+    {
+      name: 'undo_last_change',
+      description: 'Reverte/desfaz no banco Supabase a última alteração feita em cliente (usando snapshot salvo em disco).',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' }
+        }
+      }
+    },
+    {
+      name: 'get_app_credential',
+      description: 'Busca uma credencial disponível do pool do sistema para um app específico (aleatória, com menos clientes conectados ou lista completa).',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          app: { type: 'STRING', enum: appsEnum },
+          selectionMode: { type: 'STRING', enum: ['least_used', 'random', 'list_all'] }
+        },
+        required: ['app']
+      }
+    },
+    {
+      name: 'send_to_client',
+      description: 'Envia credenciais (em mensagens separadas fáceis de copiar e colar) OU uma mensagem personalizada diretamente no WhatsApp de uma cliente/número.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientId: { type: 'STRING' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' },
+          apps: { type: 'ARRAY', items: { type: 'STRING', enum: appsEnum } },
+          sendMode: { type: 'STRING', enum: ['credentials', 'custom_message'] },
+          customMessage: { type: 'STRING' },
+          targetCredentialEmail: { type: 'STRING' }
+        },
+        required: ['sendMode']
+      }
+    },
+    {
+      name: 'connect_tv',
+      description: 'Inicia a conexão automática da TV (Viki ou iQIYI) de uma cliente com código de TV.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientId: { type: 'STRING' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' },
+          app: { type: 'STRING', enum: ['viki', 'iqiyi'] },
+          tvCode: { type: 'STRING' },
+          tvModel: { type: 'STRING', enum: ['samsung', 'lg', 'android'] }
+        },
+        required: ['app', 'tvCode']
+      }
+    },
+    {
+      name: 'get_finance_report',
+      description: 'Calcula e retorna dados financeiros oficiais e exatos: faturamento mensal atual, vendas/renovações de hoje/ontem/data ou período, valores a receber nos próximos X dias, e cálculo de comissão Orion/Iohanna.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          mode: { type: 'STRING', enum: ['monthly', 'date_or_range', 'receivables', 'commission'] },
+          dateOrRange: { type: 'STRING', description: 'Ex: "hoje", "ontem", "05/12", "do dia 3 pra cá", "últimos 7 dias".' },
+          receivablesDays: { type: 'INTEGER', description: 'Dias à frente para a receber (0 a 30).' },
+          includeClientList: { type: 'BOOLEAN', description: 'Se true, retorna a lista de clientes/apps que compõem o cálculo.' },
+          apps: { type: 'ARRAY', items: { type: 'STRING', enum: appsEnum } },
+          isPromotional: { type: 'BOOLEAN' },
+          splitPrimary: { type: 'NUMBER' },
+          splitSecondary: { type: 'NUMBER' }
+        },
+        required: ['mode']
+      }
+    },
+    {
+      name: 'read_whatsapp_chat',
+      description: 'Lê o histórico de conversa do WhatsApp Business de um contato/cliente (incluindo áudios transcritos e imagens), etiquetas e status no banco.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' }
+        }
+      }
+    },
+    {
+      name: 'manage_chat_label',
+      description: 'Aplica ou remove uma etiqueta do WhatsApp Business (ACOMPANHAR, Cobrança, Atenção, Promoção, etc.) em uma cliente ou número.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          clientId: { type: 'STRING' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' },
+          labelName: { type: 'STRING' },
+          labelAction: { type: 'STRING', enum: ['add', 'remove'] }
+        },
+        required: ['labelName', 'labelAction']
+      }
+    },
+    {
+      name: 'acompanhar_review',
+      description: 'Analisa contatos com determinada etiqueta (padrão ACOMPANHAR) ou conversas sem resposta, gerando relatório contextual e rascunhos para aprovação.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          labelName: { type: 'STRING' },
+          onlyUnanswered: { type: 'BOOLEAN' },
+          customInstruction: { type: 'STRING' }
+        }
+      }
+    },
+    {
+      name: 'acompanhar_send',
+      description: 'Dispara as mensagens aprovadas do plano pendente de ACOMPANHAR gerado por acompanhar_review.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          includeIndices: { type: 'ARRAY', items: { type: 'INTEGER' } },
+          excludeIndices: { type: 'ARRAY', items: { type: 'INTEGER' } }
+        }
+      }
+    },
+    {
+      name: 'get_system_status',
+      description: 'Consulta status ao vivo do WhatsApp, agendador automático, logs de cobrança, leads pendentes, consumo EC2/Gemini e credenciais vencendo em <= 5 dias.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          includeExpiringCreds: { type: 'BOOLEAN' },
+          includeLeadsPreview: { type: 'BOOLEAN' },
+          includeRecentChats: { type: 'BOOLEAN' }
+        }
+      }
+    }
+  ];
+
+  if (speakerName === 'Orion') {
+    baseTools.push(
+      {
+        name: 'manage_system_credential',
+        description: 'Gerencia contas/credenciais globais do sistema (criar, alterar senha, ocultar/exibir, renovar ciclo de validade em published_at ou excluir). Exclusivo Orion.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            credentialMode: { type: 'STRING', enum: ['update_password', 'create', 'toggle_visibility', 'renew_cycle', 'delete'] },
+            app: { type: 'STRING', enum: appsEnum },
+            credentialEmail: { type: 'STRING' },
+            newPassword: { type: 'STRING' },
+            isVisible: { type: 'BOOLEAN' },
+            targetDate: { type: 'STRING' }
+          },
+          required: ['credentialMode', 'credentialEmail']
+        }
+      },
+      {
+        name: 'update_scheduler_config',
+        description: 'Altera configurações do agendador automático (pausar/ativar cobranças, reativação, promoção cliente, limites diários e preços). Exclusivo Orion.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            enabled: { type: 'BOOLEAN' },
+            enableReminder: { type: 'BOOLEAN' },
+            enableDue: { type: 'BOOLEAN' },
+            enableFollowup: { type: 'BOOLEAN' },
+            enableReactivation: { type: 'BOOLEAN' },
+            reactivationDailyLimit: { type: 'INTEGER' },
+            reactivationStep2Price: { type: 'NUMBER' },
+            reactivationStep3Price: { type: 'NUMBER' },
+            enableClientPromo: { type: 'BOOLEAN' },
+            clientPromoDailyLimit: { type: 'INTEGER' },
+            clientPromoDiscountPercent: { type: 'NUMBER' }
+          }
+        }
+      },
+      {
+        name: 'manage_admin_learnings',
+        description: 'Adiciona, lista ou remove regras e aprendizados permanentes ensinados pelo Orion.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            mode: { type: 'STRING', enum: ['add', 'list', 'remove'] },
+            text: { type: 'STRING', description: 'Regra curta e clara para salvar ou termo/índice para remover.' }
+          },
+          required: ['mode']
+        }
+      }
+    );
+  }
+
+  return baseTools;
+}
+
+async function executeAdminToolCall(
+  toolName: string,
+  rawArgs: Record<string, any>,
+  ctx: AdminToolCtx
+): Promise<Record<string, any>> {
+  const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+  const { event, speakerName, onlyMonthly } = ctx;
+
+  if (onlyMonthly && Number(args.durationMonths || args.newDurationMonths || 1) > 1) {
+    return {
+      ok: false,
+      error: 'FORBIDDEN_NON_MONTHLY',
+      message: 'Iohanna não tem permissão para criar ou gerenciar contas não mensais/anuais.'
+    };
+  }
+
+  switch (toolName) {
+    case 'search_clients': {
+      const [{ data: clientsData }, { data: credsData }] = await Promise.all([
+        supabase
+          .from('clients')
+          .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials,game_progress,created_at,purchase_date')
+          .order('deleted', { ascending: true }),
+        supabase.from('credentials').select('id,service,email,password,is_visible')
+      ]);
+      const allClients = Array.isArray(clientsData) ? clientsData : [];
+      const credsById = new Map<string, any>();
+      for (const c of Array.isArray(credsData) ? credsData : []) credsById.set(String(c.id), c);
+
+      let matched = allClients;
+      if (onlyMonthly) {
+        matched = matched.filter((c: any) => {
+          const raw = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
+          return raw.length === 0 || filterMonthlySubs(raw, c.duration_months || 1).length > 0;
+        });
+      }
+
+      const nameQ = String(args.clientName || '').trim().toLowerCase();
+      const fullPhone = String(args.phoneNumber || '').replace(/\D/g, '');
+      const sfx = String(args.phoneSuffix || '').replace(/\D/g, '');
+      const filter = String(args.filter || '').trim();
+      const todayKey = getBrasiliaDateKey();
+
+      if (fullPhone.length >= 8) {
+        const variants = new Set(getPhoneDigitsVariants(fullPhone));
+        matched = matched.filter((c: any) =>
+          getPhoneDigitsVariants(String(c.phone_number || '').replace(/\D/g, '')).some((v) => variants.has(v))
+        );
+      } else if (nameQ || sfx) {
+        matched = matched.filter((c: any) => {
+          const d = String(c.phone_number || '').replace(/\D/g, '');
+          const n = String(c.client_name || '').trim().toLowerCase();
+          if (sfx && !d.endsWith(sfx)) return false;
+          if (nameQ && !n.includes(nameQ)) return false;
+          return true;
+        });
+      } else if (filter === 'trash') {
+        matched = matched.filter((c: any) => c.deleted);
+      } else if (filter === 'all_active') {
+        matched = matched.filter((c: any) => !c.deleted);
+      } else if (filter === 'new_today') {
+        matched = matched.filter(
+          (c: any) => !c.deleted && c.created_at && getBrasiliaDateKey(new Date(c.created_at)) === todayKey
+        );
+      } else if (filter === 'expiring_today' || filter === 'expiring_soon_7d' || filter === 'expired_recently') {
+        matched = matched.filter((c: any) => {
+          if (c.deleted) return false;
+          const raw = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
+          const subs = onlyMonthly ? filterMonthlySubs(raw, c.duration_months || 1) : raw;
+          return subs.some((s) => {
+            const p = s.split('|');
+            const dur = Math.max(1, parseInt(p[3] || String(c.duration_months || 1)) || 1);
+            const dLeft = getDaysRemaining(calculateExpiry(p[1], dur));
+            if (filter === 'expiring_today') return dLeft === 0;
+            if (filter === 'expiring_soon_7d') return dLeft >= 0 && dLeft <= 7;
+            return dLeft < 0 && dLeft >= -7;
+          });
+        });
+      }
+
+      const limit = Math.min(50, Math.max(1, Number(args.limit || 25)));
+      return {
+        ok: true,
+        totalMatched: matched.length,
+        clients: matched.slice(0, limit).map((c) => serializeClientSummary(c, credsById, onlyMonthly))
+      };
+    }
+
+    case 'get_client_details': {
+      const resolved = await resolveClientForTool({
+        clientId: args.clientId,
+        clientName: args.clientName,
+        phoneNumber: args.phoneNumber,
+        phoneSuffix: args.phoneSuffix,
+        onlyMonthly
+      });
+      if (!resolved.ok) return resolved;
+
+      const [{ data: credsData }, { data: logsData }] = await Promise.all([
+        supabase.from('credentials').select('id,service,email,password,is_visible'),
+        supabase.from('history_logs').select('action,details,created_at').order('created_at', { ascending: false }).limit(120)
+      ]);
+      const credsById = new Map<string, any>();
+      for (const c of Array.isArray(credsData) ? credsData : []) credsById.set(String(c.id), c);
+
+      const summary = serializeClientSummary(resolved.client, credsById, onlyMonthly);
+      const clientNameLow = summary.name.toLowerCase();
+      const phoneLast4 = summary.phone.replace(/\D/g, '').slice(-4);
+      const recentLogs = (Array.isArray(logsData) ? logsData : [])
+        .filter((l: any) => {
+          const det = String(l.details || '').toLowerCase();
+          return (clientNameLow.length >= 3 && det.includes(clientNameLow)) || (phoneLast4.length === 4 && det.includes(phoneLast4));
+        })
+        .slice(0, 6)
+        .map((l: any) => `${new Date(l.created_at).toLocaleDateString('pt-BR')} [${l.action}]: ${String(l.details || '').slice(0, 120)}`);
+
+      return { ok: true, client: summary, recentLogs };
+    }
+
+    case 'create_client': {
+      const rawPhone = String(args.phoneNumber || '').replace(/\D/g, '');
+      if (rawPhone.length < 8) {
+        return { ok: false, error: 'INVALID_PHONE', message: 'Informe um número de WhatsApp válido com DDD.' };
+      }
+      const existing = await findClientByExactPhoneDigits(rawPhone);
+      if (existing) {
+        return {
+          ok: false,
+          error: 'ALREADY_EXISTS',
+          message: `Já existe cadastro com este número: ${existing.client_name || 'Sem nome'} (${existing.phone_number}). Use add_or_renew_apps com o id="${existing.id}" se quiser ativar apps nele.`
+        };
+      }
+      const formattedPhone = formatBrazilianPhone(rawPhone);
+      const displayName = formatClientDisplayName(String(args.clientName || ''));
+      const months = Math.max(1, Number(args.durationMonths || 1));
+
+      const { data: created, error } = await supabase
+        .from('clients')
+        .insert({
+          client_name: displayName,
+          phone_number: formattedPhone,
+          subscriptions: [],
+          duration_months: months,
+          deleted: false,
+          manual_credentials: {},
+          game_progress: {}
+        })
+        .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials,game_progress')
+        .single();
+
+      if (error || !created) {
+        return { ok: false, error: 'DB_ERROR', message: error?.message || 'Erro ao criar perfil' };
+      }
+
+      const apps: string[] = Array.isArray(args.apps) ? args.apps : [];
+      if (apps.length > 0) {
+        const addRes = await executeAdminToolCall(
+          'add_or_renew_apps',
+          { clientId: created.id, apps, mode: 'add', durationMonths: months },
+          ctx
+        );
+        return { ok: true, createdNewProfile: true, clientId: created.id, phone: created.phone_number, appsResult: addRes };
+      }
+
+      return { ok: true, createdNewProfile: true, clientId: created.id, name: created.client_name, phone: created.phone_number };
+    }
+
+    case 'update_subscription_date': {
+      const resolved = await resolveClientForTool({
+        clientId: args.clientId,
+        clientName: args.clientName,
+        phoneNumber: args.phoneNumber,
+        phoneSuffix: args.phoneSuffix,
+        onlyMonthly
+      });
+      if (!resolved.ok) return resolved;
+
+      const client = resolved.client;
+      const targetDate = parseAdminTargetDate(args.targetDate, String(args.targetDate || ''));
+      if (!targetDate) {
+        return { ok: false, error: 'INVALID_DATE', message: 'Data inválida. Informe DD/MM/AAAA.' };
+      }
+
+      const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+      if (subs.length === 0) {
+        return { ok: false, error: 'NO_SUBSCRIPTIONS', message: `${client.client_name || client.phone_number} não possui assinaturas.` };
+      }
+
+      const appsArr: string[] = Array.isArray(args.apps) ? args.apps : [];
+      const filterKeys = appsArr.length > 0 ? new Set(appsArr.map((a) => getCanonicalServiceKey(a))) : null;
+      const dateType = args.dateType === 'purchase' ? 'purchase' : 'expiry';
+      const updatedApps: any[] = [];
+
+      for (let i = 0; i < subs.length; i++) {
+        const parts = subs[i].split('|');
+        const canonical = getCanonicalServiceKey(parts[0]);
+        if (filterKeys && !filterKeys.has(canonical)) continue;
+        const duration = Math.max(1, parseInt(parts[3] || String(client.duration_months || 1)) || 1);
+        if (onlyMonthly && duration > 1) continue;
+
+        const newStart = new Date(targetDate);
+        if (dateType === 'expiry') {
+          newStart.setDate(newStart.getDate() - duration * 30);
+        }
+        const newStartIso = newStart.toISOString();
+        const resultingExpiry = calculateExpiry(newStartIso, duration);
+        subs[i] = `${parts[0]}|${newStartIso}|${parts[2] || '0'}|${duration}|${parts[4] || ''}|${newStartIso}`;
+        updatedApps.push({
+          service: CANONICAL_TO_NAME[canonical] || parts[0],
+          durationMonths: duration,
+          newStartDateBr: newStart.toLocaleDateString('pt-BR'),
+          newExpiryDateBr: resultingExpiry.toLocaleDateString('pt-BR'),
+          daysRemaining: getDaysRemaining(resultingExpiry)
+        });
+      }
+
+      if (updatedApps.length === 0) {
+        return {
+          ok: false,
+          error: 'APP_NOT_FOUND',
+          message: `App não encontrado na conta de ${client.client_name || client.phone_number}. Apps atuais: ${subs.map((s) => s.split('|')[0]).join(', ')}`
+        };
+      }
+
+      recordClientUndoSnapshot(client, `Alteração de data (${targetDate.toLocaleDateString('pt-BR')})`);
+      const progress = { ...(client.game_progress || {}) };
+      const hasAnyActive = subs.some((s) => {
+        const p = s.split('|');
+        return isSubscriptionActiveNow(p[1], parseInt(p[3] || String(client.duration_months || 1)) || 1, p[4]);
+      });
+      if (hasAnyActive) {
+        delete progress._manual_deleted;
+        delete progress._deleted_at;
+      }
+
+      const { error } = await supabase
+        .from('clients')
+        .update({
+          subscriptions: subs,
+          deleted: hasAnyActive ? false : client.deleted,
+          game_progress: progress
+        })
+        .eq('id', client.id);
+
+      if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
+      await cleanupChargeLabelsIfUpToDate(client.phone_number, subs, client.duration_months || 1);
+      return { ok: true, clientName: client.client_name, phone: client.phone_number, updatedApps };
+    }
+
+    case 'adjust_subscription_days': {
+      const resolved = await resolveClientForTool({
+        clientId: args.clientId,
+        clientName: args.clientName,
+        phoneNumber: args.phoneNumber,
+        phoneSuffix: args.phoneSuffix,
+        onlyMonthly
+      });
+      if (!resolved.ok) return resolved;
+
+      const client = resolved.client;
+      const delta = parseDaysDeltaFromText(typeof args.daysDelta === 'number' ? args.daysDelta : null, '');
+      if (!delta) {
+        return { ok: false, error: 'INVALID_DAYS', message: 'daysDelta deve ser inteiro diferente de zero.' };
+      }
+
+      const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+      if (subs.length === 0) {
+        return { ok: false, error: 'NO_SUBSCRIPTIONS', message: `${client.client_name || client.phone_number} não possui assinaturas.` };
+      }
+
+      const appsArr: string[] = Array.isArray(args.apps) ? args.apps : [];
+      const filterKeys = appsArr.length > 0 ? new Set(appsArr.map((a) => getCanonicalServiceKey(a))) : null;
+      const updatedApps: any[] = [];
+
+      for (let i = 0; i < subs.length; i++) {
+        const parts = subs[i].split('|');
+        const canonical = getCanonicalServiceKey(parts[0]);
+        if (filterKeys && !filterKeys.has(canonical)) continue;
+        const duration = Math.max(1, parseInt(parts[3] || String(client.duration_months || 1)) || 1);
+        if (onlyMonthly && duration > 1) continue;
+
+        const baseStart = Number.isNaN(new Date(parts[1]).getTime()) ? new Date() : new Date(parts[1]);
+        const oldExpiry = calculateExpiry(baseStart.toISOString(), duration);
+        const newStart = new Date(baseStart);
+        newStart.setDate(newStart.getDate() + delta);
+        const newStartIso = newStart.toISOString();
+        const newExpiry = calculateExpiry(newStartIso, duration);
+
+        subs[i] = `${parts[0]}|${newStartIso}|${parts[2] || '0'}|${duration}|${parts[4] || ''}|${parts[5] || newStartIso}`;
+        updatedApps.push({
+          service: CANONICAL_TO_NAME[canonical] || parts[0],
+          daysDelta: delta,
+          oldExpiryDateBr: oldExpiry.toLocaleDateString('pt-BR'),
+          newExpiryDateBr: newExpiry.toLocaleDateString('pt-BR'),
+          daysRemaining: getDaysRemaining(newExpiry)
+        });
+      }
+
+      if (updatedApps.length === 0) {
+        return {
+          ok: false,
+          error: 'APP_NOT_FOUND',
+          message: `App não encontrado. Apps atuais: ${subs.map((s) => s.split('|')[0]).join(', ')}`
+        };
+      }
+
+      recordClientUndoSnapshot(client, `Ajuste de ${delta > 0 ? `+${delta}` : delta} dia(s)`);
+      const progress = { ...(client.game_progress || {}) };
+      const hasAnyActive = subs.some((s) => {
+        const p = s.split('|');
+        return isSubscriptionActiveNow(p[1], parseInt(p[3] || String(client.duration_months || 1)) || 1, p[4]);
+      });
+      if (hasAnyActive) {
+        delete progress._manual_deleted;
+        delete progress._deleted_at;
+      }
+
+      const { error } = await supabase
+        .from('clients')
+        .update({
+          subscriptions: subs,
+          deleted: hasAnyActive ? false : client.deleted,
+          game_progress: progress
+        })
+        .eq('id', client.id);
+
+      if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
+      await cleanupChargeLabelsIfUpToDate(client.phone_number, subs, client.duration_months || 1);
+      return { ok: true, clientName: client.client_name, phone: client.phone_number, updatedApps };
+    }
+
+    case 'add_or_renew_apps': {
+      const resolved = await resolveClientForTool({
+        clientId: args.clientId,
+        clientName: args.clientName,
+        phoneNumber: args.phoneNumber,
+        phoneSuffix: args.phoneSuffix,
+        onlyMonthly
+      });
+      if (!resolved.ok) return resolved;
+
+      const client = resolved.client;
+      const apps: string[] = Array.isArray(args.apps) ? args.apps : [];
+      if (apps.length === 0) {
+        return { ok: false, error: 'MISSING_APPS', message: 'Informe ao menos um aplicativo.' };
+      }
+      const mode: 'add' | 'renew' = args.mode === 'renew' ? 'renew' : 'add';
+      const months = Math.max(1, Number(args.durationMonths || 1));
+
+      const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+      const nextManual: Record<string, string> = { ...(client.manual_credentials || {}) };
+      const progress = { ...(client.game_progress || {}) };
+      delete progress._manual_deleted;
+      delete progress._deleted_at;
+
+      const [{ data: credsData }, { data: allClientsData }] = await Promise.all([
+        supabase.from('credentials').select('id,service,email,password,published_at,is_visible').eq('is_visible', true),
+        supabase.from('clients').select('id,deleted,manual_credentials').eq('deleted', false)
+      ]);
+      const allCreds = (credsData || []).filter((c: any) => !String(c.email || '').toLowerCase().includes('demo'));
+      const activeClients = Array.isArray(allClientsData) ? allClientsData : [];
+
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const results: any[] = [];
+
+      for (const appKey of apps) {
+        const canonical = getCanonicalServiceKey(appKey);
+        const serviceName = CANONICAL_TO_NAME[canonical] || appKey;
+        const existingIdx = subs.findIndex((s) => getCanonicalServiceKey(s.split('|')[0]) === canonical);
+        let newExpiry: Date;
+        let actionVerb = 'Adicionado';
+
+        if (existingIdx >= 0 && mode === 'renew') {
+          const parts = subs[existingIdx].split('|');
+          const curExpiry = calculateExpiry(parts[1], parseInt(parts[3] || '1') || 1);
+          const daysSince = -getDaysRemaining(curExpiry);
+          const nextStart = daysSince > 15 ? now : curExpiry;
+          const nextIso = nextStart.toISOString();
+          subs[existingIdx] = `${parts[0]}|${nextIso}|0|${months}||${nowIso}`;
+          newExpiry = calculateExpiry(nextIso, months);
+          actionVerb = 'Renovado';
+        } else if (existingIdx >= 0 && mode === 'add') {
+          const parts = subs[existingIdx].split('|');
+          const curExpiry = calculateExpiry(parts[1], parseInt(parts[3] || '1') || 1);
+          if (getDaysRemaining(curExpiry) >= 0) {
+            newExpiry = curExpiry;
+            actionVerb = 'Já estava ativo';
+          } else {
+            subs[existingIdx] = `${parts[0]}|${nowIso}|0|${months}||${nowIso}`;
+            newExpiry = calculateExpiry(nowIso, months);
+            actionVerb = 'Reativado';
+          }
+        } else {
+          subs.push(`${serviceName}|${nowIso}|0|${months}||${nowIso}`);
+          newExpiry = calculateExpiry(nowIso, months);
+        }
+
+        const serviceCreds = allCreds.filter((c: any) => getCanonicalServiceKey(c.service) === canonical);
+        const existingCredId = getAssignedCredId(nextManual, serviceName);
+        let chosenCred = existingCredId ? serviceCreds.find((c: any) => c.id === existingCredId) : null;
+
+        if (!chosenCred && serviceCreds.length > 0) {
+          const counts = new Map<string, number>();
+          serviceCreds.forEach((c: any) => counts.set(c.id, 0));
+          for (const cRow of activeClients) {
+            const cid = getAssignedCredId(cRow.manual_credentials, serviceName);
+            if (cid && counts.has(cid)) counts.set(cid, (counts.get(cid) || 0) + 1);
+          }
+          serviceCreds.sort((a: any, b: any) => (counts.get(a.id) || 0) - (counts.get(b.id) || 0));
+          const minCount = counts.get(serviceCreds[0].id) || 0;
+          const leastCreds = serviceCreds.filter((c: any) => (counts.get(c.id) || 0) === minCount);
+          chosenCred = leastCreds[Math.floor(Math.random() * leastCreds.length)];
+          if (chosenCred) {
+            nextManual[canonical] = chosenCred.id;
+            nextManual[serviceName] = chosenCred.id;
+          }
+        }
+
+        results.push({
+          service: serviceName,
+          status: actionVerb,
+          newExpiryDateBr: newExpiry.toLocaleDateString('pt-BR'),
+          credentialEmail: chosenCred?.email || null,
+          credentialPassword: chosenCred?.password || null
+        });
+      }
+
+      recordClientUndoSnapshot(client, `${mode === 'renew' ? 'Renovação' : 'Adição'} (${apps.join(', ')})`);
+      const { error } = await supabase
+        .from('clients')
+        .update({
+          subscriptions: subs,
+          deleted: false,
+          manual_credentials: nextManual,
+          game_progress: progress
+        })
+        .eq('id', client.id);
+
+      if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
+      await cleanupChargeLabelsIfUpToDate(client.phone_number, subs, client.duration_months || 1);
+      return { ok: true, clientName: client.client_name, phone: client.phone_number, results };
+    }
+
+    case 'remove_apps': {
+      const resolved = await resolveClientForTool({
+        clientId: args.clientId,
+        clientName: args.clientName,
+        phoneNumber: args.phoneNumber,
+        phoneSuffix: args.phoneSuffix,
+        onlyMonthly
+      });
+      if (!resolved.ok) return resolved;
+
+      const client = resolved.client;
+      const apps: string[] = Array.isArray(args.apps) ? args.apps : [];
+      const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+      const removeKeys = new Set(apps.map((a) => getCanonicalServiceKey(a)));
+      const remaining = subs.filter((s) => !removeKeys.has(getCanonicalServiceKey(s.split('|')[0])));
+
+      if (remaining.length === subs.length) {
+        return { ok: false, error: 'APP_NOT_FOUND', message: 'A cliente não possuía nenhum desses apps.' };
+      }
+
+      recordClientUndoSnapshot(client, `Remoção de app (${apps.join(', ')})`);
+      const { error } = await supabase.from('clients').update({ subscriptions: remaining }).eq('id', client.id);
+      if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
+      return { ok: true, clientName: client.client_name, phone: client.phone_number, removedApps: apps };
+    }
+
+    case 'update_client_profile': {
+      const resolved = await resolveClientForTool({
+        clientId: args.clientId,
+        clientName: args.clientName,
+        phoneNumber: args.phoneNumber,
+        phoneSuffix: args.phoneSuffix,
+        onlyMonthly
+      });
+      if (!resolved.ok) return resolved;
+
+      const client = resolved.client;
+      const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+      const updatePayload: Record<string, any> = {};
+      const nextProgress: Record<string, any> = { ...(client.game_progress || {}) };
+      const nextManual: Record<string, string> = { ...(client.manual_credentials || {}) };
+      const changes: string[] = [];
+      let subsModified = false;
+      let progressModified = false;
+      let manualModified = false;
+
+      if (args.newClientName && String(args.newClientName).trim()) {
+        const formatted = formatClientDisplayName(String(args.newClientName));
+        updatePayload.client_name = formatted;
+        changes.push(`Nome → ${formatted}`);
+      }
+
+      if (args.newPhoneNumber) {
+        const cleanDigits = String(args.newPhoneNumber).replace(/\D/g, '');
+        if (cleanDigits.length >= 10) {
+          const conflict = await findClientByExactPhoneDigits(cleanDigits);
+          if (conflict && conflict.id !== client.id) {
+            return { ok: false, error: 'PHONE_CONFLICT', message: `Já existe outra cliente com o telefone ${conflict.phone_number}.` };
+          }
+          const formattedPhone = formatBrazilianPhone(cleanDigits);
+          updatePayload.phone_number = formattedPhone;
+          changes.push(`Telefone → ${formattedPhone}`);
+        }
+      }
+
+      if (args.restoreFromTrash) {
+        updatePayload.deleted = false;
+        delete nextProgress._manual_deleted;
+        delete nextProgress._deleted_at;
+        progressModified = true;
+        changes.push('Restaurada da lixeira');
+      }
+
+      if (args.clearObservation) {
+        delete nextProgress._observation;
+        progressModified = true;
+        changes.push('Observação removida');
+      } else if (args.observationText && String(args.observationText).trim()) {
+        nextProgress._observation = String(args.observationText).trim();
+        progressModified = true;
+        changes.push(`Observação → ${nextProgress._observation}`);
+      }
+
+      const appsArr: string[] = Array.isArray(args.apps) ? args.apps : [];
+      const filterKeys = appsArr.length > 0 ? new Set(appsArr.map((a) => getCanonicalServiceKey(a))) : null;
+
+      if (args.clearTolerance || args.toleranceDate) {
+        const parsedTol = args.clearTolerance ? null : parseAdminTargetDate(args.toleranceDate, String(args.toleranceDate || ''));
+        if (!args.clearTolerance && !parsedTol) {
+          return { ok: false, error: 'INVALID_DATE', message: 'Data de tolerância inválida.' };
+        }
+        const tolIso = parsedTol
+          ? `${parsedTol.getFullYear()}-${String(parsedTol.getMonth() + 1).padStart(2, '0')}-${String(parsedTol.getDate()).padStart(2, '0')}`
+          : '';
+        for (let i = 0; i < subs.length; i++) {
+          const parts = subs[i].split('|');
+          const canonical = getCanonicalServiceKey(parts[0]);
+          if (filterKeys && !filterKeys.has(canonical)) continue;
+          subs[i] = `${parts[0]}|${parts[1]}|${parts[2] || '0'}|${parts[3] || '1'}|${tolIso}|${parts[5] || parts[1]}`;
+          subsModified = true;
+          changes.push(parsedTol ? `Tolerância (${parts[0]}) → ${parsedTol.toLocaleDateString('pt-BR')}` : `Tolerância (${parts[0]}) removida`);
+        }
+      }
+
+      if (typeof args.newDurationMonths === 'number' && args.newDurationMonths >= 1) {
+        const newDur = Math.max(1, Math.trunc(args.newDurationMonths));
+        for (let i = 0; i < subs.length; i++) {
+          const parts = subs[i].split('|');
+          const canonical = getCanonicalServiceKey(parts[0]);
+          if (filterKeys && !filterKeys.has(canonical)) continue;
+          subs[i] = `${parts[0]}|${parts[1]}|${parts[2] || '0'}|${newDur}|${parts[4] || ''}|${parts[5] || parts[1]}`;
+          subsModified = true;
+          changes.push(`Duração (${parts[0]}) → ${newDur} mês(es) (vence ${calculateExpiry(parts[1], newDur).toLocaleDateString('pt-BR')})`);
+        }
+        if (!filterKeys) updatePayload.duration_months = newDur;
+      }
+
+      if (args.swapCredential || (args.targetCredentialEmail && String(args.targetCredentialEmail).trim())) {
+        const [{ data: credsData }, { data: clientsData }] = await Promise.all([
+          supabase.from('credentials').select('id,service,email,password,is_visible'),
+          supabase.from('clients').select('id,manual_credentials').eq('deleted', false)
+        ]);
+        const allCreds = (Array.isArray(credsData) ? credsData : []).filter(
+          (c: any) => !String(c.email || '').toLowerCase().includes('demo')
+        );
+        const activeClients = Array.isArray(clientsData) ? clientsData : [];
+
+        if (args.targetCredentialEmail && String(args.targetCredentialEmail).trim()) {
+          const wanted = String(args.targetCredentialEmail).trim().toLowerCase();
+          const matchedCred = allCreds.find((c: any) => String(c.email || '').trim().toLowerCase() === wanted);
+          if (!matchedCred) {
+            return { ok: false, error: 'CREDENTIAL_NOT_FOUND', message: `Credencial ${wanted} não encontrada.` };
+          }
+          const canonical = getCanonicalServiceKey(matchedCred.service);
+          const serviceName = CANONICAL_TO_NAME[canonical] || matchedCred.service;
+          nextManual[canonical] = matchedCred.id;
+          nextManual[serviceName] = matchedCred.id;
+          manualModified = true;
+          changes.push(`Credencial (${serviceName}) → ${matchedCred.email} | senha ${matchedCred.password}`);
+        } else {
+          const targetKeys =
+            appsArr.length > 0
+              ? appsArr.map((a) => getCanonicalServiceKey(a))
+              : Array.from(new Set(subs.map((s) => getCanonicalServiceKey(s.split('|')[0]))));
+          for (const canonical of targetKeys) {
+            const serviceName = CANONICAL_TO_NAME[canonical] || canonical;
+            const currentId = getAssignedCredId(nextManual, serviceName);
+            const candidates = allCreds.filter(
+              (c: any) => c.is_visible && getCanonicalServiceKey(c.service) === canonical && c.id !== currentId
+            );
+            if (candidates.length === 0) {
+              changes.push(`${serviceName}: sem outra credencial diferente disponível`);
+              continue;
+            }
+            const counts = new Map<string, number>();
+            candidates.forEach((c: any) => counts.set(c.id, 0));
+            for (const cRow of activeClients) {
+              const cid = getAssignedCredId(cRow.manual_credentials, serviceName);
+              if (cid && counts.has(cid)) counts.set(cid, (counts.get(cid) || 0) + 1);
+            }
+            candidates.sort((a: any, b: any) => (counts.get(a.id) || 0) - (counts.get(b.id) || 0));
+            const chosen = candidates[0];
+            nextManual[canonical] = chosen.id;
+            nextManual[serviceName] = chosen.id;
+            manualModified = true;
+            changes.push(`Credencial trocada (${serviceName}) → ${chosen.email} | senha ${chosen.password}`);
+          }
+        }
+      }
+
+      if (subsModified) {
+        updatePayload.subscriptions = subs;
+        const hasAnyActive = subs.some((s) => {
+          const p = s.split('|');
+          return isSubscriptionActiveNow(p[1], parseInt(p[3] || String(client.duration_months || 1)) || 1, p[4]);
+        });
+        if (hasAnyActive && client.deleted) {
+          updatePayload.deleted = false;
+          delete nextProgress._manual_deleted;
+          delete nextProgress._deleted_at;
+          progressModified = true;
+        }
+      }
+      if (progressModified) updatePayload.game_progress = nextProgress;
+      if (manualModified) updatePayload.manual_credentials = nextManual;
+
+      if (Object.keys(updatePayload).length === 0 || changes.length === 0) {
+        return { ok: false, error: 'NO_CHANGES', message: 'Nenhum campo válido foi especificado para alterar.' };
+      }
+
+      recordClientUndoSnapshot(client, 'Edição de cadastro/perfil');
+      const { error } = await supabase.from('clients').update(updatePayload).eq('id', client.id);
+      if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
+
+      return {
+        ok: true,
+        clientName: updatePayload.client_name || client.client_name,
+        phone: updatePayload.phone_number || client.phone_number,
+        changes
+      };
+    }
+
+    case 'move_to_trash': {
+      const resolved = await resolveClientForTool({
+        clientId: args.clientId,
+        clientName: args.clientName,
+        phoneNumber: args.phoneNumber,
+        phoneSuffix: args.phoneSuffix,
+        onlyMonthly
+      });
+      if (!resolved.ok) return resolved;
+
+      const client = resolved.client;
+      if (client.deleted) {
+        return { ok: true, alreadyInTrash: true, clientName: client.client_name, phone: client.phone_number };
+      }
+      recordClientUndoSnapshot(client, 'Mover cliente para a lixeira');
+      const nextProgress = {
+        ...(client.game_progress || {}),
+        _manual_deleted: true,
+        _deleted_at: new Date().toISOString()
+      };
+      const { error } = await supabase.from('clients').update({ deleted: true, game_progress: nextProgress }).eq('id', client.id);
+      if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
+      return { ok: true, clientName: client.client_name, phone: client.phone_number, movedToTrash: true };
+    }
+
+    case 'undo_last_change': {
+      const stack = loadUndoSnapshots();
+      if (stack.length === 0) {
+        return { ok: false, error: 'EMPTY_UNDO_STACK', message: 'Não há nenhuma alteração recente registrada para reverter.' };
+      }
+      const wantedPhone = String(args.phoneNumber || args.phoneSuffix || '').replace(/\D/g, '');
+      const wantedName = String(args.clientName || '').trim().toLowerCase();
+      let targetIdx = -1;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        const it = stack[i];
+        if (wantedPhone && it.phoneNumber.replace(/\D/g, '').endsWith(wantedPhone.slice(-8))) {
+          targetIdx = i;
+          break;
+        }
+        if (wantedName && it.clientName.toLowerCase().includes(wantedName)) {
+          targetIdx = i;
+          break;
+        }
+      }
+      if (targetIdx < 0) targetIdx = stack.length - 1;
+      const snap = stack[targetIdx];
+      const prevSubs = normalizeSubscriptions(snap.previousRow.subscriptions || [], snap.previousRow.duration_months || 1);
+      if (onlyMonthly && prevSubs.length > 0 && filterMonthlySubs(prevSubs, snap.previousRow.duration_months || 1).length === 0) {
+        return { ok: false, error: 'FORBIDDEN_NON_MONTHLY', message: 'Sem permissão para alterar contas não mensais.' };
+      }
+
+      const { error } = await supabase
+        .from('clients')
+        .update({
+          client_name: snap.previousRow.client_name,
+          phone_number: snap.previousRow.phone_number,
+          subscriptions: snap.previousRow.subscriptions,
+          duration_months: snap.previousRow.duration_months,
+          deleted: snap.previousRow.deleted,
+          manual_credentials: snap.previousRow.manual_credentials,
+          game_progress: snap.previousRow.game_progress
+        })
+        .eq('id', snap.clientId);
+      if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
+
+      stack.splice(targetIdx, 1);
+      try {
+        fs.writeFileSync(UNDO_STACK_FILE, JSON.stringify(stack, null, 2), 'utf-8');
+      } catch { }
+
+      return {
+        ok: true,
+        revertedAction: snap.actionLabel,
+        clientName: snap.clientName,
+        phone: snap.phoneNumber,
+        deleted: snap.previousRow.deleted,
+        restoredApps: prevSubs.map((s) => {
+          const p = s.split('|');
+          const dur = Math.max(1, parseInt(p[3] || '1') || 1);
+          return `${p[0]} (vence ${calculateExpiry(p[1], dur).toLocaleDateString('pt-BR')})`;
+        })
+      };
+    }
+
+    case 'get_app_credential': {
+      const canonical = getCanonicalServiceKey(String(args.app || ''));
+      const appLabel = CANONICAL_TO_NAME[canonical] || String(args.app || '');
+      if (!canonical) return { ok: false, error: 'MISSING_APP', message: 'Informe o app.' };
+
+      const [{ data: credsData }, { data: clientsData }] = await Promise.all([
+        supabase.from('credentials').select('id,service,email,password,published_at,is_visible').eq('is_visible', true),
+        supabase.from('clients').select('id,manual_credentials').eq('deleted', false)
+      ]);
+      const serviceCreds = (Array.isArray(credsData) ? credsData : []).filter(
+        (c: any) => getCanonicalServiceKey(c.service) === canonical && !String(c.email || '').toLowerCase().includes('demo')
+      );
+      if (serviceCreds.length === 0) {
+        return { ok: false, error: 'NO_CREDENTIALS', message: `Nenhuma credencial visível cadastrada para ${appLabel}.` };
+      }
+
+      const activeClients = Array.isArray(clientsData) ? clientsData : [];
+      const counts = new Map<string, number>();
+      serviceCreds.forEach((c: any) => counts.set(String(c.id), 0));
+      for (const row of activeClients) {
+        const cid = getAssignedCredId(row.manual_credentials, appLabel);
+        if (cid && counts.has(cid)) counts.set(cid, (counts.get(cid) || 0) + 1);
+      }
+
+      const cap = getCapacityLimit(appLabel);
+      const ranked = serviceCreds
+        .map((c: any) => ({
+          email: c.email,
+          password: c.password,
+          usedClients: counts.get(String(c.id)) || 0,
+          capacityLimit: cap < 999 ? cap : null,
+          daysRemaining: c.published_at ? getAccountDaysRemaining(c.published_at, appLabel) : null
+        }))
+        .sort((a, b) => a.usedClients - b.usedClients);
+
+      const mode = String(args.selectionMode || 'least_used');
+      if (mode === 'list_all') {
+        return { ok: true, app: appLabel, credentials: ranked };
+      }
+      const chosen =
+        mode === 'random'
+          ? (() => {
+              const avail = ranked.filter((r) => !r.capacityLimit || r.usedClients < r.capacityLimit);
+              const pool = avail.length > 0 ? avail : ranked;
+              return pool[Math.floor(Math.random() * pool.length)];
+            })()
+          : ranked.filter((r) => r.usedClients === ranked[0].usedClients)[
+              Math.floor(Math.random() * ranked.filter((r) => r.usedClients === ranked[0].usedClients).length)
+            ];
+
+      return { ok: true, app: appLabel, mode, selected: chosen };
+    }
+
+    case 'send_to_client': {
+      let client: any = null;
+      let targetPhone = String(args.phoneNumber || '').replace(/\D/g, '');
+      if (args.clientId || args.clientName || args.phoneSuffix || targetPhone.length >= 8) {
+        const resolved = await resolveClientForTool({
+          clientId: args.clientId,
+          clientName: args.clientName,
+          phoneNumber: args.phoneNumber,
+          phoneSuffix: args.phoneSuffix,
+          onlyMonthly
+        });
+        if (resolved.ok && 'client' in resolved) {
+          client = resolved.client;
+        } else if ('error' in resolved && (resolved.error !== 'CLIENT_NOT_FOUND' || targetPhone.length < 10)) {
+          return resolved;
+        }
+      }
+
+      if (client && !targetPhone) {
+        targetPhone = String(client.phone_number || '').replace(/\D/g, '');
+      }
+      if (targetPhone.length < 10) {
+        return { ok: false, error: 'MISSING_PHONE', message: 'Número de WhatsApp da cliente inválido ou não informado.' };
+      }
+
+      const rawName = String(client?.client_name || '').trim();
+      const firstName = rawName && !/sem nome|cliente whatsapp/i.test(rawName) ? rawName.split(/\s+/)[0] : '';
+
+      if (args.sendMode === 'custom_message') {
+        const msg = String(args.customMessage || '').trim();
+        if (!msg) return { ok: false, error: 'EMPTY_MESSAGE', message: 'customMessage vazio.' };
+        const res = await sendWhatsAppTextMessage(targetPhone, msg);
+        if (!res.success) return { ok: false, error: 'SEND_FAILED', message: res.error || 'Falha no WhatsApp' };
+        return { ok: true, phone: formatBrazilianPhone(targetPhone), sentMessage: msg };
+      }
+
+      const [{ data: credsData }, { data: clientsData }] = await Promise.all([
+        supabase.from('credentials').select('id,service,email,password,is_visible'),
+        supabase.from('clients').select('id,manual_credentials').eq('deleted', false)
+      ]);
+      const allCreds = (Array.isArray(credsData) ? credsData : []).filter(
+        (c: any) => !String(c.email || '').toLowerCase().includes('demo')
+      );
+      const activeClients = Array.isArray(clientsData) ? clientsData : [];
+
+      const appsArr: string[] = Array.isArray(args.apps) ? args.apps : [];
+      let targetKeys = appsArr.map((a) => getCanonicalServiceKey(a));
+      if (targetKeys.length === 0 && client) {
+        const subs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
+        targetKeys = Array.from(new Set(subs.map((s) => getCanonicalServiceKey(s.split('|')[0]))));
+      }
+
+      const credsToSend: Array<{ appLabel: string; email: string; password: string }> = [];
+      if (args.targetCredentialEmail && String(args.targetCredentialEmail).trim()) {
+        const found = allCreds.find(
+          (c: any) => String(c.email || '').trim().toLowerCase() === String(args.targetCredentialEmail).trim().toLowerCase()
+        );
+        if (!found) return { ok: false, error: 'CREDENTIAL_NOT_FOUND', message: 'Credencial não encontrada.' };
+        const canonical = getCanonicalServiceKey(found.service);
+        credsToSend.push({ appLabel: CANONICAL_TO_NAME[canonical] || found.service, email: found.email, password: found.password });
+      } else {
+        for (const key of targetKeys) {
+          const appLabel = CANONICAL_TO_NAME[key] || key;
+          let chosenCred: any = null;
+          if (client) {
+            const assignedId = getAssignedCredId(client.manual_credentials, appLabel);
+            if (assignedId) chosenCred = allCreds.find((c: any) => c.id === assignedId) || null;
+          }
+          if (!chosenCred) {
+            const visibleServiceCreds = allCreds.filter((c: any) => c.is_visible && getCanonicalServiceKey(c.service) === key);
+            if (visibleServiceCreds.length > 0) {
+              const counts = new Map<string, number>();
+              visibleServiceCreds.forEach((c: any) => counts.set(c.id, 0));
+              for (const cRow of activeClients) {
+                const cid = getAssignedCredId(cRow.manual_credentials, appLabel);
+                if (cid && counts.has(cid)) counts.set(cid, (counts.get(cid) || 0) + 1);
+              }
+              visibleServiceCreds.sort((a: any, b: any) => (counts.get(a.id) || 0) - (counts.get(b.id) || 0));
+              chosenCred = visibleServiceCreds[0];
+            }
+          }
+          if (chosenCred) credsToSend.push({ appLabel, email: chosenCred.email, password: chosenCred.password });
+        }
+      }
+
+      if (credsToSend.length === 0) {
+        return { ok: false, error: 'NO_CREDENTIAL', message: 'Qual aplicativo ou e-mail de credencial deseja enviar?' };
+      }
+
+      for (const item of credsToSend) {
+        const intro = `Olá${firstName ? `, ${firstName}` : ''}! 🌸 Seguem os seus dados de acesso do *${item.appLabel}* (enviei o e-mail e a senha separados abaixo para você só tocar, copiar e colar facilmente):`;
+        const r1 = await sendWhatsAppTextMessage(targetPhone, intro);
+        if (!r1.success) return { ok: false, error: 'SEND_FAILED', message: r1.error || 'Falha no envio WhatsApp' };
+        await new Promise((r) => setTimeout(r, 550));
+        await sendWhatsAppTextMessage(targetPhone, String(item.email).trim());
+        await new Promise((r) => setTimeout(r, 550));
+        await sendWhatsAppTextMessage(targetPhone, String(item.password).trim());
+      }
+
+      return { ok: true, phone: formatBrazilianPhone(targetPhone), clientName: rawName || null, sentCredentials: credsToSend };
+    }
+
+    case 'connect_tv': {
+      const resolved = await resolveClientForTool({
+        clientId: args.clientId,
+        clientName: args.clientName,
+        phoneNumber: args.phoneNumber,
+        phoneSuffix: args.phoneSuffix,
+        onlyMonthly
+      });
+      if (!resolved.ok) return resolved;
+
+      const client = resolved.client;
+      const appKey = getCanonicalServiceKey(String(args.app || ''));
+      const app: 'viki' | 'iqiyi' | null = appKey === 'viki' ? 'viki' : appKey === 'iqiyi' ? 'iqiyi' : null;
+      if (!app) return { ok: false, error: 'INVALID_APP', message: 'Conexão de TV suporta apenas Viki Pass ou iQIYI.' };
+
+      const tvCode = String(args.tvCode || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
+      if (!/^[a-zA-Z0-9]{4,8}$/.test(tvCode)) {
+        return { ok: false, error: 'INVALID_TV_CODE', message: 'Código da TV deve ter de 4 a 8 dígitos.' };
+      }
+
+      let tvModel: VikiTvModel | null = null;
+      if (args.tvModel) {
+        const m = String(args.tvModel).toLowerCase();
+        if (m.includes('samsung')) tvModel = 'samsung';
+        else if (m.includes('lg')) tvModel = 'lg';
+        else tvModel = 'android';
+      }
+      if (app === 'viki' && !tvModel) {
+        return { ok: false, error: 'MISSING_TV_MODEL', message: 'Para Viki Pass, informe a marca da TV (samsung, lg ou android).' };
+      }
+
+      const appLabel = app === 'viki' ? 'Viki Pass' : 'iQIYI';
+      const { data: credsData } = await supabase
+        .from('credentials')
+        .select('id,service,email,password,is_visible')
+        .eq('is_visible', true);
+      const allCreds = (credsData || []).filter((c: any) => !String(c.email || '').toLowerCase().includes('demo'));
+      const assignedId = getAssignedCredId(client.manual_credentials, appLabel);
+      const cred = assignedId ? allCreds.find((c: any) => c.id === assignedId) : allCreds.find((c: any) => getCanonicalServiceKey(c.service) === app);
+
+      if (!cred) {
+        return { ok: false, error: 'NO_CREDENTIAL', message: `Nenhuma credencial ativa de ${appLabel} encontrada.` };
+      }
+
+      void (async () => {
+        const requestId = `admin-${app}-tv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        let finalStatus = 'failed';
+        let finalMessage = '';
+        if (app === 'viki') {
+          const model = tvModel || 'android';
+          await runVikiTvAutomationJob(
+            { requestId, tvModel: model, tvUrl: TV_URL_BY_MODEL[model], tvCode: tvCode.toLowerCase(), credentialEmail: cred.email, credentialPassword: cred.password },
+            (st) => { finalStatus = st.status; finalMessage = st.message; }
+          );
+        } else {
+          await runIqiyiTvAutomationJob(
+            { requestId, tvCode, credentialEmail: cred.email, credentialPassword: cred.password },
+            (st) => { finalStatus = st.status; finalMessage = st.message; }
+          );
+        }
+        if (finalStatus === 'success') {
+          await replySelf(event, `✅ TV de *${client.client_name || client.phone_number}* conectada com sucesso no *${appLabel}* (código *${tvCode}*)!`);
+        } else {
+          await replySelf(event, `⚠️ Falha ao conectar a TV com o código *${tvCode}*: ${finalMessage || 'código expirado ou erro temporário'}.`);
+        }
+      })();
+
+      return {
+        ok: true,
+        status: 'started',
+        clientName: client.client_name,
+        phone: client.phone_number,
+        app: appLabel,
+        tvModel: tvModel || 'android',
+        tvCode,
+        credentialEmail: cred.email
+      };
+    }
+
+    case 'get_finance_report': {
+      const mode = String(args.mode || 'monthly');
+      const s = await buildLiveFinanceSnapshot(onlyMonthly);
+
+      if (mode === 'commission') {
+        const appKeys = (Array.isArray(args.apps) ? args.apps : []).map((a) => getCanonicalServiceKey(a)).filter(Boolean);
+        if (appKeys.length === 0) return { ok: false, error: 'MISSING_APPS', message: 'Informe os apps para calcular a divisão.' };
+        let totalGross = 0;
+        let totalOrion = 0;
+        let totalIohanna = 0;
+        const breakdown = appKeys.map((k) => {
+          const name = CANONICAL_TO_NAME[k] || k;
+          const price = getServicePrice(name, 1);
+          const split = args.splitPrimary
+            ? { orion: Number(args.splitPrimary) / 100, iohanna: Number(args.splitSecondary || 100 - Number(args.splitPrimary)) / 100 }
+            : args.isPromotional
+              ? { orion: 0.7, iohanna: 0.3 }
+              : getRevenueSplit(name);
+          const oVal = Number((price * split.orion).toFixed(2));
+          const iVal = Number((price - oVal).toFixed(2));
+          totalGross += price;
+          totalOrion += oVal;
+          totalIohanna += iVal;
+          return { service: name, price, orion: oVal, iohanna: iVal };
+        });
+        return { ok: true, mode, breakdown, totalGross: Number(totalGross.toFixed(2)), totalOrion: Number(totalOrion.toFixed(2)), totalIohanna: Number(totalIohanna.toFixed(2)) };
+      }
+
+      if (mode === 'receivables') {
+        const days = Math.min(30, Math.max(0, Number(args.receivablesDays ?? 7)));
+        const win = s.sumWindow(0, days);
+        return {
+          ok: true,
+          mode,
+          days,
+          count: win.count,
+          gross: win.gross,
+          orion: win.orion,
+          iohanna: win.iohanna,
+          items: args.includeClientList ? win.items.slice(0, 40) : undefined
+        };
+      }
+
+      if (mode === 'date_or_range') {
+        const rangeText = String(args.dateOrRange || 'hoje');
+        const range = parseRequestedDateRange(rangeText) || {
+          startDateKey: getBrasiliaDateKey(),
+          endDateKey: getBrasiliaDateKey(),
+          label: 'Hoje'
+        };
+        let logsForRange = s.logs;
+        const rangeStartMs = new Date(`${range.startDateKey}T00:00:00-03:00`).getTime();
+        if (!Number.isNaN(rangeStartMs) && Date.now() - rangeStartMs > 58 * 86400_000) {
+          const { data } = await supabase
+            .from('history_logs')
+            .select('action,details,created_at')
+            .gte('created_at', new Date(`${range.startDateKey}T00:00:00-03:00`).toISOString())
+            .lte('created_at', new Date(`${range.endDateKey}T23:59:59-03:00`).toISOString());
+          if (Array.isArray(data)) logsForRange = data;
+        }
+        const period = computeVerifiedSalesForRange({
+          startDateKey: range.startDateKey,
+          endDateKey: range.endDateKey,
+          allClients: s.allClients,
+          logs: logsForRange,
+          totalAccountCosts: s.totalAccountCosts,
+          orionMonthlyCosts: s.orionCosts,
+          iohannaMonthlyCosts: s.iohannaCosts,
+          onlyMonthly
+        });
+        return {
+          ok: true,
+          mode,
+          label: range.label,
+          salesCount: period.salesCount,
+          uniqueClientsCount: period.uniqueClientsCount,
+          newClientsCount: period.newClientsCount,
+          appCounts: period.appCounts,
+          totalGross: period.totalGross,
+          totalNet: period.totalNet,
+          orionGross: period.orionGross,
+          orionNet: period.orionNet,
+          iohannaGross: period.iohannaGross,
+          iohannaNet: period.iohannaNet,
+          periodCost: period.periodCost,
+          orionCost: period.orionCost,
+          iohannaCost: period.iohannaCost,
+          items: args.includeClientList ? period.items.slice(0, 60) : undefined,
+          newClients: args.includeClientList
+            ? period.newClientsList.slice(0, 30).map((c: any) => ({ name: c.client_name, phone: c.phone_number }))
+            : undefined
+        };
+      }
+
+      return {
+        ok: true,
+        mode: 'monthly',
+        activeClientsCount: s.activeClientsCount,
+        trashedClientsCount: s.trashedClientsCount,
+        activeSubCount: s.activeSubCount,
+        grossRevenue: s.grossRevenue,
+        pendingRevenue: s.pendingRevenue,
+        totalAccountCosts: s.totalAccountCosts,
+        netProfitNoAds: s.netProfitNoAds,
+        orionGross: s.orionRevenue,
+        orionCosts: s.orionCosts,
+        orionNet: s.orionProfitNoAds,
+        iohannaGross: s.iohannaRevenue,
+        iohannaCosts: s.iohannaCosts,
+        iohannaNet: s.iohannaProfitNoAds,
+        byApp: s.byApp,
+        autoTrashed30dCount: s.autoTrashed30dCount,
+        newClients30d: s.newClients30d,
+        proj1Month: Number(s.proj1Month.toFixed(2)),
+        proj3Months: Number(s.proj3Months.toFixed(2)),
+        proj6Months: Number(s.proj6Months.toFixed(2))
+      };
+    }
+
+    case 'read_whatsapp_chat': {
+      let targetPhone = String(args.phoneNumber || '').replace(/\D/g, '');
+      let client: any = null;
+      if (targetPhone.length >= 8) {
+        client = await findClientByExactPhoneDigits(targetPhone);
+      } else {
+        const resClient = await resolveClientForTool({
+          clientName: args.clientName,
+          phoneSuffix: args.phoneSuffix,
+          onlyMonthly
+        });
+        if (resClient.ok) {
+          client = resClient.client;
+          targetPhone = String(client.phone_number || '').replace(/\D/g, '');
+        } else if (args.phoneSuffix) {
+          const leads = await getLeadsNotPurchasedList().catch(() => []);
+          const lead = leads.find((l) => l.phoneNumber.endsWith(String(args.phoneSuffix).replace(/\D/g, '')));
+          if (lead) targetPhone = lead.phoneNumber;
+          else return resClient;
+        } else {
+          return resClient;
+        }
+      }
+      if (targetPhone.length < 8) return { ok: false, error: 'MISSING_PHONE', message: 'Informe nome ou telefone do contato.' };
+
+      const normalizedPhone = targetPhone.startsWith('55') ? targetPhone : `55${targetPhone}`;
+      const jid = `${normalizedPhone}@s.whatsapp.net`;
+      let transcript = getChatTranscript(jid);
+      if (transcript.length < 3 && transcript.length > 0) {
+        const oldest = transcript[0];
+        await requestOnDemandChatHistory({
+          jid: oldest.remoteJid || jid,
+          anchorMsgId: oldest.id,
+          anchorFromMe: oldest.fromMe,
+          anchorTimestampMs: oldest.timestampMs,
+          count: 25,
+          waitMs: 2500
+        });
+        transcript = getChatTranscript(jid);
+      }
+      return {
+        ok: true,
+        phone: formatBrazilianPhone(normalizedPhone),
+        clientName: client?.client_name || 'Lead/Não cadastrado',
+        status: !client ? 'Lead/Não cadastrado' : client.deleted ? 'Lixeira' : 'Ativo',
+        labels: getChatLabelsForContact(jid),
+        messageCount: transcript.length,
+        messages: transcript.slice(-25).map((m) => ({
+          at: new Date(m.timestampMs - 3 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' '),
+          sender: m.fromMe ? 'EuDorama' : 'Cliente',
+          text: [m.mediaLabel, m.text, m.aiSummary ? `[${m.aiSummary}]` : ''].filter(Boolean).join(' ')
+        }))
+      };
+    }
+
+    case 'manage_chat_label': {
+      const labelName = String(args.labelName || '').trim();
+      if (!labelName) return { ok: false, error: 'MISSING_LABEL', message: 'Informe o nome da etiqueta.' };
+
+      let client: any = null;
+      let targetPhone = String(args.phoneNumber || '').replace(/\D/g, '');
+      const resolved = await resolveClientForTool({
+        clientId: args.clientId,
+        clientName: args.clientName,
+        phoneNumber: args.phoneNumber,
+        phoneSuffix: args.phoneSuffix,
+        onlyMonthly
+      });
+      if (resolved.ok) {
+        client = resolved.client;
+        if (!targetPhone) targetPhone = String(client.phone_number || '').replace(/\D/g, '');
+      } else if (targetPhone.length < 10) {
+        return resolved;
+      }
+
+      const normalizedPhone = targetPhone.startsWith('55') ? targetPhone : `55${targetPhone}`;
+      const existingTranscript = getChatTranscript(normalizedPhone);
+      const jid = existingTranscript[existingTranscript.length - 1]?.remoteJid || `${normalizedPhone}@s.whatsapp.net`;
+
+      if (args.labelAction === 'remove') {
+        await removeChatLabelByName(jid, labelName);
+      } else {
+        await applyChatLabelByName(jid, labelName);
+      }
+      return {
+        ok: true,
+        labelName,
+        action: args.labelAction === 'remove' ? 'removed' : 'applied',
+        clientName: client?.client_name || null,
+        phone: formatBrazilianPhone(normalizedPhone)
+      };
+    }
+
+    case 'acompanhar_review': {
+      const labelToUse = args.labelName ? String(args.labelName).trim() : args.onlyUnanswered ? null : 'ACOMPANHAR';
+      const scopeTxt = labelToUse ? `com etiqueta *${labelToUse}*` : 'recentes aguardando resposta';
+      await replySelf(event, `🔍 Lendo conversas (textos, áudios e imagens) ${scopeTxt} e triangulando com o Supabase, aguarde alguns instantes...`);
+      const plan = await reviewAcompanharContacts({
+        onlyMonthly,
+        speakerName,
+        labelName: labelToUse,
+        onlyUnanswered: Boolean(args.onlyUnanswered),
+        customInstruction: args.customInstruction ? String(args.customInstruction) : undefined,
+        adminLearningsText: formatLearningsBlock()
+      });
+      return {
+        ok: true,
+        totalToSend: plan.toSend.length,
+        formattedReport: plan.formattedReport,
+        items: plan.toSend.map((i) => ({ index: i.index, name: i.name, phone: i.formattedPhone }))
+      };
+    }
+
+    case 'acompanhar_send': {
+      const plan = getLatestAcompanharPlan(speakerName);
+      if (plan && plan.toSend.length > 1) {
+        await replySelf(event, `📨 Iniciando o envio amigável com pausa de segurança entre cada conversa...`);
+      }
+      const sendResult = await executeAcompanharSend({
+        speakerName,
+        selectedIndices: Array.isArray(args.includeIndices) ? args.includeIndices : null,
+        excludeIndices: Array.isArray(args.excludeIndices) ? args.excludeIndices : null,
+        customOverrides: null
+      });
+      return { ok: true, replyText: sendResult.replyText };
+    }
+
+    case 'get_system_status': {
+      const ws = getWhatsAppStatus();
+      const sched = getSchedulerState();
+      const usage = getSystemAndAiUsageSnapshot();
+      const leads = await getLeadsNotPurchasedList().catch(() => []);
+
+      let expiringCreds: any[] | undefined;
+      if (args.includeExpiringCreds !== false) {
+        const { data: credsData } = await supabase
+          .from('credentials')
+          .select('id,service,email,published_at,is_visible')
+          .eq('is_visible', true);
+        expiringCreds = (Array.isArray(credsData) ? credsData : [])
+          .filter((c: any) => c.published_at && !String(c.email || '').toLowerCase().includes('demo'))
+          .map((c: any) => ({
+            service: CANONICAL_TO_NAME[getCanonicalServiceKey(c.service)] || c.service,
+            email: c.email,
+            daysRemaining: getAccountDaysRemaining(c.published_at, c.service),
+            expiryBr: getAccountExpiryDate(c.published_at, c.service).toLocaleDateString('pt-BR')
+          }))
+          .filter((x) => x.daysRemaining <= 5)
+          .sort((a, b) => a.daysRemaining - b.daysRemaining);
+      }
+
+      await syncChatHistoryFromSupabase();
+      const labelsSummary = getAllActiveLabelsWithContacts().map((x) => ({
+        label: x.labelName,
+        count: x.contacts.length
+      }));
+
+      return {
+        ok: true,
+        whatsapp: { state: ws.state, userPhone: ws.userPhone || null },
+        scheduler: {
+          enabled: sched.enabled,
+          enableReminder: sched.enableReminder,
+          enableDue: sched.enableDue,
+          enableFollowup: sched.enableFollowup,
+          enableReactivation: sched.enableReactivation,
+          reactivationDailyLimit: sched.reactivationDailyLimit,
+          enableClientPromo: sched.enableClientPromo,
+          clientPromoDailyLimit: sched.clientPromoDailyLimit,
+          lastCycleAt: sched.lastCycleAt || null,
+          recentChargeLogsCount: getSchedulerLogs().length
+        },
+        ec2: { overallPct: usage.aws.ec2OverallPct, ramUsedPct: usage.aws.ramUsedPct, diskUsedPct: usage.aws.diskUsedPct },
+        gemini: { overallPct: usage.gemini.geminiOverallPct, todayRequests: usage.gemini.today.requests, maxFreeRpd: usage.gemini.maxFreeRpd, errors429: usage.gemini.today.errors429 || 0 },
+        leadsCount: Array.isArray(leads) ? leads.length : 0,
+        leadsPreview: args.includeLeadsPreview ? leads.slice(0, 25).map((l) => ({ name: l.name, phone: l.phoneNumber, stage: l.stage })) : undefined,
+        labelsSummary,
+        expiringCreds,
+        recentChats: args.includeRecentChats
+          ? getAllStoredChatSummaries(20).map((c) => ({
+              phone: c.phoneKey,
+              lastFromMe: c.lastFromMe,
+              labels: getChatLabelsForContact(c.phoneKey),
+              preview: c.lastPreview
+            }))
+          : undefined
+      };
+    }
+
+    case 'manage_system_credential': {
+      if (speakerName !== 'Orion') {
+        return { ok: false, error: 'FORBIDDEN', message: 'Apenas o Orion pode gerenciar credenciais globais do sistema.' };
+      }
+      const email = String(args.credentialEmail || '').trim().toLowerCase();
+      if (!email || !email.includes('@')) {
+        return { ok: false, error: 'INVALID_EMAIL', message: 'Informe um e-mail válido da credencial.' };
+      }
+      const mode = String(args.credentialMode || 'update_password');
+
+      if (mode === 'create') {
+        const appKey = args.app ? getCanonicalServiceKey(String(args.app)) : '';
+        if (!appKey) return { ok: false, error: 'MISSING_APP', message: 'Informe o app da nova credencial.' };
+        if (!args.newPassword || !String(args.newPassword).trim()) {
+          return { ok: false, error: 'MISSING_PASSWORD', message: 'Informe a senha da nova credencial.' };
+        }
+        const serviceName = CANONICAL_TO_NAME[appKey] || appKey;
+        const { data: existing } = await supabase.from('credentials').select('id,email,service').ilike('email', email).maybeSingle();
+        if (existing) return { ok: false, error: 'ALREADY_EXISTS', message: `Já existe credencial para ${existing.email}.` };
+
+        const { error } = await supabase.from('credentials').insert({
+          service: serviceName,
+          email,
+          password: String(args.newPassword).trim(),
+          published_at: new Date().toISOString(),
+          is_visible: typeof args.isVisible === 'boolean' ? args.isVisible : true
+        });
+        if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
+        return { ok: true, mode: 'create', service: serviceName, email };
+      }
+
+      const { data: cred } = await supabase
+        .from('credentials')
+        .select('id,service,email,password,published_at,is_visible')
+        .ilike('email', email)
+        .maybeSingle();
+      if (!cred) return { ok: false, error: 'NOT_FOUND', message: `Credencial ${email} não encontrada.` };
+
+      if (mode === 'delete') {
+        const { error } = await supabase.from('credentials').delete().eq('id', cred.id);
+        if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
+        return { ok: true, mode: 'delete', email: cred.email, service: cred.service };
+      }
+
+      const updateFields: Record<string, any> = {};
+      if (args.newPassword && String(args.newPassword).trim()) updateFields.password = String(args.newPassword).trim();
+      if (typeof args.isVisible === 'boolean') updateFields.is_visible = args.isVisible;
+      if (mode === 'renew_cycle' || args.targetDate) {
+        const d = parseAdminTargetDate(args.targetDate, String(args.targetDate || '')) || new Date();
+        updateFields.published_at = d.toISOString();
+      }
+      if (Object.keys(updateFields).length === 0) {
+        return { ok: false, error: 'NO_FIELDS', message: 'Nenhum campo para atualizar na credencial.' };
+      }
+      const { error } = await supabase.from('credentials').update(updateFields).eq('id', cred.id);
+      if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
+      return { ok: true, mode, email: cred.email, service: cred.service, updated: updateFields };
+    }
+
+    case 'update_scheduler_config': {
+      if (speakerName !== 'Orion') {
+        return { ok: false, error: 'FORBIDDEN', message: 'Apenas o Orion pode alterar o agendador.' };
+      }
+      const patch: SchedulerConfigPatch = {};
+      const boolKeys = ['enabled', 'enableReminder', 'enableDue', 'enableFollowup', 'enableReactivation', 'enableClientPromo'] as const;
+      for (const k of boolKeys) {
+        if (typeof args[k] === 'boolean') (patch as any)[k] = args[k];
+      }
+      const numKeys = ['reactivationDailyLimit', 'reactivationStep2Price', 'reactivationStep3Price', 'clientPromoDailyLimit', 'clientPromoDiscountPercent'] as const;
+      for (const k of numKeys) {
+        if (typeof args[k] === 'number' && !Number.isNaN(args[k])) (patch as any)[k] = args[k];
+      }
+      if (Object.keys(patch).length > 0) updateSchedulerConfig(patch);
+      return { ok: true, currentConfig: getSchedulerState() };
+    }
+
+    case 'manage_admin_learnings': {
+      if (speakerName !== 'Orion') {
+        return { ok: false, error: 'FORBIDDEN', message: 'Apenas o Orion pode alterar aprendizados globais.' };
+      }
+      const mode = String(args.mode || 'list');
+      const items = loadAdminLearnings();
+      if (mode === 'list') {
+        return { ok: true, count: items.length, learnings: items.map((it, idx) => ({ index: idx + 1, text: it.text })) };
+      }
+      if (mode === 'remove') {
+        const query = String(args.text || '').toLowerCase().trim();
+        const numMatch = query.match(/\b(\d{1,2})\b/);
+        let next = items;
+        if (numMatch) {
+          const idx = parseInt(numMatch[1], 10) - 1;
+          if (idx >= 0 && idx < items.length) next = items.filter((_, i) => i !== idx);
+        } else if (query) {
+          next = items.filter((it) => !it.text.toLowerCase().includes(query));
+        }
+        if (next.length === items.length) return { ok: false, error: 'NOT_FOUND', message: 'Aprendizado não encontrado.' };
+        saveAdminLearnings(next);
+        return { ok: true, mode: 'remove', remainingCount: next.length };
+      }
+      const ruleText = String(args.text || '').trim();
+      if (!ruleText) return { ok: false, error: 'EMPTY_RULE', message: 'Texto da regra vazio.' };
+      if (!items.some((x) => x.text.toLowerCase() === ruleText.toLowerCase())) {
+        items.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text: ruleText, createdAt: new Date().toISOString() });
+        saveAdminLearnings(items);
+      }
+      return { ok: true, mode: 'add', savedText: ruleText, totalCount: items.length };
+    }
+
+    default:
+      return { ok: false, error: 'UNKNOWN_TOOL', message: `Ferramenta desconhecida: ${toolName}` };
+  }
+}
+
+function buildAdminSystemInstruction(speakerName: 'Orion' | 'Iohanna'): string {
   const onlyMonthly = speakerName === 'Iohanna';
-  const s = await buildLiveFinanceSnapshot(onlyMonthly);
-  const appBreakdownText = Object.entries(s.byApp)
-    .map(([app, info]) => `- ${app}: ${info.count} assinaturas (${fmtBrl(info.revenue)})`)
-    .join('\n');
-
-  const customDaysMatch = userQuestion.match(/(?:pr[oó]ximos?|nos?\s+pr[oó]ximos?|em)\s+(\d{1,2})\s*dias?/i);
-  const customDays = customDaysMatch ? Math.min(30, Math.max(1, parseInt(customDaysMatch[1], 10))) : null;
-  const customWin = customDays ? s.sumWindow(0, customDays) : null;
-
-  const requestedDate = parseRequestedDateKey(userQuestion);
-  const datePaymentSummary = requestedDate
-    ? await getPaymentsSummaryForDate(requestedDate.dateKey, s.allClients, s.logs, onlyMonthly)
-    : null;
-
-  const datePaymentBlock =
-    requestedDate && datePaymentSummary
-      ? `\n- REGISTRO PRÉ-CONSOLIDADO DO DIA ${requestedDate.label}:
-  * Pessoas únicas que pagaram/renovaram: ${datePaymentSummary.uniquePayersCount} | Total de apps: ${datePaymentSummary.totalAppsCount}
-  * Apps pagos nessa data: ${Object.entries(datePaymentSummary.appCounts).map(([a, c]) => `${a}: ${c}`).join(', ') || 'nenhum'}
-  * Valor estimado (tabela): Bruto ${fmtBrl(datePaymentSummary.totalGross)} | Orion ${fmtBrl(datePaymentSummary.totalOrion)}
-  * Lista de pagantes/apps:\n${datePaymentSummary.payersPreview.length ? datePaymentSummary.payersPreview.map((x) => `    - ${x}`).join('\n') : '    - nenhum'}
-  * Logs nessa data (${datePaymentSummary.matchingLogs.length}):\n${datePaymentSummary.matchingLogs.length ? datePaymentSummary.matchingLogs.map((x) => `    - ${x}`).join('\n') : '    - nenhum'}`
+  const pendingAcomp = getLatestAcompanharPlan(speakerName);
+  const pendingAcompTxt =
+    pendingAcomp && pendingAcomp.toSend.length > 0
+      ? `\nPlano pendente da etiqueta ACOMPANHAR (${pendingAcomp.toSend.length} mensagens aguardando aprovação): ${pendingAcomp.toSend.map((i) => `${i.index}. ${i.name} (${i.formattedPhone})`).join(', ')}\n`
       : '';
 
-  const credById = new Map<string, any>();
-  const credOccupancy = new Map<string, number>();
-  for (const cred of s.allCreds) {
-    credById.set(String(cred.id), cred);
-    credOccupancy.set(String(cred.id), 0);
-  }
-
-  const visibleAllClients = onlyMonthly
-    ? s.allClients.filter((c: any) => {
-        const raw = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
-        return raw.length === 0 || filterMonthlySubs(raw, c.duration_months || 1).length > 0;
-      })
-    : s.allClients;
-
-  const activeClients = visibleAllClients.filter((c: any) => !c.deleted);
-  const trashedClients = visibleAllClients
-    .filter((c: any) => c.deleted)
-    .sort((a: any, b: any) => {
-      const ta = new Date(a.game_progress?._deleted_at || a.created_at || 0).getTime();
-      const tb = new Date(b.game_progress?._deleted_at || b.created_at || 0).getTime();
-      return tb - ta;
-    })
-    .slice(0, 120);
-
-  for (const c of activeClients) {
-    const manual = (c as any).manual_credentials || {};
-    const uniqueIds = new Set<string>(Object.values(manual).map(String).filter(Boolean));
-    for (const cid of uniqueIds) {
-      if (credOccupancy.has(cid)) credOccupancy.set(cid, (credOccupancy.get(cid) || 0) + 1);
-    }
-  }
-
-  const formatClientLine = (c: any): string => {
-    const rawSubs = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
-    const subs = onlyMonthly ? filterMonthlySubs(rawSubs, c.duration_months || 1) : rawSubs;
-    const subParts = subs.map((raw) => {
-      const p = raw.split('|');
-      const app = CANONICAL_TO_NAME[getCanonicalServiceKey(p[0])] || p[0];
-      const start = p[1] ? getBrasiliaDateKey(new Date(p[1])) : '?';
-      const dur = Math.max(1, parseInt(p[3] || String(c.duration_months || 1)) || 1);
-      const exp = p[1] ? calculateExpiry(p[1], dur) : null;
-      const expKey = exp ? getBrasiliaDateKey(exp) : '?';
-      const dLeft = exp ? getDaysRemaining(exp) : 0;
-      const paidAt = p[5] && !Number.isNaN(new Date(p[5]).getTime()) ? `,pago=${getBrasiliaDateKey(new Date(p[5]))}` : '';
-      return `${app}(ini=${start},vence=${expKey}[${dLeft}d]${dur > 1 ? `,${dur}m` : ''}${paidAt})`;
-    });
-
-    const manual = c.manual_credentials || {};
-    const credPairs: string[] = [];
-    const seenCred = new Set<string>();
-    for (const [k, cid] of Object.entries(manual)) {
-      const cred = credById.get(String(cid));
-      if (cred && !seenCred.has(cred.email)) {
-        seenCred.add(cred.email);
-        credPairs.push(`${k}=${cred.email}`);
-      }
-    }
-
-    const labels: string[] = [];
-    if (c.phone_number) {
-      for (const lbl of ['Cobrança', 'Promoção', 'promo cliente', 'Atenção', 'ACOMPANHAR']) {
-        if (hasChatOrMessageLabel(c.phone_number, lbl)) labels.push(lbl);
-      }
-    }
-
-    const gp = c.game_progress || {};
-    const statusStr = c.deleted
-      ? `Lixeira(${gp._manual_deleted ? 'Manual' : 'Auto'}${gp._deleted_at ? ` ${getBrasiliaDateKey(new Date(gp._deleted_at))}` : ''}${gp._expired_at ? `,expirou=${getBrasiliaDateKey(new Date(gp._expired_at))}` : ''})`
-      : 'Ativo';
-    const lastAppsStr =
-      c.deleted && Array.isArray(gp._last_services) && gp._last_services.length > 0
-        ? ` | exApps=${gp._last_services.map((x: any) => String(x).split('|')[0]).filter(Boolean).join(',')}`
-        : '';
-    const orig = c.created_at
-      ? getBrasiliaDateKey(new Date(c.created_at))
-      : c.purchase_date
-        ? getBrasiliaDateKey(new Date(c.purchase_date))
-        : '?';
-    const promoTag = gp._promo_3m_plan ? ' [Promo3M]' : '';
-
-    return `${c.client_name || 'Sem nome'} | ${c.phone_number || ''} | ${statusStr}${promoTag} | orig=${orig}${labels.length ? ` | etq=${labels.join(',')}` : ''} | apps=${subParts.join('; ') || 'nenhum'}${lastAppsStr}${credPairs.length ? ` | creds=${credPairs.join(',')}` : ''}`;
-  };
-
-  const credentialsTable = s.allCreds
-    .map((cred: any) => {
-      const appName = CANONICAL_TO_NAME[getCanonicalServiceKey(cred.service)] || cred.service;
-      const used = credOccupancy.get(String(cred.id)) || 0;
-      const cap = getCapacityLimit(appName);
-      const daysLeft = cred.published_at ? getAccountDaysRemaining(cred.published_at, appName) : null;
-      const pubKey = cred.published_at ? getBrasiliaDateKey(new Date(cred.published_at)) : '?';
-      return `${appName} | ${cred.email} | senha=${cred.password || '?'} | pub=${pubKey} | venceEm=${daysLeft !== null ? `${daysLeft}d` : '?'} | uso=${used}/${cap < 999 ? cap : '∞'}`;
-    })
-    .join('\n');
-
-  const historyLines = s.logs
-    .slice(0, 100)
-    .map((l: any) => `${getBrasiliaDateKey(new Date(l.created_at))} | ${l.action} | ${String(l.details || '').slice(0, 120)}`)
-    .join('\n');
-
-  const chargeLogsLines = getSchedulerLogs()
-    .slice(0, 35)
-    .map((l) => `${getBrasiliaDateKey(new Date(l.timestamp))} | ${l.status} | ${l.clientName} (${l.phoneNumber}) | ${l.service} | ${l.stage}`)
-    .join('\n');
-
-  const leadsRaw = await getLeadsNotPurchasedList().catch(() => []);
-  const leads = Array.isArray(leadsRaw) ? leadsRaw : [];
-  const leadsLines = leads
-    .slice(0, 80)
-    .map((l) => `${l.name} | ${l.phoneNumber} | ${l.stage} | entrada=${getBrasiliaDateKey(new Date(l.firstMessageAt))}${l.isProtectedAcompanhar ? ' [ACOMPANHAR]' : ''}`)
-    .join('\n');
-
-  await syncChatHistoryFromSupabase();
-  const clientByVariant = new Map<string, any>();
-  for (const c of visibleAllClients) {
-    for (const v of getPhoneDigitsVariants(String(c.phone_number || ''))) {
-      if (!clientByVariant.has(v)) clientByVariant.set(v, c);
-    }
-  }
-
-  const allLabelsMap = getAllActiveLabelsWithContacts()
-    .map(({ labelName, contacts }) => {
-      const items = contacts
-        .map((ct) => {
-          const foundClient = getPhoneDigitsVariants(ct.phoneDigits)
-            .map((v) => clientByVariant.get(v))
-            .find(Boolean);
-          if (onlyMonthly && foundClient === undefined && s.allClients.some((rawC: any) => getPhoneDigitsVariants(String(rawC.phone_number || '')).some((v) => getPhoneDigitsVariants(ct.phoneDigits).includes(v)))) {
-            return null;
-          }
-          const cStatus = !foundClient ? 'Lead/NãoCad' : foundClient.deleted ? 'Lixeira' : 'Ativo';
-          const cName = foundClient?.client_name || 'Sem nome';
-          return `${cName}(${ct.phoneDigits},${cStatus})`;
-        })
-        .filter(Boolean);
-      return `• ${labelName} (${items.length}): ${items.slice(0, 35).join('; ') || 'nenhum'}`;
-    })
-    .join('\n');
-
-  const recentChatsLines = getAllStoredChatSummaries(35)
-    .map((chat) => {
-      const foundClient = getPhoneDigitsVariants(chat.phoneKey)
-        .map((v) => clientByVariant.get(v))
-        .find(Boolean);
-      const labels = getChatLabelsForContact(chat.phoneKey);
-      const dt = new Date(chat.lastMessageAt - 3 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ');
-      const stateTag = chat.lastFromMe ? 'Respondido' : 'AGUARDANDO_RESPOSTA';
-      const cTag = !foundClient ? 'Lead/NãoCad' : foundClient.deleted ? 'Lixeira' : 'Ativo';
-      return `${foundClient?.client_name || chat.phoneKey} | ${chat.phoneKey} | ${cTag} | etq=[${labels.join(',')}] | ${dt} [${stateTag}] (${chat.messageCount} msgs) -> ${chat.lastPreview}`;
-    })
-    .join('\n');
-
-  const sched = getSchedulerState();
-  const ws = getWhatsAppStatus();
-  const usage = getSystemAndAiUsageSnapshot();
-
-  const prompt = `Você é a inteligência central privada do sistema EuDorama (eudorama.com), falando neste momento com *${speakerName}* (um dos administradores autorizados) no WhatsApp.
-Trate a pessoa sempre pelo nome *${speakerName}* de forma natural.${onlyMonthly ? '\nRESTRIÇÃO OBRIGATÓRIA PARA IOHANNA: Iohanna NÃO tem acesso a informações de contas anuais, semestrais ou quaisquer contas não mensais. Nunca mencione ou responda dados sobre contas não mensais.' : ''}
-Você tem acesso COMPLETO aos dados reais e ao manual de regras do sistema abaixo.
-
-INSTRUÇÕES DE TRIANGULAÇÃO PROFUNDA:
-1. Entenda exatamente a intenção da pergunta de ${speakerName} (mesmo informal) e cruze TODAS as fontes abaixo: Clientes Ativos, Lixeira, Assinaturas (ini, vence, pago), Credenciais, Etiquetas do WhatsApp, history_logs, Logs de Cobrança, Leads, Infraestrutura e Regras Financeiras.
-2. Nunca invente nomes, datas, valores ou contagens. Ao contar "quantas pessoas", deduplice por cliente; ao contar "quantos apps", conte cada assinatura.
-3. Para valores/divisões, aplique as regras exatas (Viki/Kocowa/IQIYI/DramaBox = 70% Orion / 30% Iohanna; WeTV/Youku = 30% Orion / 70% Iohanna; Promoções = sempre 70% Orion / 30% Iohanna).
-4. Se alguma informação estiver parcial ou ambígua na base (ex.: pagamento antigo sem log no history_logs), seja 100% transparente explicando o que foi cruzado.
-5. Responda em português do Brasil, de forma clara, objetiva e bem formatada para WhatsApp (*negrito*, listas curtas).
+  return `Você é a inteligência administrativa central da EuDorama (eudorama.com) falando neste momento com *${speakerName}* no WhatsApp.
+Hoje é ${getBrasiliaDateKey()} (Brasília).
+${onlyMonthly ? 'RESTRIÇÃO OBRIGATÓRIA DE SEGURANÇA (IOHANNA): Iohanna tem permissão EXCLUSIVAMENTE sobre planos mensais (1 mês). NUNCA cite, consulte ou altere contas não mensais/anuais.' : ''}
 
 ${EUDORAMA_SYSTEM_KNOWLEDGE}
 
-=== 1. RESUMO FINANCEIRO & RECEBIMENTOS (hoje = ${getBrasiliaDateKey()}) ===
-- Clientes ativos: ${s.activeClientsCount} | Lixeira: ${s.trashedClientsCount}
-- Assinaturas ativas (em dia): ${s.activeSubCount} | Ticket médio: ${fmtBrl(s.avgTicket)}
-- Receita Mensal Bruta Ativa: ${fmtBrl(s.grossRevenue)} (Pendente/carência: ${fmtBrl(s.pendingRevenue)})
-- Custo mensal das contas: ${fmtBrl(s.totalAccountCosts)}
-- Lucro Líquido Mensal Atual (sem anúncios): ${fmtBrl(s.netProfitNoAds)} | Orion: ${fmtBrl(s.orionProfitNoAds)} (rec ${fmtBrl(s.orionRevenue)} - custo ${fmtBrl(s.orionCosts)}) | Iohanna: ${fmtBrl(s.iohannaProfitNoAds)} (rec ${fmtBrl(s.iohannaRevenue)} - custo ${fmtBrl(s.iohannaCosts)})
-- Por app:\n${appBreakdownText}
-- Vendas/Renovações VERIFICADAS hoje (deduplicadas): ${s.todaySales.salesCount} (${s.todaySales.uniqueClientsCount} clientes) | Bruto Geral: ${fmtBrl(s.todaySales.totalGross)} (Orion Bruto: ${fmtBrl(s.todaySales.orionGross)} | Iohanna Bruto: ${fmtBrl(s.todaySales.iohannaGross)}) | Custo diário contas: ${fmtBrl(s.todaySales.periodCost)} (Orion ${fmtBrl(s.todaySales.orionCost)} | Iohanna ${fmtBrl(s.todaySales.iohannaCost)}) | Líquido Hoje: ${fmtBrl(s.todaySales.totalNet)} (Orion Líquido: ${fmtBrl(s.todaySales.orionNet)} | Iohanna Líquido: ${fmtBrl(s.todaySales.iohannaNet)})
-- Novos clientes: Hoje=${s.newClientsToday} | 7d=${s.newClients7d} | 30d=${s.newClients30d}
-- A RECEBER: Hoje=${s.recToday.count} (Bruto ${fmtBrl(s.recToday.gross)} | Orion ${fmtBrl(s.recToday.orion)}) | 7d=${s.rec7d.count} (Bruto ${fmtBrl(s.rec7d.gross)} | Orion ${fmtBrl(s.rec7d.orion)} | Iohanna ${fmtBrl(s.rec7d.iohanna)}) | 15d=${s.rec15d.count} (Bruto ${fmtBrl(s.rec15d.gross)} | Orion ${fmtBrl(s.rec15d.orion)}) | 30d=${s.rec30d.count} (Bruto ${fmtBrl(s.rec30d.gross)} | Orion ${fmtBrl(s.rec30d.orion)}) | Vencidos -5d..-1d=${s.recOverdue.count} (Bruto ${fmtBrl(s.recOverdue.gross)} | Orion ${fmtBrl(s.recOverdue.orion)})${customWin ? ` | Janela ${customDays}d=${customWin.count} (Bruto ${fmtBrl(customWin.gross)} | Orion ${fmtBrl(customWin.orion)})` : ''}
-- Lixeira automática: Hoje=${s.autoTrashedToday.length} | 7d=${s.autoTrashed7d.length} | 30d=${s.autoTrashed30dCount}
-- Projeção futuro (saldo 30d=${s.netGrowth30d >= 0 ? '+' : ''}${s.netGrowth30d}): 1m=${fmtBrl(s.proj1Month)} | 3m=${fmtBrl(s.proj3Months)} | 6m=${fmtBrl(s.proj6Months)}${datePaymentBlock}
-
-=== 2. INFRAESTRUTURA & OPERAÇÃO AO VIVO ===
-- WhatsApp: ${ws.state} (${ws.userPhone || 'N/A'}) | Agendador: ${sched.enabled ? 'Ativo' : 'Pausado'} | Reativação: ${sched.enableReactivation ? 'Ativa' : 'Pausada'} | PromoCliente: ${sched.enableClientPromo ? 'Ativa' : 'Pausada'} | Último ciclo: ${sched.lastCycleAt || 'N/A'}
-- AWS EC2: Limite crítico ${usage.aws.ec2OverallPct}% | RAM ${usage.aws.ramUsedMb}/${usage.aws.ramTotalMb}MB (${usage.aws.ramUsedPct}%) | Disco ${usage.aws.diskUsedGb}/${usage.aws.diskTotalGb}GB (${usage.aws.diskUsedPct}%) | Saída ${usage.aws.netOutGb}/${usage.aws.maxFreeNetOutGb}GB (${usage.aws.netOutUsedPct}%) | Horas ${usage.aws.hoursElapsedMonth}/${usage.aws.maxFreeHoursMonth}h | Ref. mês ~US$ ${usage.aws.referencePaidUsdMonth.toFixed(2)}
-- Gemini API: Cota gratuita ${usage.gemini.geminiOverallPct}% | Hoje ${usage.gemini.today.requests}/${usage.gemini.maxFreeRpd} (${usage.gemini.rpdUsedPct}%) | Projeção dia ${usage.gemini.projectedRpdPct}% | 429s: ${usage.gemini.today.errors429 || 0}
-
-=== 3. CREDENCIAIS ATIVAS (${s.allCreds.length}) ===
-${credentialsTable || 'nenhuma'}
-
-=== 4. CLIENTES ATIVOS (${activeClients.length}) ===
-${activeClients.map(formatClientLine).join('\n') || 'nenhum'}
-
-=== 5. LIXEIRA RECENTE (${trashedClients.length} de ${s.trashedClientsCount}) ===
-${trashedClients.map(formatClientLine).join('\n') || 'nenhum'}
-
-=== 6. HISTORY_LOGS RECENTES (${Math.min(100, s.logs.length)}) ===
-${historyLines || 'nenhum'}
-
-=== 7. LOGS DE COBRANÇA WHATSAPP (últimos 35) ===
-${chargeLogsLines || 'nenhum'}
-
-=== 8. LEADS (${leads.length}) ===
-${leadsLines || 'nenhum'}
-
-=== 9. MAPA COMPLETO DE ETIQUETAS DO WHATSAPP E CONTATOS ===
-${allLabelsMap || 'nenhuma etiqueta sincronizada'}
-
-=== 10. CONVERSAS RECENTES DO WHATSAPP BUSINESS (COM ÁUDIOS E IMAGENS TRANSCRITOS) ===
-${recentChatsLines || 'nenhuma conversa sincronizada ainda'}
-
-=== 11. ENSINAMENTOS E REGRAS QUE O ADMIN ME ENSINOU PELO WHATSAPP ===
+=== ENSINAMENTOS E REGRAS SALVAS DO ORION ===
 ${formatLearningsBlock()}
+${pendingAcompTxt}
+=== REGRAS OBRIGATÓRIAS DE EXECUÇÃO COM FERRAMENTAS (FUNCTION CALLING) ===
+1. SEMPRE chame as ferramentas reais para ler dados e executar alterações — NUNCA invente IDs, datas, valores, e-mails, senhas, nem afirme que algo foi atualizado/revertido sem ver {"ok": true} no retorno real da ferramenta.
+2. ENCADEIE ferramentas naturalmente quando a tarefa exigir múltiplos passos (ex.: "veja quem vence hoje e adicione 3 dias" → chame \`search_clients\` e depois \`adjust_subscription_days\` para cada cliente; "mude o vencimento e mande no WhatsApp dela" → \`update_subscription_date\` e depois \`send_to_client\`).
+3. NUNCA use \`add_or_renew_apps\` quando o admin pedir para definir uma **data específica** ou **somar/remover dias específicos**: use \`update_subscription_date\` (para data fixa) ou \`adjust_subscription_days\` (para +/- N dias).
+4. Se \`search_clients\` ou outra ferramenta retornar \`MULTIPLE_CLIENTS\` com \`choices\`, liste as opções numeradas (1, 2...) com nome e telefone e peça para ${speakerName} escolher antes de alterar qualquer dado. Quando responderem "1" ou "2", use o telefone/ID exato correspondente!
+5. FINANCEIRO SIMPLES E DIRETO: em perguntas financeiras, chame \`get_finance_report\` e responda de forma **curta, simples e objetiva**, mostrando sempre **Bruto e Líquido** (Geral, **Orion** e **Iohanna**) com os números exatos retornados pela ferramenta.
+6. APRENDIZADO CONTÍNUO (Orion): sempre que o Orion ensinar uma nova regra, preferência de estilo ou correção (mesmo junto com outro pedido), chame \`manage_admin_learnings(mode="add", text=...)\` para gravar na memória permanente.
+7. Se \`acompanhar_review\` retornar \`formattedReport\`, repasse o relatório completo mantendo exatamente os números e rascunhos retornados.
+8. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
+}
 
-Histórico recente da conversa:
-${historyText}
+function buildAdminHistoryContents(history: SelfChatTurn[], currentCleanText: string): GeminiContentMessage[] {
+  const previousTurns = history.slice(0, -1).slice(-14);
+  const contents: GeminiContentMessage[] = [];
 
-Pergunta atual de ${speakerName}:
-"${userQuestion}"
-${conversational ? '\nMODO CONVERSA LIVRE (SOMENTE LEITURA): responda como uma parceira de confiança — natural, inteligente, proativa e objetiva. PROIBIDO dizer que você alterou, atualizou ou reverteu qualquer dado no Supabase neste modo (este modo não grava no banco!).\n' : '\nREGRA DE SIMPLICIDADE FINANCEIRA: em perguntas financeiras, seja DIRETA, CURTA e SIMPLES (sem textos longos ou confusos). Mostre sempre Bruto e Líquido (Geral, Orion e Iohanna) usando EXATAMENTE os números oficiais pré-calculados acima, sem inventar fórmulas alternativas.\n'}
-Responda APENAS JSON válido: {"replyText": string}`;
+  for (const turn of previousTurns) {
+    const text = String(turn.text || '').trim();
+    if (!text) continue;
+    const role: 'user' | 'model' = turn.role === 'admin' ? 'user' : 'model';
+    if (contents.length > 0 && contents[contents.length - 1].role === role) {
+      contents[contents.length - 1].parts[0].text += `\n${text}`;
+    } else {
+      contents.push({ role, parts: [{ text }] });
+    }
+  }
 
-  const res = await callGeminiWithFallback({
-    feature: 'privado_credenciais',
-    parts: [{ text: prompt }],
-    temperature: 0.15,
-    maxOutputTokens: 1600,
-    jsonMode: true,
-    timeoutMs: 30_000,
-    models: ['gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
-  });
+  // Gemini espera iniciar com role 'user'
+  if (contents.length > 0 && contents[0].role === 'model') {
+    contents.shift();
+  }
 
-  if (res.ok && res.json?.replyText) {
-    await replySelf(event, String(res.json.replyText));
-    return;
+  if (contents.length > 0 && contents[contents.length - 1].role === 'user') {
+    contents[contents.length - 1].parts[0].text += `\n${currentCleanText}`;
+  } else {
+    contents.push({ role: 'user', parts: [{ text: currentCleanText }] });
+  }
+
+  return contents;
+}
+
+async function runAdminToolAgentLoop(
+  event: IncomingWhatsAppMessageEvent,
+  cleanText: string,
+  speakerName: 'Orion' | 'Iohanna',
+  history: SelfChatTurn[]
+): Promise<void> {
+  const onlyMonthly = speakerName === 'Iohanna';
+  const tools = buildAdminToolDeclarations(speakerName);
+  const systemInstruction = buildAdminSystemInstruction(speakerName);
+  const contents = buildAdminHistoryContents(history, cleanText);
+
+  const MAX_TOOL_TURNS = 8;
+  for (let step = 0; step < MAX_TOOL_TURNS; step++) {
+    const res = await callGeminiWithTools({
+      feature: 'privado_credenciais',
+      contents,
+      systemInstruction,
+      functionDeclarations: tools,
+      temperature: 0.15,
+      maxOutputTokens: 1800,
+      timeoutMs: 30_000
+    });
+
+    if (!res.ok) {
+      console.warn(`[Admin Self IA] ⚠️ Falha no loop de tools (${res.status}): ${res.error || 'sem detalhes'}`);
+      await replySelf(
+        event,
+        `Oi, ${speakerName}! Tive uma instabilidade rápida na API do Gemini agora (${res.error || 'tente novamente'}). Pode reenviar?`
+      );
+      return;
+    }
+
+    if (res.functionCalls.length === 0) {
+      const reply = res.text || `Tudo certo, ${speakerName}!`;
+      await replySelfChunked(event, reply);
+      return;
+    }
+
+    contents.push({ role: 'model', parts: res.modelParts });
+
+    const responseParts: any[] = [];
+    for (const fc of res.functionCalls) {
+      console.log(`[Admin Self IA] 🛠️ Tool #${step + 1} (${speakerName}): ${fc.name}(${JSON.stringify(fc.args).slice(0, 140)})`);
+      let toolResult: Record<string, any>;
+      try {
+        toolResult = await executeAdminToolCall(fc.name, fc.args, { event, speakerName, onlyMonthly });
+      } catch (err: any) {
+        toolResult = { ok: false, error: 'TOOL_EXCEPTION', message: err?.message || String(err) };
+      }
+      responseParts.push({
+        functionResponse: {
+          name: fc.name,
+          response: toolResult && typeof toolResult === 'object' ? toolResult : { result: toolResult }
+        }
+      });
+    }
+
+    contents.push({ role: 'user', parts: responseParts });
   }
 
   await replySelf(
     event,
-    `📊 *Resumo Atual*\n\n• Clientes ativos: *${s.activeClientsCount}* | Receita Bruta: *${fmtBrl(s.grossRevenue)}*\n• Lucro Líquido (sem anúncios): *${fmtBrl(s.netProfitNoAds)}*\n• A receber nos próximos 7 dias: Bruto *${fmtBrl(s.rec7d.gross)}* | *Orion: ${fmtBrl(s.rec7d.orion)}* (${s.rec7d.count} contas)\n\n_(Houve uma instabilidade temporária na IA ao detalhar; tente perguntar novamente.)_`
+    `Concluí as etapas até o limite de segurança de ferramentas, ${speakerName}. Quer que eu continue a partir daqui?`
   );
 }
 
@@ -3726,22 +3594,6 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
     return;
   }
 
-  // Se o admin respondeu apenas com o número da lista de desambiguação ("1", "2"...)
-  const historyKey = getHistoryKeyForEvent(event);
-  const pendingChoice = pendingClientChoicesBySender.get(historyKey);
-  let chosenFromDisambiguation: any = null;
-  let savedDisambiguationParsed: any = null;
-  let savedDisambiguationRawText: string | null = null;
-  if (pendingChoice && Date.now() <= pendingChoice.expiresAt && /^\s*\d{1,2}\s*$/.test(cleanText)) {
-    const idx = parseInt(cleanText.trim(), 10) - 1;
-    if (idx >= 0 && idx < pendingChoice.choices.length) {
-      chosenFromDisambiguation = pendingChoice.choices[idx];
-      savedDisambiguationParsed = pendingChoice.savedParsed || null;
-      savedDisambiguationRawText = pendingChoice.savedRawText || null;
-      pendingClientChoicesBySender.delete(historyKey);
-    }
-  }
-
   const history = getSenderHistory(event);
   const cutoff = Date.now() - 6 * 60 * 60 * 1000;
   while (history.length > 0 && history[0].ts < cutoff) {
@@ -3752,502 +3604,7 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
   while (history.length > 24) history.shift();
   saveAdminHistory();
 
-  const historyText = history
-    .slice(-14)
-    .map((t) => `${t.role === 'admin' ? speakerName : 'Assistente'}: ${t.text}`)
-    .join('\n');
-
-  const pendingAcomp = getLatestAcompanharPlan(speakerName);
-  const pendingAcompContext =
-    pendingAcomp && pendingAcomp.toSend.length > 0
-      ? `\nPlano pendente da etiqueta ACOMPANHAR (${pendingAcomp.toSend.length} mensagens aguardando aprovação):\n` +
-        pendingAcomp.toSend.map((i) => `  ${i.index}. ${i.name} (${i.formattedPhone})`).join('\n') +
-        '\n'
-      : '';
-
-  const prompt = `Você é o assistente administrativo privado da EuDorama falando com *${speakerName}* (administrador autorizado) no WhatsApp.
-Quando responder diretamente (clarify/general_reply), trate a pessoa pelo nome *${speakerName}*.
-Analise a conversa recente e a última mensagem de ${speakerName} para identificar o comando ou dúvida.
-
-Apps oficiais do sistema (chaves válidas):
-- "viki" (Viki Pass - R$ 24,90)
-- "iqiyi" (IQIYI - R$ 19,90)
-- "wetv" (WeTV - R$ 16,90)
-- "kocowa" (Kocowa+ - R$ 16,90)
-- "dramabox" (DramaBox - R$ 16,90)
-- "youku" (Youku - R$ 16,90)
-
-Histórico recente:
-${historyText}
-${pendingAcompContext}
-Regras e aprendizados salvos do Orion:
-${formatLearningsBlock()}
-
-Conhecimento essencial do sistema sobre assinaturas e alterações:
-- Cada assinatura tem formato "App|startDate|...|duration|tolerance|paidAt" e vence em startDate + (duration * 30 dias).
-- Quando o admin pedir para ADICIONAR OU REMOVER/TIRAR DIAS de aplicativos específicos (ou de todos os apps) de uma cliente (ex: "adicione 5 dias no Viki da Maria", "tire 3 dias do IQIYI da Ana", "acrescente +10 dias para a cliente 1234"), use "adjust_subscription_days" com daysDelta positivo (+5) ou negativo (-3)!
-- Quando o admin pedir para MUDAR/ALTERAR a data de vencimento ou data de compra para um dia específico (ex: "mude o vencimento do Viki para 20/12", "não, quero 20/12/2026"), use "update_subscription_date" (NUNCA use "renew_app", porque "renew_app" sempre soma +30 dias!).
-- Quando o admin pedir para alterar qualquer dado cadastral da cliente (mudar nome, mudar telefone, dar/remover tolerância até data X, mudar duração em meses do plano, adicionar/limpar observação, restaurar da lixeira, ou trocar/vincular uma credencial específica na cliente), use "update_client_profile".
-- Quando o admin pedir para ENVIAR acesso/e-mail/senha ou uma mensagem diretamente para o WhatsApp de uma cliente/número (ex: "mande o email e a senha do IQIYI pra +55 81 9473-7189 de forma fácil de copiar e colar", "envie os acessos do Viki para a Maria"), use "send_to_client".
-- Quando o admin pedir para alterar/criar/ocultar/excluir/renovar ciclo de uma CONTA DE CREDENCIAL DO SISTEMA (ex: "mude a senha de clientesviki13@gmail.com para X", "crie a credencial clientesviki15@gmail.com"), use "manage_system_credential".
-- Quando o admin pedir para colocar ou tirar uma ETIQUETA do WhatsApp em um contato/cliente, use "manage_chat_label".
-- Quando o admin pedir para pausar/ativar cobranças, reativação ou promoção cliente, ou mudar limites diários/preços do agendador automático, use "update_scheduler_config".
-- Se o admin respondeu "1", "2" ou corrigiu uma data/detalhe logo após uma ação anterior, mantenha o contexto (ação, cliente, app) do histórico recente!
-
-Última mensagem do Admin:
-"${cleanText}"
-${chosenFromDisambiguation ? `\nOBS: O admin selecionou da lista anterior a cliente: ${chosenFromDisambiguation.client_name || 'Sem nome'} (${chosenFromDisambiguation.phone_number}).\n` : ''}
-Escolha EXATAMENTE uma action:
-- "acompanhar_review": ler e analisar o contexto das conversas do WhatsApp Business (incluindo áudios transcritos e imagens), cruzando números, etiquetas e banco Supabase, resumir o que entendeu e mostrar quais mensagens amigáveis pretende enviar. Use tanto para a etiqueta "ACOMPANHAR" quanto para QUALQUER outra etiqueta (ex: "Novo pedido", "Atenção", "Cobrança", "Promoção", "lead-1") ou para conversas recentes sem resposta quando o admin pedir para analisar e preparar mensagens.
-- "acompanhar_send": disparar/enviar as mensagens amigáveis da lista pendente após aprovação do admin (todas, apenas alguns índices/nomes ou com texto ajustado).
-- "read_chat": ler e resumir o contexto da conversa do WhatsApp Business (texto, áudios e imagens) de UM contato/cliente específico triangulando com etiquetas e Supabase.
-- "create_client": criar/cadastrar uma nova cliente no sistema (com ou sem aplicativo junto, ex: "crie a cliente Maria 88999998888 e adicione Viki", "cadastre o numero 85988887777 com iqiyi", "crie o perfil da cliente Ana").
-- "adjust_subscription_days": adicionar (+N) ou remover (-N) dias específicos do vencimento de um ou mais apps de uma cliente (ex: "adicione 7 dias no Viki da Maria", "remova 4 dias do IQIYI da cliente 1875").
-- "update_subscription_date": alterar/definir a data de vencimento OU a data de compra/início de um ou todos os aplicativos de uma cliente (ex: "coloque todos os vencimentos dos apps da cliente +55 35 9710-7624 pro dia 10/12/2026", "mude a data de vencimento do Viki para 20/12", "altere a data de compra da Maria para 10/11/2026", ou correção "Não. 20/12/2026"). Se disser "todos os apps/vencimentos", envie "apps": []!
-- "undo_last_change": reverter/desfazer no banco de dados a última alteração feita pela IA em uma cliente (ex: "reverta essas atualizações", "desfaça isso", "não era pra atualizar, volte como estava").
-- "update_client_profile": editar perfil/cadastro de uma cliente: renomear cliente, trocar telefone, definir/remover data de tolerância, alterar duração em meses (ex: mudar para 3 meses), adicionar/remover observação, restaurar cliente da lixeira, ou trocar/vincular credencial de um app na cliente.
-- "send_to_client": enviar credenciais (e-mail e senha separados fáceis de copiar e colar) OU enviar uma mensagem personalizada diretamente no WhatsApp de uma cliente/número.
-- "manage_system_credential": criar nova credencial no pool do sistema, alterar a senha de uma credencial no banco, ocultar/exibir (is_visible), renovar data do ciclo (published_at) ou excluir credencial.
-- "manage_chat_label": aplicar ou remover uma etiqueta do WhatsApp Business (ex: ACOMPANHAR, Cobrança, Atenção, Promoção) em uma cliente/número.
-- "update_scheduler_config": ativar/pausar agendador de cobranças, reativação ou promoção cliente, ou alterar limites diários e preços promocionais das campanhas.
-- "add_app": adicionar/ativar app(s) na conta de uma cliente que já existe.
-- "renew_app": renovar app(s) existente(s) somando +30 dias (ou +durationMonths). NÃO use quando o admin informar uma data específica ou número específico de dias!
-- "remove_app": remover app(s) da conta de uma cliente.
-- "move_to_trash": mover uma cliente para a lixeira (ex: "mande a Maria para a lixeira", "coloca a cliente final 1234 na lixeira").
-- "get_credential": consultar AQUI NO CHAT ADMIN o e-mail/senha de credencial(is) vinculada(s) a UMA CLIENTE específica (ex: "qual a senha do viki da Maria?", "me passe o login da cliente final 1234").
-- "get_app_credential": buscar AQUI NO CHAT ADMIN uma credencial/conta do sistema para um APLICATIVO (sem cliente específica) — ex: "me envie uma credencial aleatória do Viki", "qualquer uma, a que tiver menos clientes conectados", "me passa uma conta disponível do IQIYI".
-- "get_expiry": consultar quando vence(m) ou venceu(ram) a(s) conta(s)/assinatura(s) de uma cliente, ou quando uma cliente foi enviada para a lixeira.
-- "connect_tv": conectar a TV de uma cliente (Viki ou iQIYI) usando um código de TV.
-- "calculate_commission": calcular divisão de ganhos/comissão entre Orion e Iohanna sobre apps renovados.
-- "finance_query": qualquer pergunta sobre finanças, lucro líquido, receitas, quanto o Orion/Iohanna tem a receber nos próximos X dias/hoje, vendas do dia, quem pagou/renovou em uma data, clientes novos, lixeira automática, ou projeção futura.
-- "system_knowledge": qualquer pergunta sobre COMO o sistema eudorama.com funciona, infraestrutura, consumo, status do agendador ou leads.
-- "learn_note": quando o Orion estiver te ensinando uma regra, correção, observação ou pedindo para lembrar/anotar/esquecer algo.
-- "clarify": somente se faltar uma informação essencial para alterar o banco (ex: pediu para adicionar app mas não disse qual cliente).
-- "free_chat": conversa livre, saudações, brainstorm, ideias, opiniões, textos de atendimento/marketing, dúvidas gerais, feedback ou comentários naturais do Orion/admin. NUNCA responda de forma robótica.
-
-REGRA DE APRENDIZADO CONTÍNUO (quando falando com Orion):
-Sempre que o Orion expressar qualquer preferência de estilo/tom, correção, regra de negócio, exceção de cliente ou instrução reutilizável (mesmo junto com outro pedido), preencha "implicitRuleToRemember" com uma frase curta e clara para salvar na memória permanente!
-
-Responda APENAS JSON válido:
-{
-  "action": "acompanhar_review" | "acompanhar_send" | "read_chat" | "create_client" | "adjust_subscription_days" | "update_subscription_date" | "undo_last_change" | "update_client_profile" | "send_to_client" | "manage_system_credential" | "manage_chat_label" | "update_scheduler_config" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_app_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "free_chat",
-  "clientName": string | null,
-  "phoneNumber": string | null,
-  "phoneSuffix": string | null,
-  "apps": Array<"viki" | "iqiyi" | "wetv" | "kocowa" | "dramabox" | "youku">,
-  "daysDelta": number | null,
-  "dateType": "expiry" | "purchase" | null,
-  "targetDate": string | null,
-  "newClientName": string | null,
-  "newPhoneNumber": string | null,
-  "toleranceDate": string | null,
-  "clearTolerance": boolean,
-  "observationText": string | null,
-  "clearObservation": boolean,
-  "restoreFromTrash": boolean,
-  "swapCredential": boolean,
-  "credentialMode": "update_password" | "create" | "toggle_visibility" | "renew_cycle" | "delete" | null,
-  "credentialEmail": string | null,
-  "newPassword": string | null,
-  "isVisible": boolean | null,
-  "labelAction": "add" | "remove" | null,
-  "sendMode": "credentials" | "custom_message" | null,
-  "easyCopy": boolean,
-  "customClientMessage": string | null,
-  "schedulerPatch": {
-    "enabled": boolean | null,
-    "enableReminder": boolean | null,
-    "enableDue": boolean | null,
-    "enableFollowup": boolean | null,
-    "enableReactivation": boolean | null,
-    "reactivationDailyLimit": number | null,
-    "reactivationStep2Price": number | null,
-    "reactivationStep3Price": number | null,
-    "enableClientPromo": boolean | null,
-    "clientPromoDailyLimit": number | null,
-    "clientPromoDiscountPercent": number | null
-  } | null,
-  "credentialSelectionMode": "least_used" | "random" | null,
-  "durationMonths": number | null,
-  "tvModel": "samsung" | "lg" | "android" | null,
-  "tvCode": string | null,
-  "isPromotional": boolean,
-  "splitPrimary": number | null,
-  "splitSecondary": number | null,
-  "learningMode": "add" | "list" | "remove" | null,
-  "learningText": string | null,
-  "implicitRuleToRemember": string | null,
-  "targetLabel": string | null,
-  "onlyUnanswered": boolean,
-  "customInstruction": string | null,
-  "acompanharIncludeIndices": Array<number> | null,
-  "acompanharExcludeIndices": Array<number> | null,
-  "acompanharOverrides": Array<{"index": number, "message": string}> | null,
-  "replyText": string | null
-}`;
-
-  const parsed = savedDisambiguationParsed || (await callGeminiAdminJson(prompt, 1400));
-  const effectiveRawText = savedDisambiguationRawText || cleanText;
-  if (!parsed?.action) {
-    console.warn(`[Admin Self IA] ⚠️ Gemini não retornou action para ${speakerName}: "${cleanText.slice(0, 80)}"`);
-    await replySelf(event, `Oi, ${speakerName}! Tive uma instabilidade rápida ao processar seu pedido. Pode tentar enviar novamente?`);
-    return;
-  }
-
-  let apps: string[] = Array.isArray(parsed.apps) ? parsed.apps : [];
-  const clientName = parsed.clientName || null;
-  const phoneNumber = parsed.phoneNumber || null;
-  const phoneSuffix = parsed.phoneSuffix || null;
-
-  // Blindagens determinísticas de roteamento para comandos críticos (datas e reversão)
-  const isRevertIntent =
-    /\b(revert[ae]|reverter|desfa[cç][ae]|desfazer|volte?\s+como\s+estava|n[aã]o\s+era\s+pr[ao]\s+(?:atualizar|renovar|alterar|mudar))\b/i.test(
-      effectiveRawText
-    );
-  if (isRevertIntent && (parsed.action === 'free_chat' || parsed.action === 'clarify')) {
-    parsed.action = 'undo_last_change';
-  }
-
-  const isFinanceOrQueryIntent =
-    /\b(quem|quantas?|quantos?|vendas?|lucro|receita|bruto|l[ií]quido|relat[oó]rio|pagaram|renovaram|fale\s+as\s+datas|quando\s+vence)\b/i.test(
-      effectiveRawText
-    );
-  const explicitDateFound = parseAdminTargetDate(parsed.targetDate, effectiveRawText);
-  const isDateMutationPhrase =
-    /\b(vencimentos?|vencer|data\s+de\s+(?:vencimento|compra|in[ií]cio)|(?:coloque|mude|altere|passe|bote|defina|jogue)\b.*\b(?:pro?\s+dia|para\s+o?\s*dia|para\s+\d{1,2}\/\d{1,2}))/i.test(
-      effectiveRawText
-    );
-  if (
-    !isFinanceOrQueryIntent &&
-    !/\btoler[aâ]ncia\b/i.test(effectiveRawText) &&
-    explicitDateFound &&
-    isDateMutationPhrase &&
-    (parsed.action === 'renew_app' || parsed.action === 'add_app' || parsed.action === 'free_chat')
-  ) {
-    parsed.action = 'update_subscription_date';
-    parsed.dateType = /\bdata\s+de\s+compra\b/i.test(effectiveRawText) ? 'purchase' : 'expiry';
-  }
-
-  if (
-    (parsed.action === 'update_subscription_date' || parsed.action === 'adjust_subscription_days') &&
-    /\btodos?\s+(?:os\s+)?(?:apps?|aplicativos?|vencimentos?|planos?)\b/i.test(effectiveRawText) &&
-    !/\b(viki|iqiyi|iqyi|wetv|kocowa|dramabox|youku)\b/i.test(effectiveRawText)
-  ) {
-    apps = [];
-  }
-
-  if (onlyMonthly && Number(parsed.durationMonths || 1) > 1) {
-    await replySelf(
-      event,
-      `Oi, Iohanna! 😊 Eu não tenho permissão para criar ou gerenciar contas anuais/não mensais — posso te ajudar apenas com planos mensais!`
-    );
-    return;
-  }
-
-  // Aprendizado contínuo automático quando o admin dá uma diretriz/preferência reutilizável junto com um pedido
-  if (
-    parsed.action !== 'learn_note' &&
-    typeof parsed.implicitRuleToRemember === 'string' &&
-    parsed.implicitRuleToRemember.trim().length > 10 &&
-    speakerName === 'Orion'
-  ) {
-    const rule = parsed.implicitRuleToRemember.trim();
-    const cur = loadAdminLearnings();
-    if (!cur.some((x) => x.text.toLowerCase() === rule.toLowerCase())) {
-      cur.push({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        text: rule,
-        createdAt: new Date().toISOString()
-      });
-      saveAdminLearnings(cur);
-    }
-  }
-
-  try {
-    switch (parsed.action) {
-      case 'undo_last_change': {
-        await executeUndoLastMutation(event, {
-          clientName,
-          phoneNumber,
-          phoneSuffix,
-          onlyMonthly
-        });
-        return;
-      }
-      case 'adjust_subscription_days': {
-        const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
-        if (!client) return;
-        await executeAdjustSubscriptionDays(event, client, {
-          apps,
-          daysDelta: typeof parsed.daysDelta === 'number' ? parsed.daysDelta : null,
-          rawText: effectiveRawText,
-          onlyMonthly
-        });
-        return;
-      }
-      case 'update_subscription_date': {
-        const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
-        if (!client) return;
-        await executeUpdateSubscriptionDate(event, client, {
-          apps,
-          dateType: parsed.dateType === 'purchase' ? 'purchase' : 'expiry',
-          targetDateStr: parsed.targetDate || null,
-          rawText: effectiveRawText
-        });
-        return;
-      }
-      case 'update_client_profile': {
-        const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
-        if (!client) return;
-        await executeUpdateClientProfile(event, client, {
-          apps,
-          newClientName: parsed.newClientName || null,
-          newPhoneNumber: parsed.newPhoneNumber || null,
-          toleranceDateStr: parsed.toleranceDate || parsed.targetDate || null,
-          clearTolerance: Boolean(parsed.clearTolerance),
-          newDurationMonths: typeof parsed.durationMonths === 'number' ? parsed.durationMonths : null,
-          observationText: parsed.observationText || null,
-          clearObservation: Boolean(parsed.clearObservation),
-          restoreFromTrash: Boolean(parsed.restoreFromTrash),
-          swapCredential: Boolean(parsed.swapCredential),
-          targetCredentialEmail: parsed.credentialEmail || null,
-          rawText: effectiveRawText,
-          onlyMonthly
-        });
-        return;
-      }
-      case 'send_to_client': {
-        await executeSendToClient(event, {
-          chosenClient: chosenFromDisambiguation,
-          clientName,
-          phoneNumber,
-          phoneSuffix,
-          apps,
-          sendMode: parsed.sendMode === 'custom_message' ? 'custom_message' : 'credentials',
-          easyCopy: parsed.easyCopy !== false,
-          customClientMessage: parsed.customClientMessage || null,
-          targetCredentialEmail: parsed.credentialEmail || null,
-          onlyMonthly
-        });
-        return;
-      }
-      case 'manage_system_credential': {
-        await executeManageSystemCredential(event, {
-          speakerName,
-          credentialMode: parsed.credentialMode || 'update_password',
-          apps,
-          credentialEmail: parsed.credentialEmail || null,
-          newPassword: parsed.newPassword || null,
-          isVisible: typeof parsed.isVisible === 'boolean' ? parsed.isVisible : null,
-          targetDateStr: parsed.targetDate || null,
-          rawText: effectiveRawText
-        });
-        return;
-      }
-      case 'manage_chat_label': {
-        await executeManageChatLabel(event, {
-          chosenClient: chosenFromDisambiguation,
-          clientName,
-          phoneNumber,
-          phoneSuffix,
-          targetLabel: parsed.targetLabel || null,
-          labelAction: parsed.labelAction === 'remove' ? 'remove' : 'add',
-          onlyMonthly
-        });
-        return;
-      }
-      case 'update_scheduler_config': {
-        await executeUpdateSchedulerConfig(event, {
-          speakerName,
-          schedulerPatch: parsed.schedulerPatch || null
-        });
-        return;
-      }
-    case 'acompanhar_review': {
-      const labelToUse = parsed.targetLabel ? String(parsed.targetLabel).trim() : parsed.onlyUnanswered ? null : 'ACOMPANHAR';
-      const scopeTxt = labelToUse ? `com etiqueta *${labelToUse}*` : 'recentes aguardando resposta';
-      await replySelf(event, `🔍 Lendo conversas (textos, áudios e imagens) ${scopeTxt} e triangulando com o Supabase, aguarde alguns instantes...`);
-      const plan = await reviewAcompanharContacts({
-        onlyMonthly,
-        speakerName,
-        labelName: labelToUse,
-        onlyUnanswered: Boolean(parsed.onlyUnanswered),
-        customInstruction: parsed.customInstruction || cleanText,
-        adminLearningsText: formatLearningsBlock()
-      });
-      await replySelfChunked(event, plan.formattedReport);
-      return;
-    }
-    case 'acompanhar_send': {
-      const plan = getLatestAcompanharPlan(speakerName);
-      if (plan && plan.toSend.length > 1) {
-        await replySelf(event, `📨 Iniciando o envio amigável com pausa de segurança entre cada conversa...`);
-      }
-      const sendResult = await executeAcompanharSend({
-        speakerName,
-        selectedIndices: Array.isArray(parsed.acompanharIncludeIndices) ? parsed.acompanharIncludeIndices : null,
-        excludeIndices: Array.isArray(parsed.acompanharExcludeIndices) ? parsed.acompanharExcludeIndices : null,
-        customOverrides: Array.isArray(parsed.acompanharOverrides) ? parsed.acompanharOverrides : null
-      });
-      await replySelfChunked(event, sendResult.replyText);
-      return;
-    }
-    case 'read_chat': {
-      await executeReadSingleChatContext(event, {
-        clientName,
-        phoneNumber,
-        phoneSuffix,
-        userQuestion: cleanText,
-        speakerName,
-        onlyMonthly
-      });
-      return;
-    }
-    case 'create_client': {
-      await executeCreateClient(event, {
-        clientName,
-        phoneNumber,
-        phoneSuffix,
-        apps,
-        durationMonths: parsed.durationMonths || 1
-      });
-      return;
-    }
-    case 'clarify': {
-      await replySelf(event, parsed.replyText || `Pode me dar só mais esse detalhe, ${speakerName}, para eu fazer certinho?`);
-      return;
-    }
-    case 'free_chat': {
-      // Conversa livre COM conhecimento completo: manual do sistema + dados ao vivo + etiquetas + conversas + aprendizados
-      await executeDeepTriangulatedQuery(event, cleanText, historyText, speakerName, true);
-      return;
-    }
-    case 'finance_query': {
-      const handledSimple = await tryDirectSimpleFinanceReply(event, cleanText, historyText, speakerName);
-      if (handledSimple) return;
-      await executeDeepTriangulatedQuery(event, cleanText, historyText, speakerName);
-      return;
-    }
-    case 'system_knowledge': {
-      await executeDeepTriangulatedQuery(event, cleanText, historyText, speakerName);
-      return;
-    }
-    case 'learn_note': {
-      await executeLearnNote(event, parsed.learningMode || 'add', parsed.learningText || null, cleanText);
-      return;
-    }
-    case 'calculate_commission': {
-      const handled = await executeCalculateCommission(event, {
-        clientName,
-        phoneSuffix,
-        apps,
-        isPromotional: Boolean(parsed.isPromotional),
-        splitPrimary: parsed.splitPrimary,
-        splitSecondary: parsed.splitSecondary
-      });
-      if (!handled) {
-        const handledSimple = await tryDirectSimpleFinanceReply(event, cleanText, historyText, speakerName);
-        if (!handledSimple) {
-          await executeDeepTriangulatedQuery(event, cleanText, historyText, speakerName);
-        }
-      }
-      return;
-    }
-    case 'connect_tv': {
-      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
-      if (!client) return;
-      await executeConnectTv(event, client, apps[0] || null, parsed.tvModel || null, parsed.tvCode || null);
-      return;
-    }
-    case 'get_expiry': {
-      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
-      if (!client) return;
-      await executeGetExpiry(event, client, apps, onlyMonthly);
-      return;
-    }
-    case 'get_app_credential': {
-      const wantsLeastUsed =
-        parsed.credentialSelectionMode === 'least_used' ||
-        /menos|menor|livre|vazi[oa]/i.test(cleanText);
-      let targetApps = apps;
-      if (targetApps.length === 0) {
-        const ctxMatch = historyText.match(/\b(viki|iqiyi|iqyi|wetv|kocowa|dramabox|youku)\b/i);
-        if (ctxMatch) targetApps = [ctxMatch[1]];
-      }
-      await executeGetAppCredential(event, {
-        apps: targetApps,
-        selectionMode: wantsLeastUsed ? 'least_used' : 'random'
-      });
-      return;
-    }
-    case 'get_credential': {
-      const looksLikeAppPoolRequest =
-        !chosenFromDisambiguation &&
-        !clientName &&
-        !phoneSuffix &&
-        !phoneNumber &&
-        (apps.length > 0 || /aleat[oó]ri[oa]|qualquer|menos|livre|dispon[ií]vel/i.test(cleanText));
-      if (looksLikeAppPoolRequest) {
-        let targetApps = apps;
-        if (targetApps.length === 0) {
-          const ctxMatch = historyText.match(/\b(viki|iqiyi|iqyi|wetv|kocowa|dramabox|youku)\b/i);
-          if (ctxMatch) targetApps = [ctxMatch[1]];
-        }
-        await executeGetAppCredential(event, {
-          apps: targetApps,
-          selectionMode: /menos|menor|livre|vazi[oa]/i.test(cleanText) ? 'least_used' : 'random'
-        });
-        return;
-      }
-      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
-      if (!client) return;
-      await executeGetCredentials(event, client, apps, onlyMonthly);
-      return;
-    }
-    case 'add_app': {
-      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
-      if (!client) return;
-      if (apps.length === 0) {
-        await replySelf(event, `Qual aplicativo você quer adicionar na conta de *${client.client_name || client.phone_number}*? (Viki Pass, IQIYI, WeTV, Kocowa+, DramaBox ou Youku)`);
-        return;
-      }
-      await executeAddOrRenewApps(event, client, apps, parsed.durationMonths || 1, 'add');
-      return;
-    }
-    case 'renew_app': {
-      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
-      if (!client) return;
-      if (apps.length === 0) {
-        await replySelf(event, `Qual aplicativo você quer renovar na conta de *${client.client_name || client.phone_number}*?`);
-        return;
-      }
-      await executeAddOrRenewApps(event, client, apps, parsed.durationMonths || 1, 'renew');
-      return;
-    }
-    case 'remove_app': {
-      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
-      if (!client) return;
-      if (apps.length === 0) {
-        await replySelf(event, `Qual aplicativo você quer remover da conta de *${client.client_name || client.phone_number}*?`);
-        return;
-      }
-      await executeRemoveApps(event, client, apps);
-      return;
-    }
-    case 'move_to_trash': {
-      const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
-      if (!client) return;
-      await executeMoveToTrash(event, client);
-      return;
-    }
-  }
-  } finally {
-    const newPending = pendingClientChoicesBySender.get(historyKey);
-    if (newPending && !newPending.savedParsed) {
-      newPending.savedParsed = parsed;
-      newPending.savedRawText = effectiveRawText;
-    }
-  }
+  await runAdminToolAgentLoop(event, cleanText, speakerName, history);
 }
 
 export function initWhatsAppAdminSelfAi() {
