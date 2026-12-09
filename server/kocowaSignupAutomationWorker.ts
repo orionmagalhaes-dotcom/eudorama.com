@@ -537,8 +537,8 @@ const runSingleAttemptWithProvider = async (
     if (emailRes.found) {
       if (emailRes.verificationUrl) {
         try {
-          await page.goto(emailRes.verificationUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
-          await page.waitForTimeout(3000);
+          await page.goto(emailRes.verificationUrl, { waitUntil: 'load', timeout: 30_000 });
+          await page.waitForTimeout(4000);
           emailVerified = true;
           verificationNote = `E-mail validado via link (${emailRes.subject || 'Kocowa'})`;
           setStep('verify_email', 'success', verificationNote);
@@ -777,4 +777,485 @@ export const runKocowaSignupBatchJob = async (
 
   cloneAndEmit();
   return job;
+};
+
+// --- ASSISTED CHECKOUT (HUMAN-IN-THE-LOOP: NEVER READS OR FILLS CARD/CPF DATA, NO CHECKOUT SCREENSHOTS) ---
+
+export interface AssistedCheckoutSummary {
+  planName: string;
+  immediateCharge: string;
+  renewalPrice: string;
+  billingFrequency: string;
+  nextBillingDate: string;
+  payButtonText: string;
+  hasAddCardButton: boolean;
+  hasAgreeCheckbox: boolean;
+  agreeChecked: boolean;
+  cardDetected: boolean;
+  rawSnippet: string;
+}
+
+export interface AssistedCheckoutSessionResult {
+  success: boolean;
+  sessionId?: string;
+  stage?: 'awaiting_user_card' | 'awaiting_pay_authorization' | 'completed' | 'blocked' | 'closed' | 'error';
+  url?: string;
+  addCardClicked?: boolean;
+  summary?: AssistedCheckoutSummary;
+  activated?: boolean;
+  planText?: string;
+  message: string;
+}
+
+interface AssistedCheckoutSession {
+  sessionId: string;
+  email: string;
+  browser: any;
+  context: any;
+  page: any;
+  createdAt: string;
+  lastUsedAt: number;
+  idleTimer?: NodeJS.Timeout;
+}
+
+const assistedCheckoutSessions = new Map<string, AssistedCheckoutSession>();
+const ASSISTED_IDLE_TTL_MS = 10 * 60 * 1000;
+
+const closeSessionInternal = async (sessionId: string) => {
+  const session = assistedCheckoutSessions.get(sessionId);
+  if (!session) return;
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer);
+  }
+  assistedCheckoutSessions.delete(sessionId);
+  await session.context?.close?.().catch(() => {});
+  await session.browser?.close?.().catch(() => {});
+};
+
+const touchAssistedSession = (session: AssistedCheckoutSession) => {
+  session.lastUsedAt = Date.now();
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer);
+  }
+  session.idleTimer = setTimeout(() => {
+    void closeSessionInternal(session.sessionId);
+  }, ASSISTED_IDLE_TTL_MS);
+  session.idleTimer.unref?.();
+};
+
+const signInAndSelectProfileOnPage = async (page: any, email: string, password: string): Promise<void> => {
+  await page.goto('https://www.kocowa.com/pt_br/signin', { waitUntil: 'domcontentloaded', timeout: 35_000 });
+  await page.locator('input[name="user_id"]').first().waitFor({ state: 'visible', timeout: 20_000 });
+  await dismissCookiesBanner(page);
+
+  await page.locator('input[name="user_id"]').first().fill(email);
+  await page.locator('input[name="password"]').first().fill(password);
+  await page.locator('button#qc_auto_signIn_signIn, button.proceed-btn.sign-in').first().click({ timeout: 5000 });
+
+  await page.waitForTimeout(4500);
+
+  if (page.url().includes('/profile')) {
+    const profileTile = page.locator('div.profile-img[aria-label*="Entrar como" i], .profile-item .profile-img').first();
+    if (await profileTile.isVisible({ timeout: 4000 }).catch(() => false)) {
+      await profileTile.click({ timeout: 5000 }).catch(() => {});
+      const deadline = Date.now() + 8000;
+      while (Date.now() < deadline) {
+        await page.waitForTimeout(400);
+        if (!page.url().includes('/profile')) break;
+      }
+    }
+  }
+};
+
+// Reads ONLY visible non-sensitive summary text, buttons and checkbox state (never <input> values).
+const extractSafeCheckoutSummary = async (page: any): Promise<AssistedCheckoutSummary> => {
+  return await page.evaluate(() => {
+    const bodyText = (document.body?.innerText || '').trim();
+    const cleanText = bodyText.replace(/\r/g, '');
+
+    const matchAfter = (regex: RegExp): string => {
+      const m = cleanText.match(regex);
+      return m?.[1]?.trim() || '';
+    };
+
+    const planName =
+      matchAfter(/Assinatura\s+([^\n]+)/i) ||
+      (cleanText.match(/Plano\s+Premium\s+Mensal|Premium\s+Mensal/i)?.[0] || 'Plano Premium Mensal');
+
+    const immediateCharge =
+      matchAfter(/Total\s*\(Hoje\)\s+([^\n]+)/i) ||
+      (cleanText.match(/R\$\s*0[.,]00\s*BRL/i)?.[0] || '');
+
+    const renewalMatch = cleanText.match(/R\$\s*\d+[.,]\d{2}\s*(?:BRL)?\/m[eê]s/i);
+    const renewalPrice =
+      renewalMatch?.[0]?.trim() ||
+      matchAfter(/Pre[cç]o de Venda\s+([^\n]+)/i) ||
+      '';
+
+    const nextBillingDate =
+      matchAfter(/Come[cç]a em\s+([^\n]+)/i) ||
+      matchAfter(/Data de cobran[cç]a\s+([^\n]+)/i) ||
+      matchAfter(/Renova em\s+([^\n]+)/i) ||
+      '';
+
+    const billingFrequency = /\/ano|anual/i.test(cleanText)
+      ? 'Anual'
+      : /\/m[eê]s|mensal/i.test(cleanText)
+        ? 'Mensal'
+        : '';
+
+    const visibleButtons = Array.from(document.querySelectorAll('button, [role="button"]')).filter((el) => {
+      const h = el as HTMLElement;
+      return !!(h.offsetWidth || h.offsetHeight || h.getClientRects().length);
+    });
+
+    const addCardBtn = visibleButtons.find((b) =>
+      /adicionar.*cart[aã]o|add.*card|novo cart[aã]o/i.test(b.textContent || '')
+    );
+    const payBtn = visibleButtons.find((b) =>
+      /\bpagar\b|\bpay\b|checkout-button/i.test(`${b.textContent || ''} ${b.className || ''}`)
+    );
+
+    const agreeCb = document.querySelector('input#agreeterm, input[name="agreeterm"]') as HTMLInputElement | null;
+    const maskedCardDetected =
+      /\*{4}\s*\d{4}|termina em\s*\d{4}|ending in\s*\d{4}|mastercard|visa|elo|amex/i.test(cleanText) &&
+      !/adicionar.*cart[aã]o.*\n.*detalhes de pagamento/i.test(cleanText.toLowerCase());
+
+    return {
+      planName,
+      immediateCharge,
+      renewalPrice,
+      billingFrequency,
+      nextBillingDate,
+      payButtonText: (payBtn?.textContent || '').trim(),
+      hasAddCardButton: Boolean(addCardBtn),
+      hasAgreeCheckbox: Boolean(agreeCb),
+      agreeChecked: Boolean(agreeCb?.checked),
+      cardDetected: maskedCardDetected || (!addCardBtn && Boolean(payBtn)),
+      rawSnippet: cleanText.slice(0, 1200),
+    };
+  });
+};
+
+const extractSafeAccountPlanSummary = async (page: any): Promise<{ activated: boolean; planText: string }> => {
+  return await page.evaluate(() => {
+    const text = (document.body?.innerText || '').trim();
+    const activated =
+      /seu plano atual/i.test(text) &&
+      /plano premium|premium mensal|renova em/i.test(text);
+    const idx = text.search(/seu plano atual|assinatura|plano premium/i);
+    const planText = idx >= 0 ? text.slice(Math.max(0, idx - 20), idx + 450).trim() : text.slice(0, 500);
+    return { activated, planText };
+  });
+};
+
+export const openAssistedKocowaCheckout = async (params: {
+  email: string;
+  password: string;
+}): Promise<AssistedCheckoutSessionResult> => {
+  const email = String(params.email || '').trim();
+  const password = String(params.password || '');
+  if (!email || !password) {
+    return { success: false, stage: 'error', message: 'E-mail e senha são obrigatórios.' };
+  }
+
+  let browser: any = null;
+  let context: any = null;
+
+  try {
+    const { chromium } = await import('patchright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    browser = await chromium.launch({
+      headless: false,
+      ...(executablePath ? { executablePath } : {}),
+    });
+    context = await browser.newContext({ locale: 'pt-BR', viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+
+    await signInAndSelectProfileOnPage(page, email, password);
+
+    const captchaLogin = await detectCaptchaChallenge(page);
+    if (captchaLogin) {
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
+      return { success: false, stage: 'blocked', message: `CAPTCHA_BLOCKED: ${captchaLogin}` };
+    }
+
+    await page.goto('https://www.kocowa.com/pt_br/plan', { waitUntil: 'domcontentloaded', timeout: 35_000 });
+    await page.waitForTimeout(3500);
+    await dismissCookiesBanner(page);
+
+    const planBtn = page
+      .locator('button.plan-card-action, .plan-card-action')
+      .filter({ hasText: /iniciar teste|teste gr[aá]tis|assinar/i })
+      .first();
+    if (await planBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
+      await planBtn.click({ timeout: 5000 }).catch(() => {});
+      await page.waitForTimeout(5000);
+    }
+
+    if (!page.url().includes('/checkout')) {
+      await page.goto('https://www.kocowa.com/pt_br/checkout', { waitUntil: 'domcontentloaded', timeout: 35_000 });
+      await page.waitForTimeout(4500);
+    }
+
+    const captchaCheckout = await detectCaptchaChallenge(page);
+    if (captchaCheckout) {
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
+      return { success: false, stage: 'blocked', message: `CAPTCHA_BLOCKED: ${captchaCheckout}` };
+    }
+
+    let addCardClicked = false;
+    const addCardBtn = page
+      .locator('button.add-card, button, [role="button"]')
+      .filter({ hasText: /adicionar.*cart[aã]o|add.*card/i })
+      .first();
+    if (await addCardBtn.isVisible({ timeout: 3500 }).catch(() => false)) {
+      await addCardBtn.scrollIntoViewIfNeeded().catch(() => {});
+      await addCardBtn.click({ timeout: 4000 }).catch(() => {});
+      addCardClicked = true;
+      await page.waitForTimeout(3000);
+    }
+
+    const summary = await extractSafeCheckoutSummary(page);
+    const sessionId = `kocowa_chk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const session: AssistedCheckoutSession = {
+      sessionId,
+      email,
+      browser,
+      context,
+      page,
+      createdAt: nowIso(),
+      lastUsedAt: Date.now(),
+    };
+    assistedCheckoutSessions.set(sessionId, session);
+    touchAssistedSession(session);
+
+    return {
+      success: true,
+      sessionId,
+      stage: 'awaiting_user_card',
+      url: page.url(),
+      addCardClicked,
+      summary,
+      message: addCardClicked
+        ? 'Formulário de cartão aberto no navegador. Preencha cartão e CPF diretamente na página oficial.'
+        : 'Checkout aberto no navegador. Clique em Adicionar Novo Cartão (se necessário) e preencha diretamente.',
+    };
+  } catch (err: any) {
+    await context?.close?.().catch(() => {});
+    await browser?.close?.().catch(() => {});
+    return {
+      success: false,
+      stage: 'error',
+      message: err?.message || 'Erro ao abrir checkout assistido do Kocowa+.',
+    };
+  }
+};
+
+export const inspectAssistedKocowaCheckout = async (sessionId: string): Promise<AssistedCheckoutSessionResult> => {
+  const session = assistedCheckoutSessions.get(sessionId);
+  if (!session) {
+    return { success: false, stage: 'closed', message: 'Sessão de checkout não encontrada ou já encerrada.' };
+  }
+
+  touchAssistedSession(session);
+  try {
+    const captcha = await detectCaptchaChallenge(session.page);
+    if (captcha) {
+      return { success: false, sessionId, stage: 'blocked', url: session.page.url(), message: `CAPTCHA_BLOCKED: ${captcha}` };
+    }
+    const summary = await extractSafeCheckoutSummary(session.page);
+    return {
+      success: true,
+      sessionId,
+      stage: 'awaiting_pay_authorization',
+      url: session.page.url(),
+      summary,
+      message: summary.cardDetected
+        ? 'Cartão identificado no checkout. Confira os valores e autorize a confirmação.'
+        : 'Resumo do checkout atualizado.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      sessionId,
+      stage: 'error',
+      message: err?.message || 'Erro ao inspecionar sessão de checkout.',
+    };
+  }
+};
+
+export const confirmAssistedKocowaCheckout = async (
+  sessionId: string,
+  authorized: boolean
+): Promise<AssistedCheckoutSessionResult> => {
+  const session = assistedCheckoutSessions.get(sessionId);
+  if (!session) {
+    return { success: false, stage: 'closed', message: 'Sessão de checkout não encontrada ou já encerrada.' };
+  }
+  if (!authorized) {
+    return {
+      success: false,
+      sessionId,
+      stage: 'awaiting_pay_authorization',
+      message: 'Autorização explícita necessária antes de confirmar o pagamento.',
+    };
+  }
+
+  touchAssistedSession(session);
+  const { page } = session;
+
+  try {
+    const captchaBefore = await detectCaptchaChallenge(page);
+    if (captchaBefore) {
+      return { success: false, sessionId, stage: 'blocked', url: page.url(), message: `CAPTCHA_BLOCKED: ${captchaBefore}` };
+    }
+
+    const agreeCb = page.locator('input#agreeterm, input[name="agreeterm"]').first();
+    if (await agreeCb.isVisible({ timeout: 2000 }).catch(() => false)) {
+      const checked = await agreeCb.isChecked().catch(() => false);
+      if (!checked) {
+        await agreeCb.check({ force: true }).catch(async () => {
+          await agreeCb.click({ force: true }).catch(() => {});
+        });
+        await page.waitForTimeout(400);
+      }
+    }
+
+    const payBtn = page
+      .locator('button.checkout-button, button:not([disabled])')
+      .filter({ hasText: /\bpagar\b|\bpay\b|assinar|subscribe/i })
+      .last();
+
+    if (!(await payBtn.isVisible({ timeout: 3000 }).catch(() => false))) {
+      const summary = await extractSafeCheckoutSummary(page);
+      return {
+        success: false,
+        sessionId,
+        stage: 'error',
+        url: page.url(),
+        summary,
+        message: 'Botão de pagamento não está visível ou habilitado no momento.',
+      };
+    }
+
+    // Executa o clique final UMA ÚNICA VEZ (sem retentativas automáticas)
+    await payBtn.scrollIntoViewIfNeeded().catch(() => {});
+    await payBtn.click({ timeout: 5000 });
+    await page.waitForTimeout(8000);
+
+    const captchaAfter = await detectCaptchaChallenge(page);
+    if (captchaAfter) {
+      return {
+        success: false,
+        sessionId,
+        stage: 'blocked',
+        url: page.url(),
+        message: `Verificação adicional / desafio detectado após envio: ${captchaAfter}`,
+      };
+    }
+
+    const visibleErrors = await collectVisibleErrors(page);
+    if (visibleErrors.length > 0) {
+      const errorText = visibleErrors.join(' | ');
+      return {
+        success: false,
+        sessionId,
+        stage: 'error',
+        url: page.url(),
+        activated: false,
+        message: `Pagamento não concluído (${errorText}). Nenhuma nova tentativa foi executada.`,
+      };
+    }
+
+    let planStatus = await extractSafeAccountPlanSummary(page);
+    if (!planStatus.activated) {
+      await page.goto('https://www.kocowa.com/pt_br/account', { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+      await page.waitForTimeout(4000);
+      planStatus = await extractSafeAccountPlanSummary(page);
+    }
+
+    const finalUrl = page.url();
+    await closeSessionInternal(sessionId);
+
+    return {
+      success: true,
+      sessionId,
+      stage: 'completed',
+      url: finalUrl,
+      activated: planStatus.activated,
+      planText: planStatus.planText,
+      message: planStatus.activated
+        ? 'Assinatura Premium Mensal confirmada como ativa!'
+        : 'Operação concluída; verifique o texto do plano retornado abaixo.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      sessionId,
+      stage: 'error',
+      message: err?.message || 'Erro ao confirmar pagamento no Kocowa+.',
+    };
+  }
+};
+
+export const closeAssistedKocowaCheckout = async (sessionId: string): Promise<{ success: boolean }> => {
+  await closeSessionInternal(sessionId);
+  return { success: true };
+};
+
+export const verifyKocowaAccountPlan = async (params: {
+  email: string;
+  password: string;
+}): Promise<{ success: boolean; activated: boolean; planText: string; url?: string; message: string }> => {
+  const email = String(params.email || '').trim();
+  const password = String(params.password || '');
+  if (!email || !password) {
+    return { success: false, activated: false, planText: '', message: 'E-mail e senha são obrigatórios.' };
+  }
+
+  let browser: any = null;
+  let context: any = null;
+  try {
+    const { chromium } = await import('patchright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    browser = await chromium.launch({
+      headless: true,
+      ...(executablePath ? { executablePath } : {}),
+    });
+    context = await browser.newContext({ locale: 'pt-BR', viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+
+    await signInAndSelectProfileOnPage(page, email, password);
+    const captcha = await detectCaptchaChallenge(page);
+    if (captcha) {
+      return { success: false, activated: false, planText: '', url: page.url(), message: `CAPTCHA_BLOCKED: ${captcha}` };
+    }
+
+    await page.goto('https://www.kocowa.com/pt_br/account', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    await page.waitForTimeout(4000);
+
+    const planStatus = await extractSafeAccountPlanSummary(page);
+    return {
+      success: true,
+      activated: planStatus.activated,
+      planText: planStatus.planText,
+      url: page.url(),
+      message: planStatus.activated
+        ? 'Plano Premium Mensal ativo na conta!'
+        : 'Plano pago ainda não aparece como ativo nesta conta.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      activated: false,
+      planText: '',
+      message: err?.message || 'Erro ao consultar plano da conta Kocowa+.',
+    };
+  } finally {
+    await context?.close?.().catch(() => {});
+    await browser?.close?.().catch(() => {});
+  }
 };
