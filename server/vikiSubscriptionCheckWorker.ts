@@ -435,9 +435,12 @@ export async function openVikiPaymentUpdateSession(params: {
     }
 
     await context.clearCookies().catch(() => {});
-    const page = context.pages?.()[0] || (await context.newPage());
+    let page = context.pages?.().find((p: any) => !p.isClosed?.()) || (await context.newPage());
 
     await page.goto('https://www.viki.com/', { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+    if (page.isClosed?.()) {
+      page = await context.newPage();
+    }
     await page.evaluate(() => {
       try { localStorage.clear(); } catch {}
       try { sessionStorage.clear(); } catch {}
@@ -445,11 +448,21 @@ export async function openVikiPaymentUpdateSession(params: {
 
     // 1. Faz login direto com a conta Viki e acessa https://www.viki.com/user-account-settings#account
     await signInVikiOnPage(page, email, password);
+    await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => {});
+    await page.waitForTimeout(1000);
 
-    await page.goto('https://www.viki.com/user-account-settings#account', {
-      waitUntil: 'domcontentloaded',
-      timeout: 30_000,
-    });
+    try {
+      await page.goto('https://www.viki.com/user-account-settings#account', {
+        waitUntil: 'domcontentloaded',
+        timeout: 30_000,
+      });
+    } catch {
+      await page.waitForTimeout(2000);
+      await page.goto('https://www.viki.com/user-account-settings#account', {
+        waitUntil: 'domcontentloaded',
+        timeout: 30_000,
+      });
+    }
     await page.waitForTimeout(4000);
 
     // 2. Procura o link de atualizar pagamento na aba #account ou muda para a aba Subscription
