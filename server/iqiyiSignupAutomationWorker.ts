@@ -942,14 +942,15 @@ export const openAssistedIqiyiVipCheckout = async (params: {
     if (await joinVipBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
       const [popup] = await Promise.all([
         page.waitForEvent('popup', { timeout: 5000 }).catch(() => null),
-        joinVipBtn.click({ timeout: 4000 }).catch(() => {}),
+        joinVipBtn.click({ force: true, timeout: 4000 }).catch(() => {}),
       ]);
       if (popup) {
         targetPage = popup;
         await targetPage.waitForLoadState('domcontentloaded', { timeout: 20_000 }).catch(() => {});
       }
       vipClicked = true;
-      await targetPage.waitForTimeout(4000);
+      await targetPage.locator('.new-vip-container').first().waitFor({ state: 'visible', timeout: 6000 }).catch(() => {});
+      await targetPage.waitForTimeout(2500);
     } else {
       await page.goto('https://www.iq.com/vip/order?lang=pt_br', { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
       await page.waitForTimeout(4000);
@@ -963,7 +964,10 @@ export const openAssistedIqiyiVipCheckout = async (params: {
     }
 
     const vipModalText = await targetPage
-      .evaluate(() => (document.body?.innerText || '').trim().slice(0, 700))
+      .evaluate(() => {
+        const vipBox = document.querySelector('.new-vip-container') as HTMLElement | null;
+        return ((vipBox?.innerText || document.body?.innerText || '').trim()).slice(0, 700);
+      })
       .catch(() => '');
 
     const sessionId = `iqiyi_vip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
