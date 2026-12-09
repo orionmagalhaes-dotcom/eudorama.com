@@ -869,72 +869,77 @@ const signInAndSelectProfileOnPage = async (page: any, email: string, password: 
 
 // Reads ONLY visible non-sensitive summary text, buttons and checkbox state (never <input> values).
 const extractSafeCheckoutSummary = async (page: any): Promise<AssistedCheckoutSummary> => {
-  return await page.evaluate(() => {
-    const bodyText = (document.body?.innerText || '').trim();
-    const cleanText = bodyText.replace(/\r/g, '');
-
-    const matchAfter = (regex: RegExp): string => {
-      const m = cleanText.match(regex);
-      return m?.[1]?.trim() || '';
-    };
-
-    const planName =
-      matchAfter(/Assinatura\s+([^\n]+)/i) ||
-      (cleanText.match(/Plano\s+Premium\s+Mensal|Premium\s+Mensal/i)?.[0] || 'Plano Premium Mensal');
-
-    const immediateCharge =
-      matchAfter(/Total\s*\(Hoje\)\s+([^\n]+)/i) ||
-      (cleanText.match(/R\$\s*0[.,]00\s*BRL/i)?.[0] || '');
-
-    const renewalMatch = cleanText.match(/R\$\s*\d+[.,]\d{2}\s*(?:BRL)?\/m[eê]s/i);
-    const renewalPrice =
-      renewalMatch?.[0]?.trim() ||
-      matchAfter(/Pre[cç]o de Venda\s+([^\n]+)/i) ||
-      '';
-
-    const nextBillingDate =
-      matchAfter(/Come[cç]a em\s+([^\n]+)/i) ||
-      matchAfter(/Data de cobran[cç]a\s+([^\n]+)/i) ||
-      matchAfter(/Renova em\s+([^\n]+)/i) ||
-      '';
-
-    const billingFrequency = /\/ano|anual/i.test(cleanText)
-      ? 'Anual'
-      : /\/m[eê]s|mensal/i.test(cleanText)
-        ? 'Mensal'
-        : '';
-
+  const raw = await page.evaluate(() => {
+    const cleanText = (document.body?.innerText || '').trim().replace(/\r/g, '');
     const visibleButtons = Array.from(document.querySelectorAll('button, [role="button"]')).filter((el) => {
       const h = el as HTMLElement;
       return !!(h.offsetWidth || h.offsetHeight || h.getClientRects().length);
     });
-
     const addCardBtn = visibleButtons.find((b) =>
       /adicionar.*cart[aã]o|add.*card|novo cart[aã]o/i.test(b.textContent || '')
     );
     const payBtn = visibleButtons.find((b) =>
       /\bpagar\b|\bpay\b|checkout-button/i.test(`${b.textContent || ''} ${b.className || ''}`)
     );
-
     const agreeCb = document.querySelector('input#agreeterm, input[name="agreeterm"]') as HTMLInputElement | null;
-    const maskedCardDetected =
-      /\*{4}\s*\d{4}|termina em\s*\d{4}|ending in\s*\d{4}|mastercard|visa|elo|amex/i.test(cleanText) &&
-      !/adicionar.*cart[aã]o.*\n.*detalhes de pagamento/i.test(cleanText.toLowerCase());
-
     return {
-      planName,
-      immediateCharge,
-      renewalPrice,
-      billingFrequency,
-      nextBillingDate,
+      cleanText,
+      addCardFound: Boolean(addCardBtn),
       payButtonText: (payBtn?.textContent || '').trim(),
-      hasAddCardButton: Boolean(addCardBtn),
+      payBtnFound: Boolean(payBtn),
       hasAgreeCheckbox: Boolean(agreeCb),
       agreeChecked: Boolean(agreeCb?.checked),
-      cardDetected: maskedCardDetected || (!addCardBtn && Boolean(payBtn)),
-      rawSnippet: cleanText.slice(0, 1200),
     };
   });
+
+  const matchAfter = (regex: RegExp): string => {
+    const m = raw.cleanText.match(regex);
+    return m?.[1]?.trim() || '';
+  };
+
+  const planName =
+    matchAfter(/Assinatura\s+([^\n]+)/i) ||
+    (raw.cleanText.match(/Plano\s+Premium\s+Mensal|Premium\s+Mensal/i)?.[0] || 'Plano Premium Mensal');
+
+  const immediateCharge =
+    matchAfter(/Total\s*\(Hoje\)\s+([^\n]+)/i) ||
+    (raw.cleanText.match(/R\$\s*0[.,]00\s*BRL/i)?.[0] || '');
+
+  const renewalMatch = raw.cleanText.match(/R\$\s*\d+[.,]\d{2}\s*(?:BRL)?\/m[eê]s/i);
+  const renewalPrice =
+    renewalMatch?.[0]?.trim() ||
+    matchAfter(/Pre[cç]o de Venda\s+([^\n]+)/i) ||
+    '';
+
+  const nextBillingDate =
+    matchAfter(/Come[cç]a em\s+([^\n]+)/i) ||
+    matchAfter(/Data de cobran[cç]a\s+([^\n]+)/i) ||
+    matchAfter(/Renova em\s+([^\n]+)/i) ||
+    '';
+
+  const billingFrequency = /\/ano|anual/i.test(raw.cleanText)
+    ? 'Anual'
+    : /\/m[eê]s|mensal/i.test(raw.cleanText)
+      ? 'Mensal'
+      : '';
+
+  const maskedCardDetected =
+    /\*{4}\s*\d{4}|termina em\s*\d{4}|ending in\s*\d{4}|mastercard|visa|elo|amex/i.test(raw.cleanText) &&
+    !/adicionar.*cart[aã]o.*\n.*detalhes de pagamento/i.test(raw.cleanText.toLowerCase());
+
+  return {
+    planName,
+    immediateCharge,
+    renewalPrice,
+    billingFrequency,
+    nextBillingDate,
+    payButtonText: raw.payButtonText,
+    hasAddCardButton: raw.addCardFound,
+    hasAgreeCheckbox: raw.hasAgreeCheckbox,
+    agreeChecked: raw.agreeChecked,
+    cardDetected: maskedCardDetected || (!raw.addCardFound && raw.payBtnFound),
+    rawSnippet: raw.cleanText.slice(0, 1200),
+  };
 };
 
 const extractSafeAccountPlanSummary = async (page: any): Promise<{ activated: boolean; planText: string }> => {
