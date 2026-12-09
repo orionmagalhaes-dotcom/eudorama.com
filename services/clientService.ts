@@ -1800,3 +1800,111 @@ export const enforceHistoryRetention = async (): Promise<void> => {
   } catch (e) { console.error("Erro ao limpar histórico antigo:", e); }
 };
 
+export interface KocowaSignupStep {
+  key: string;
+  label: string;
+  status: 'pending' | 'running' | 'success' | 'failed' | 'skipped';
+  details?: string;
+  updatedAt?: string;
+}
+
+export interface KocowaSignupAccountResult {
+  index: number;
+  status: 'queued' | 'running' | 'success' | 'failed';
+  name: string;
+  email: string;
+  password: string;
+  provider?: 'mail.tm' | 'guerrillamail';
+  emailVerified: boolean;
+  verificationNote?: string;
+  savedToCredentials: boolean;
+  credentialId?: string | null;
+  message: string;
+  steps: KocowaSignupStep[];
+  createdAt: string;
+  finishedAt?: string;
+  screenshotPath?: string;
+}
+
+export interface KocowaSignupBatchJob {
+  jobId: string;
+  status: 'queued' | 'running' | 'completed' | 'partial' | 'failed';
+  password: string;
+  quantity: number;
+  saveToCredentials: boolean;
+  name: string;
+  completedCount: number;
+  successCount: number;
+  failedCount: number;
+  message: string;
+  accounts: KocowaSignupAccountResult[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface KocowaSignupHistoryRecord {
+  id: string;
+  jobId: string;
+  email: string;
+  password: string;
+  name: string;
+  provider?: 'mail.tm' | 'guerrillamail';
+  emailVerified: boolean;
+  verificationNote?: string;
+  savedToCredentials: boolean;
+  credentialId?: string | null;
+  createdAt: string;
+}
+
+export const resolveWhatsappMotorBaseUrl = (): string => {
+  if (typeof window === 'undefined') return VIKI_WORKER_BASE;
+  const saved = (localStorage.getItem('whatsapp_motor_base_url') || '').trim();
+  if (!saved || saved === 'https://viki-motor.eudorama.com') {
+    return VIKI_WORKER_BASE;
+  }
+  return saved.replace(/\/+$/, '');
+};
+
+export const startKocowaSignupBatch = async (params: {
+  password: string;
+  quantity: number;
+  saveToCredentials?: boolean;
+  name?: string;
+}): Promise<{ success: boolean; jobId?: string; job?: KocowaSignupBatchJob; message?: string }> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/kocowa-signup/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, message: data?.message || `HTTP ${res.status}` };
+  }
+  return data;
+};
+
+export const getKocowaSignupBatchStatus = async (
+  jobId: string
+): Promise<{ success: boolean; job?: KocowaSignupBatchJob; message?: string }> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/kocowa-signup/status?jobId=${encodeURIComponent(jobId)}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, message: data?.message || `HTTP ${res.status}` };
+  }
+  return data;
+};
+
+export const fetchKocowaSignupHistory = async (): Promise<KocowaSignupHistoryRecord[]> => {
+  try {
+    const base = resolveWhatsappMotorBaseUrl();
+    const res = await fetch(`${base}/api/whatsapp/kocowa-signup/history`);
+    if (!res.ok) return [];
+    const data = await res.json().catch(() => ({}));
+    return Array.isArray(data?.accounts) ? data.accounts : [];
+  } catch {
+    return [];
+  }
+};
+

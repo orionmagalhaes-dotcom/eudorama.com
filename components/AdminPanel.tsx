@@ -1,6 +1,7 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { AppCredential, ClientDBRow, User } from '../types';
+import { KocowaSignupAutomationCard } from './KocowaSignupAutomationCard';
 import {
     fetchCredentials,
     saveCredential,
@@ -4163,6 +4164,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                 </div>
                             )}
                         </div>
+                        <KocowaSignupAutomationCard onCredentialsChanged={loadData} />
                         <div className="space-y-8">
                             {Object.entries(groupedCredentials).map(([serviceName, creds]) => (
                                 <div key={serviceName} className="space-y-4">

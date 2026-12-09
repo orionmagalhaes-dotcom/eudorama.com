@@ -1,0 +1,780 @@
+import fs from 'fs';
+import path from 'path';
+import {
+  createTempMailInbox,
+  waitForKocowaEmail,
+  type TempMailInbox,
+  type TempMailProvider,
+} from './tempMailClient.ts';
+import { getServerSupabase } from './supabaseServer.ts';
+
+export type KocowaSignupStepStatus = 'pending' | 'running' | 'success' | 'failed' | 'skipped';
+
+export interface KocowaSignupStep {
+  key: string;
+  label: string;
+  status: KocowaSignupStepStatus;
+  details?: string;
+  updatedAt?: string;
+}
+
+export interface KocowaSignupAccountResult {
+  index: number;
+  status: 'queued' | 'running' | 'success' | 'failed';
+  name: string;
+  email: string;
+  password: string;
+  provider?: TempMailProvider;
+  emailVerified: boolean;
+  verificationNote?: string;
+  savedToCredentials: boolean;
+  credentialId?: string | null;
+  message: string;
+  steps: KocowaSignupStep[];
+  createdAt: string;
+  finishedAt?: string;
+  screenshotPath?: string;
+}
+
+export interface KocowaSignupBatchJob {
+  jobId: string;
+  status: 'queued' | 'running' | 'completed' | 'partial' | 'failed';
+  password: string;
+  quantity: number;
+  saveToCredentials: boolean;
+  name: string;
+  completedCount: number;
+  successCount: number;
+  failedCount: number;
+  message: string;
+  accounts: KocowaSignupAccountResult[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface KocowaSignupHistoryRecord {
+  id: string;
+  jobId: string;
+  email: string;
+  password: string;
+  name: string;
+  provider?: TempMailProvider;
+  emailVerified: boolean;
+  verificationNote?: string;
+  savedToCredentials: boolean;
+  credentialId?: string | null;
+  createdAt: string;
+}
+
+const KOCOWA_SIGNUP_URL = 'https://www.kocowa.com/pt_br/signup';
+const HISTORY_FILE_PATH = path.resolve(path.join('artifacts', 'kocowa-signup-history.json'));
+const SCREENSHOTS_DIR = path.resolve(path.join('artifacts', 'kocowa-signup'));
+
+const nowIso = () => new Date().toISOString();
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const envFlag = (value: string | undefined): boolean => /^(1|true|yes|sim)$/i.test(String(value || '').trim());
+
+const buildInitialAccountSteps = (): KocowaSignupStep[] => [
+  { key: 'temp_email', label: 'Gerar e-mail temporário (TempMail)', status: 'pending' },
+  { key: 'open_page', label: 'Acessar página de cadastro Kocowa+', status: 'pending' },
+  { key: 'fill_step1', label: 'Preencher Nome, E-mail, Senha e clicar Próximo', status: 'pending' },
+  { key: 'fill_step2', label: 'Preencher Nascimento (14/02/1996), Gênero e Confirmar', status: 'pending' },
+  { key: 'verify_email', label: 'Validar e-mail / confirmar criação da conta', status: 'pending' },
+];
+
+const ensureDir = (dirPath: string) => {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+};
+
+export const getKocowaSignupHistory = (): KocowaSignupHistoryRecord[] => {
+  try {
+    if (!fs.existsSync(HISTORY_FILE_PATH)) return [];
+    const raw = fs.readFileSync(HISTORY_FILE_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const appendKocowaSignupHistory = (record: KocowaSignupHistoryRecord) => {
+  try {
+    ensureDir(path.dirname(HISTORY_FILE_PATH));
+    const current = getKocowaSignupHistory();
+    const updated = [record, ...current].slice(0, 200);
+    fs.writeFileSync(HISTORY_FILE_PATH, JSON.stringify(updated, null, 2), 'utf8');
+  } catch (err: any) {
+    console.warn('[KocowaSignup] Erro ao salvar historico local:', err?.message || err);
+  }
+};
+
+function resolveChromiumExecutable(chromium: any): string | undefined {
+  const envPath = process.env.VIKI_CHROMIUM_EXECUTABLE_PATH || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '';
+  if (envPath && fs.existsSync(envPath)) {
+    return envPath;
+  }
+
+  try {
+    const bundledPath = chromium.executablePath();
+    if (bundledPath && fs.existsSync(bundledPath)) {
+      return bundledPath;
+    }
+  } catch {
+    // ignore
+  }
+
+  if (process.platform !== 'win32') {
+    const systemBins = [
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/snap/bin/chromium',
+      '/usr/local/bin/chromium',
+    ];
+    for (const bin of systemBins) {
+      if (fs.existsSync(bin)) return bin;
+    }
+  }
+
+  return undefined;
+}
+
+const detectCaptchaChallenge = async (page: any): Promise<string | null> => {
+  try {
+    return await page.evaluate(() => {
+      const selectors = [
+        'iframe[src*="recaptcha"]',
+        'iframe[src*="hcaptcha"]',
+        'iframe[src*="turnstile"]',
+        'iframe[src*="arkose"]',
+        '.g-recaptcha',
+        '.cf-turnstile',
+        '#challenge-running',
+      ];
+      for (const sel of selectors) {
+        const el = document.querySelector(sel) as HTMLElement | null;
+        if (el && (el.offsetWidth > 0 || el.offsetHeight > 0 || sel === '#challenge-running')) {
+          return `Widget anti-bot detectado (${sel})`;
+        }
+      }
+
+      const bodyText = (document.body?.innerText || '').toLowerCase();
+      if (
+        bodyText.includes('verify you are human') ||
+        bodyText.includes('checking your browser') ||
+        bodyText.includes('just a moment') ||
+        (bodyText.includes('access denied') && bodyText.length < 1500)
+      ) {
+        return 'Página exibiu verificação anti-bot / bloqueio';
+      }
+      return null;
+    });
+  } catch {
+    return null;
+  }
+};
+
+const dismissCookiesBanner = async (page: any) => {
+  const selectors = [
+    '#onetrust-accept-btn-handler',
+    'button:has-text("Aceitar Cookies")',
+    'button:has-text("Rejeitar Cookies Não Necessários")',
+    'button:has-text("Accept All Cookies")',
+    'button:has-text("Accept All")',
+  ];
+  for (const sel of selectors) {
+    try {
+      const btn = page.locator(sel).first();
+      if (await btn.isVisible({ timeout: 800 })) {
+        await btn.click({ timeout: 2000 }).catch(() => {});
+        await page.waitForTimeout(400);
+        return;
+      }
+    } catch {
+      // ignore
+    }
+  }
+};
+
+const collectVisibleErrors = async (page: any): Promise<string[]> => {
+  try {
+    return await page.evaluate(() => {
+      const nodes = Array.from(
+        document.querySelectorAll('label.error, .error-message, .invalid-feedback, .alert, .toast, [role="alert"]')
+      );
+      const msgs: string[] = [];
+      for (const node of nodes) {
+        const el = node as HTMLElement;
+        const visible = !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+        const text = (el.innerText || el.textContent || '').trim();
+        if (visible && text && text.length >= 2) {
+          msgs.push(text);
+        }
+      }
+      return Array.from(new Set(msgs));
+    });
+  } catch {
+    return [];
+  }
+};
+
+const captureDebugScreenshot = async (page: any, prefix: string): Promise<string | undefined> => {
+  try {
+    ensureDir(SCREENSHOTS_DIR);
+    const filename = `${prefix}-${Date.now()}.png`;
+    const fullPath = path.join(SCREENSHOTS_DIR, filename);
+    await page.screenshot({ path: fullPath, fullPage: true });
+    return fullPath;
+  } catch {
+    return undefined;
+  }
+};
+
+const selectKocowaDropdown = async (
+  page: any,
+  controlsId: string,
+  inputName: string,
+  targetText: string
+): Promise<void> => {
+  const labelLoc = page.locator(`label[aria-controls="${controlsId}"]`).first();
+  await labelLoc.scrollIntoViewIfNeeded().catch(() => {});
+  await labelLoc.click({ timeout: 5000 });
+
+  const optionsLoc = page.locator(`#${controlsId} [role="option"]`);
+  await optionsLoc.first().waitFor({ state: 'visible', timeout: 5000 });
+
+  const exactOption = page
+    .locator(`#${controlsId} [role="option"]`)
+    .filter({ hasText: new RegExp(`^\\s*${targetText}\\s*$`) })
+    .first();
+
+  await exactOption.scrollIntoViewIfNeeded().catch(() => {});
+  await exactOption.click({ timeout: 5000 });
+  await page.waitForTimeout(250);
+
+  const currentVal = await page.locator(`input[name="${inputName}"]`).first().inputValue().catch(() => '');
+  const normalizedTarget = String(parseInt(targetText, 10));
+  const normalizedCurrent = currentVal ? String(parseInt(currentVal, 10)) : '';
+
+  if (!currentVal || (currentVal.trim() !== targetText && normalizedCurrent !== normalizedTarget)) {
+    await page.evaluate(
+      ({ name, val }) => {
+        const input = document.querySelector(`input[name="${name}"]`) as HTMLInputElement | null;
+        if (!input) return;
+        input.value = val;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      },
+      { name: inputName, val: targetText }
+    );
+  }
+};
+
+const saveKocowaCredentialToSupabase = async (email: string, password: string): Promise<string | null> => {
+  try {
+    const supabase = getServerSupabase();
+    const { data, error } = await supabase
+      .from('credentials')
+      .upsert({
+        service: 'Kocowa+',
+        email,
+        password,
+        published_at: nowIso(),
+        is_visible: true,
+      })
+      .select('id')
+      .single();
+
+    if (error) {
+      console.error('[KocowaSignup] Erro ao salvar no Supabase credentials:', error.message);
+      return null;
+    }
+    return data?.id ? String(data.id) : null;
+  } catch (err: any) {
+    console.error('[KocowaSignup] Excecao ao salvar no Supabase credentials:', err?.message || err);
+    return null;
+  }
+};
+
+const isDisposableEmailError = (msg: string): boolean =>
+  /disposable|tempor[aá]r|domain|dom[ií]nio|invalid email|e-?mail inv[aá]lido|blocked|blacklist|not allowed|n[aã]o permitido/i.test(msg);
+
+const runSingleAttemptWithProvider = async (
+  params: {
+    name: string;
+    password: string;
+    preferredProvider?: TempMailProvider;
+    saveToCredentials: boolean;
+    accountState: KocowaSignupAccountResult;
+    setStep: (key: string, status: KocowaSignupStepStatus, details?: string) => void;
+    emitUpdate: () => void;
+  }
+): Promise<{ ok: boolean; disposableRejected?: boolean; error?: string; captchaBlocked?: boolean }> => {
+  const { name, password, preferredProvider, saveToCredentials, accountState, setStep, emitUpdate } = params;
+  let browser: any = null;
+  let context: any = null;
+  let inbox: TempMailInbox | null = null;
+  let page: any = null;
+
+  try {
+    // 1. Criar email temporario
+    setStep('temp_email', 'running', preferredProvider ? `Criando via ${preferredProvider}...` : 'Gerando e-mail temporário...');
+    emitUpdate();
+
+    inbox = await createTempMailInbox(preferredProvider);
+    accountState.email = inbox.address;
+    accountState.provider = inbox.provider;
+    setStep('temp_email', 'success', `${inbox.address} (${inbox.provider})`);
+    emitUpdate();
+
+    // 2. Abrir Kocowa Signup
+    setStep('open_page', 'running', 'Abrindo https://www.kocowa.com/pt_br/signup...');
+    emitUpdate();
+
+    const { chromium } = await import('patchright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    const headless = !envFlag(process.env.KOCOWA_HEADFUL);
+    browser = await chromium.launch({
+      headless,
+      ...(executablePath ? { executablePath } : {}),
+    });
+    context = await browser.newContext({
+      locale: 'pt-BR',
+      viewport: { width: 1280, height: 900 },
+    });
+    page = await context.newPage();
+
+    await page.goto(KOCOWA_SIGNUP_URL, { waitUntil: 'domcontentloaded', timeout: 35_000 });
+    await page.locator('input[name="name"]').first().waitFor({ state: 'visible', timeout: 20_000 });
+    await dismissCookiesBanner(page);
+
+    const captchaOnLoad = await detectCaptchaChallenge(page);
+    if (captchaOnLoad) {
+      setStep('open_page', 'failed', captchaOnLoad);
+      emitUpdate();
+      return { ok: false, captchaBlocked: true, error: `CAPTCHA_BLOCKED: ${captchaOnLoad}` };
+    }
+
+    setStep('open_page', 'success', 'Página carregada');
+    emitUpdate();
+
+    // 3. Preencher etapa 1 (Nome, Email, Senha) e clicar Proximo
+    setStep('fill_step1', 'running', `Preenchendo ${name} / ${inbox.address}...`);
+    emitUpdate();
+
+    const nameInput = page.locator('input[name="name"]').first();
+    const emailInput = page.locator('input[name="user_id"]').first();
+    const passwordInput = page.locator('input[name="password"]').first();
+
+    await nameInput.fill(name);
+    await emailInput.fill(inbox.address);
+    await passwordInput.fill(password);
+    await page.waitForTimeout(300);
+
+    const nextBtn = page
+      .locator('button#qc_auto_signUp_next, button.proceed-btn.next')
+      .or(page.getByRole('button', { name: /^(pr[oó]ximo|next)$/i }))
+      .first();
+    await nextBtn.scrollIntoViewIfNeeded().catch(() => {});
+    await nextBtn.click({ timeout: 5000 });
+
+    const step2Locator = page
+      .locator('.birthday-box, label[aria-controls="date-dropdown"], #male')
+      .first();
+
+    let step2Visible = false;
+    try {
+      await step2Locator.waitFor({ state: 'visible', timeout: 9000 });
+      step2Visible = true;
+    } catch {
+      step2Visible = false;
+    }
+
+    if (!step2Visible) {
+      const captchaAfterNext = await detectCaptchaChallenge(page);
+      if (captchaAfterNext) {
+        setStep('fill_step1', 'failed', captchaAfterNext);
+        emitUpdate();
+        return { ok: false, captchaBlocked: true, error: `CAPTCHA_BLOCKED: ${captchaAfterNext}` };
+      }
+
+      const errors = await collectVisibleErrors(page);
+      const errMsg = errors.join(' | ') || 'Kocowa não avançou para a etapa 2 (data de nascimento / gênero).';
+      accountState.screenshotPath = await captureDebugScreenshot(page, 'fail-step1');
+      setStep('fill_step1', 'failed', errMsg);
+      emitUpdate();
+      return {
+        ok: false,
+        disposableRejected: isDisposableEmailError(errMsg),
+        error: errMsg,
+      };
+    }
+
+    setStep('fill_step1', 'success', 'Avançou para data de nascimento e gênero');
+    emitUpdate();
+
+    // 4. Etapa 2: Dia 14, Mes 02, Ano 1996, Genero Masculino e Confirmar
+    setStep('fill_step2', 'running', 'Selecionando 14/02/1996 e gênero Masculino...');
+    emitUpdate();
+
+    await selectKocowaDropdown(page, 'date-dropdown', 'birth_date', '14');
+    await selectKocowaDropdown(page, 'month-dropdown', 'birth_month', '02');
+    await selectKocowaDropdown(page, 'year-dropdown', 'birth_year', '1996');
+
+    const maleLabel = page.locator('label[for="male"]').first();
+    try {
+      await maleLabel.scrollIntoViewIfNeeded().catch(() => {});
+      await maleLabel.click({ timeout: 4000 });
+    } catch {
+      await page.locator('input#male').first().check({ force: true });
+    }
+
+    const isMaleChecked = await page.locator('input#male').first().isChecked().catch(() => false);
+    if (!isMaleChecked) {
+      await page.locator('input#male').first().check({ force: true });
+    }
+
+    const apiResponses: Array<{ url: string; status: number; body: string }> = [];
+    const onResponse = async (res: any) => {
+      try {
+        const resUrl = String(res.url() || '');
+        if (!/kocowa|wavve/i.test(resUrl)) return;
+        if (!/sign|user|account|register|auth|mail|verify|api/i.test(resUrl)) return;
+        const status = res.status();
+        const ct = String(res.headers()['content-type'] || '');
+        if (!ct.includes('json') && !ct.includes('text')) return;
+        const txt = await res.text().catch(() => '');
+        apiResponses.push({ url: resUrl, status, body: txt.slice(0, 350) });
+      } catch {
+        // ignore
+      }
+    };
+    page.on('response', onResponse);
+
+    const confirmBtn = page
+      .locator('button#qc_auto_signUp_confirm, button.proceed-btn.confirm')
+      .or(page.getByRole('button', { name: /^(confirmar|confirm|sign up|registrar)$/i }))
+      .first();
+    await confirmBtn.scrollIntoViewIfNeeded().catch(() => {});
+    await confirmBtn.click({ timeout: 5000 });
+
+    // Aguardar mudanca de pagina, resposta da API ou erro visivel
+    const waitDeadline = Date.now() + 15_000;
+    let leftSignupUrl = false;
+    let confirmErrorMsg = '';
+    while (Date.now() < waitDeadline) {
+      await page.waitForTimeout(700);
+      const currentUrl = page.url();
+      if (!currentUrl.includes('/signup')) {
+        leftSignupUrl = true;
+        break;
+      }
+
+      const captchaAfterConfirm = await detectCaptchaChallenge(page);
+      if (captchaAfterConfirm) {
+        setStep('fill_step2', 'failed', captchaAfterConfirm);
+        emitUpdate();
+        page.off('response', onResponse);
+        return { ok: false, captchaBlocked: true, error: `CAPTCHA_BLOCKED: ${captchaAfterConfirm}` };
+      }
+
+      const apiFail = apiResponses.find((r) => r.status >= 400 && /user|sign|register|account/i.test(r.url));
+      const visErrors = await collectVisibleErrors(page);
+      if (visErrors.length > 0) {
+        confirmErrorMsg = visErrors.join(' | ');
+        break;
+      }
+      if (apiFail) {
+        confirmErrorMsg = `Erro API Kocowa (${apiFail.status}): ${apiFail.body}`;
+        break;
+      }
+
+      const successTextOnPage = await page
+        .evaluate(() => /verifica|verify|confirm.*e-?mail|bem-vindo|welcome/i.test(document.body?.innerText || ''))
+        .catch(() => false);
+      if (successTextOnPage && apiResponses.some((r) => r.status >= 200 && r.status < 300)) {
+        break;
+      }
+    }
+
+    page.off('response', onResponse);
+
+    if (confirmErrorMsg) {
+      accountState.screenshotPath = await captureDebugScreenshot(page, 'fail-step2');
+      setStep('fill_step2', 'failed', confirmErrorMsg);
+      emitUpdate();
+      return {
+        ok: false,
+        disposableRejected: isDisposableEmailError(confirmErrorMsg),
+        error: confirmErrorMsg,
+      };
+    }
+
+    const postConfirmUrl = page.url();
+    const apiSuccess = apiResponses.find((r) => r.status >= 200 && r.status < 300);
+    setStep(
+      'fill_step2',
+      'success',
+      leftSignupUrl
+        ? `Confirmado! Redirecionado para ${postConfirmUrl}`
+        : apiSuccess
+          ? `Confirmado via API (${apiSuccess.status})`
+          : 'Confirmar clicado sem erros'
+    );
+    emitUpdate();
+
+    // 5. Verificar email de confirmacao / boas-vindas no TempMail
+    setStep('verify_email', 'running', 'Aguardando e-mail do Kocowa no TempMail (até 35s)...');
+    emitUpdate();
+
+    const emailRes = await waitForKocowaEmail(inbox, { timeoutMs: 35_000, pollIntervalMs: 3_000 });
+    let emailVerified = false;
+    let verificationNote = '';
+
+    if (emailRes.found) {
+      if (emailRes.verificationUrl) {
+        try {
+          await page.goto(emailRes.verificationUrl, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+          await page.waitForTimeout(3000);
+          emailVerified = true;
+          verificationNote = `E-mail validado via link (${emailRes.subject || 'Kocowa'})`;
+          setStep('verify_email', 'success', verificationNote);
+        } catch (navErr: any) {
+          emailVerified = false;
+          verificationNote = `Link encontrado, falha ao abrir: ${navErr?.message || navErr}`;
+          setStep('verify_email', 'failed', verificationNote);
+        }
+      } else if (emailRes.verificationCode) {
+        const codeInput = page.locator('input[name*="code" i], input[placeholder*="código" i], input[placeholder*="code" i]').first();
+        if (await codeInput.isVisible({ timeout: 2000 }).catch(() => false)) {
+          await codeInput.fill(emailRes.verificationCode);
+          await page
+            .locator('button[type="submit"], button:has-text("Confirmar"), button:has-text("Verificar"), button:has-text("Verify")')
+            .first()
+            .click({ timeout: 3000 })
+            .catch(() => {});
+          await page.waitForTimeout(3000);
+          emailVerified = true;
+          verificationNote = `Código ${emailRes.verificationCode} submetido na tela`;
+          setStep('verify_email', 'success', verificationNote);
+        } else {
+          emailVerified = true;
+          verificationNote = `E-mail recebido (${emailRes.subject}) com código ${emailRes.verificationCode}`;
+          setStep('verify_email', 'success', verificationNote);
+        }
+      } else {
+        emailVerified = true;
+        verificationNote = `E-mail recebido do Kocowa (${emailRes.subject || 'boas-vindas'}, sem link obrigatório)`;
+        setStep('verify_email', 'success', verificationNote);
+      }
+    } else {
+      const authIndicators = await page
+        .evaluate(() => {
+          const text = document.body?.innerText || '';
+          const hasLogout = /sair|sign out|log out|editar perfil/i.test(text);
+          const hasProfileCookie = /kocowa|token|user|session/i.test(document.cookie || '');
+          return { url: location.href, hasLogout, hasProfileCookie };
+        })
+        .catch(() => ({ url: postConfirmUrl, hasLogout: false, hasProfileCookie: false }));
+
+      if (leftSignupUrl || authIndicators.hasLogout || authIndicators.hasProfileCookie) {
+        verificationNote = `Conta criada e autenticada em ${authIndicators.url} (nenhum e-mail de verificação exigido/recebido em 35s)`;
+        setStep('verify_email', 'success', verificationNote);
+      } else {
+        accountState.screenshotPath = await captureDebugScreenshot(page, 'post-confirm');
+        verificationNote = 'Confirmar enviado, mas não houve redirecionamento nem e-mail em 35s.';
+        setStep('verify_email', 'failed', verificationNote);
+        emitUpdate();
+        return { ok: false, error: verificationNote };
+      }
+    }
+
+    accountState.emailVerified = emailVerified;
+    accountState.verificationNote = verificationNote;
+    emitUpdate();
+
+    // 6. Salvar no Supabase credentials se solicitado
+    if (saveToCredentials) {
+      const credId = await saveKocowaCredentialToSupabase(inbox.address, password);
+      accountState.savedToCredentials = Boolean(credId);
+      accountState.credentialId = credId;
+    }
+
+    appendKocowaSignupHistory({
+      id: `kocowa_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      jobId: accountState.index ? `batch_${accountState.index}` : `kocowa_${Date.now()}`,
+      email: inbox.address,
+      password,
+      name,
+      provider: inbox.provider,
+      emailVerified,
+      verificationNote,
+      savedToCredentials: accountState.savedToCredentials,
+      credentialId: accountState.credentialId,
+      createdAt: nowIso(),
+    });
+
+    return { ok: true };
+  } catch (err: any) {
+    const errMsg = err?.message || String(err);
+    if (page) {
+      accountState.screenshotPath = await captureDebugScreenshot(page, 'error');
+    }
+    return {
+      ok: false,
+      error: errMsg,
+      captchaBlocked: errMsg.includes('CAPTCHA_BLOCKED'),
+    };
+  } finally {
+    await context?.close?.().catch(() => {});
+    await browser?.close?.().catch(() => {});
+  }
+};
+
+export const createKocowaSignupBatchJob = (params: {
+  password: string;
+  quantity: number;
+  saveToCredentials?: boolean;
+  name?: string;
+}): KocowaSignupBatchJob => {
+  const jobId = `kocowa_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const quantity = Math.max(1, Math.min(20, Math.floor(Number(params.quantity) || 1)));
+  const name = String(params.name || 'eudorama').trim() || 'eudorama';
+  const saveToCredentials = Boolean(params.saveToCredentials);
+  const createdAt = nowIso();
+
+  const accounts: KocowaSignupAccountResult[] = Array.from({ length: quantity }, (_, idx) => ({
+    index: idx + 1,
+    status: 'queued',
+    name,
+    email: '',
+    password: params.password,
+    emailVerified: false,
+    savedToCredentials: false,
+    message: 'Na fila...',
+    steps: buildInitialAccountSteps(),
+    createdAt,
+  }));
+
+  return {
+    jobId,
+    status: 'queued',
+    password: params.password,
+    quantity,
+    saveToCredentials,
+    name,
+    completedCount: 0,
+    successCount: 0,
+    failedCount: 0,
+    message: `Preparando criação de ${quantity} conta(s) Kocowa+...`,
+    accounts,
+    createdAt,
+    updatedAt: createdAt,
+  };
+};
+
+export const runKocowaSignupBatchJob = async (
+  job: KocowaSignupBatchJob,
+  onUpdate: (updated: KocowaSignupBatchJob) => void
+): Promise<KocowaSignupBatchJob> => {
+  const cloneAndEmit = () => {
+    job.updatedAt = nowIso();
+    onUpdate({
+      ...job,
+      accounts: job.accounts.map((a) => ({
+        ...a,
+        steps: a.steps.map((s) => ({ ...s })),
+      })),
+    });
+  };
+
+  job.status = 'running';
+  job.message = `Criando ${job.quantity} conta(s) Kocowa+...`;
+  cloneAndEmit();
+
+  for (let i = 0; i < job.accounts.length; i += 1) {
+    const acc = job.accounts[i];
+    acc.status = 'running';
+    acc.message = `Iniciando conta ${acc.index} de ${job.quantity}...`;
+    cloneAndEmit();
+
+    const setStep = (key: string, status: KocowaSignupStepStatus, details?: string) => {
+      acc.steps = acc.steps.map((s) =>
+        s.key === key ? { ...s, status, ...(details ? { details } : {}), updatedAt: nowIso() } : s
+      );
+    };
+
+    let attempt = await runSingleAttemptWithProvider({
+      name: job.name,
+      password: job.password,
+      saveToCredentials: job.saveToCredentials,
+      accountState: acc,
+      setStep,
+      emitUpdate: cloneAndEmit,
+    });
+
+    if (!attempt.ok && !attempt.captchaBlocked && attempt.disposableRejected && acc.provider === 'mail.tm') {
+      acc.steps = buildInitialAccountSteps();
+      acc.message = 'Domínio mail.tm rejeitado, tentando fallback GuerrillaMail...';
+      cloneAndEmit();
+      attempt = await runSingleAttemptWithProvider({
+        name: job.name,
+        password: job.password,
+        preferredProvider: 'guerrillamail',
+        saveToCredentials: job.saveToCredentials,
+        accountState: acc,
+        setStep,
+        emitUpdate: cloneAndEmit,
+      });
+    }
+
+    if (attempt.ok) {
+      acc.status = 'success';
+      acc.message = acc.verificationNote || 'Conta Kocowa+ criada com sucesso!';
+      acc.finishedAt = nowIso();
+      job.successCount += 1;
+    } else {
+      acc.status = 'failed';
+      acc.message = attempt.error || 'Falha ao criar conta Kocowa+';
+      acc.finishedAt = nowIso();
+      job.failedCount += 1;
+    }
+
+    job.completedCount += 1;
+    job.message = `Progresso: ${job.completedCount}/${job.quantity} (${job.successCount} sucesso, ${job.failedCount} falha)`;
+    cloneAndEmit();
+
+    if (attempt.captchaBlocked) {
+      // Interrompe restante do lote se CAPTCHA bloqueou
+      for (let j = i + 1; j < job.accounts.length; j += 1) {
+        job.accounts[j].status = 'failed';
+        job.accounts[j].message = 'Lote interrompido por desafio CAPTCHA/anti-bot.';
+        job.accounts[j].finishedAt = nowIso();
+        job.failedCount += 1;
+        job.completedCount += 1;
+      }
+      break;
+    }
+
+    if (i < job.accounts.length - 1) {
+      await sleep(2000);
+    }
+  }
+
+  if (job.successCount === job.quantity) {
+    job.status = 'completed';
+    job.message = `${job.successCount} conta(s) Kocowa+ criada(s) com sucesso!`;
+  } else if (job.successCount > 0) {
+    job.status = 'partial';
+    job.message = `${job.successCount} criada(s), ${job.failedCount} falha(s).`;
+  } else {
+    job.status = 'failed';
+    job.message = job.accounts[0]?.message || 'Falha ao criar contas Kocowa+.';
+  }
+
+  cloneAndEmit();
+  return job;
+};
