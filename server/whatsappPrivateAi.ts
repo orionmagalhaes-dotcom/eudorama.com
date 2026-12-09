@@ -34,7 +34,58 @@ type PendingTvState = {
 };
 
 const pendingTvRequests = new Map<string, PendingTvState>();
-const PENDING_TV_TTL_MS = 10 * 60 * 1000;
+const PENDING_TV_TTL_MS = 4 * 60 * 1000;
+
+const NON_TV_CODE_BLACKLIST = new Set([
+  // Apps e planos
+  'VIKI', 'VIKIPASS', 'RAKUTEN', 'IQIYI', 'IQYI', 'IQIY', 'IQUE', 'IQUI', 'OQIYI', 'OQYI',
+  'WETV', 'KOCOWA', 'KOCOVA', 'DRAMABOX', 'DRAMA', 'YOUKU', 'YOKU', 'DORAMA', 'DORAMAS',
+  'EUDORAMA', 'NETFLIX', 'DISNEY', 'PRIME', 'GLOBO', 'PASS', 'PLUS', 'VIP', 'COMBO',
+  'MENSAL', 'ANUAL', 'PLANO', 'PLANOS', 'CONTA', 'CONTAS', 'ACESSO', 'ACESSOS', 'LOGIN', 'SENHA', 'EMAIL',
+  // Marcas de TV, sistemas e interface
+  'SAMSUNG', 'SANSUNG', 'LGTV', 'WEBOS', 'TIZEN', 'ANDROID', 'GOOGLE', 'ROKU', 'ROKUTV',
+  'PHILIPS', 'PHILCO', 'TOSHIBA', 'SEMP', 'HISENSE', 'XIAOMI', 'MIBOX', 'TVBOX', 'FIRETV',
+  'SONY', 'BRAVIA', 'PANASONIC', 'AOC', 'TCL', 'SMART', 'SMARTTV', 'CELULAR', 'IPHONE', 'TABLET',
+  'HDMI', 'HDMI1', 'HDMI2', 'HDMI3', 'HDMI4', 'WIFI', 'REDE', 'TELA', 'CODIGO', 'ENTRAR', 'SAIR',
+  'ERRO', 'ERROR', 'FREE', 'HOME', 'MENU', 'PLAY', 'STORE', 'SIGNIN', 'SIGNOUT',
+  // Palavras comuns em português de 4 a 8 letras
+  'PAGUEI', 'PAGO', 'PAGAR', 'VALOR', 'PRECO', 'RECIBO', 'PIX', 'RENOVAR', 'RENOVEI', 'ATIVAR', 'ATIVEI',
+  'QUERO', 'ESSE', 'ESSA', 'ESSES', 'ESSAS', 'DOIS', 'TRES', 'TODOS', 'TODAS', 'TUDO', 'NADA',
+  'AQUI', 'AGORA', 'HOJE', 'ONTEM', 'AMANHA', 'SEMANA', 'MESES', 'DIAS', 'HORA', 'HORAS',
+  'CERTO', 'CERTA', 'OKAY', 'OKKK', 'SIMM', 'SIMMM', 'NAOO', 'OBGD', 'OBGDA', 'OBRIGADA', 'OBRIGADO',
+  'VALEU', 'BOMDIA', 'BOATARDE', 'BOANOITE', 'AMEM', 'AJUDA', 'FAVOR', 'TRAVOU', 'PAROU', 'CAIU',
+  'VOLTOU', 'ABRIU', 'FECHOU', 'RUIM', 'OTIMO', 'OTIMA', 'MUITO', 'MAIS', 'MENOS', 'AINDA', 'DEPOIS',
+  'ANTES', 'FICAR', 'FICA', 'TENHO', 'TINHA', 'ESTAO', 'ESTA', 'COMO', 'QUAL', 'QUAIS', 'QUANDO', 'ONDE'
+]);
+
+const KNOWN_PRICE_DIGITS = new Set(['1690', '1990', '2490', '2990', '3490', '3990', '2000', '2500', '1700', '1500']);
+
+function isValidTvActivationCode(rawCode: string | null | undefined, sourceText?: string): boolean {
+  const clean = String(rawCode || '').replace(/[\s-]/g, '').trim();
+  if (!/^[a-zA-Z0-9]{4,8}$/.test(clean)) return false;
+  const upper = clean.toUpperCase();
+  if (NON_TV_CODE_BLACKLIST.has(upper)) return false;
+  if (/^(202\d|203\d)$/.test(clean)) return false; // Anos
+  if (KNOWN_PRICE_DIGITS.has(clean)) return false; // Preços sem vírgula
+  if (/^(.)\1+$/.test(upper)) return false; // Caracteres repetidos (KKKK, 1111)
+
+  if (sourceText) {
+    const rawTokens = sourceText
+      .replace(/[-–—]/g, '')
+      .split(/\s+/)
+      .map((t) => t.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, ''));
+    const existsAsToken = rawTokens.some((t) => t.toUpperCase() === upper);
+    if (!existsAsToken) return false;
+
+    // Se a mensagem tem várias palavras e o candidato é composto só de letras (sem números),
+    // exige exatamente 5-6 letras (padrão Viki) e que não seja uma palavra comum minúscula no meio de frase
+    const wordCount = sourceText.trim().split(/\s+/).length;
+    if (wordCount >= 3 && !/\d/.test(clean)) {
+      if (clean.length < 5 || clean.length > 6) return false;
+    }
+  }
+  return true;
+}
 
 function getGeminiApiKey(): string {
   return String(process.env.API_GEMINI || process.env.GEMINI_API_KEY || '').trim();
@@ -199,39 +250,80 @@ async function callGeminiJson(parts: any[], feature: GeminiFeatureKey, maxOutput
   return res.ok ? res.json ?? null : null;
 }
 
+function isAutomatedSystemOutgoingText(text: string): boolean {
+  const t = String(text || '');
+  return /🌸|🍿|📱✨|📺✨|Pagamento de \*R\$|Recebi a foto|Recebi o código|dados de acesso|promoção especial|Passando para lembrar|sua assinatura do/i.test(
+    t
+  );
+}
+
 function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
   transcriptText: string;
   lastOutgoingMinutesAgo: number | null;
+  lastHumanAttendantMinutesAgo: number | null;
+  lastHumanAttendantTs: number;
+  recentClientMediaMinutesAgo: number | null;
   labels: string[];
 } {
   const msgs = getChatTranscript(event.jid || event.phoneDigits);
   const labels = getChatLabelsForContact(event.jid || event.phoneDigits);
   let lastOutgoingTs = 0;
+  let lastHumanAttendantTs = 0;
+  let lastClientMediaTs = 0;
+
   for (const m of msgs) {
-    if (m.fromMe && m.timestampMs > lastOutgoingTs) lastOutgoingTs = m.timestampMs;
+    if (m.fromMe) {
+      if (m.timestampMs > lastOutgoingTs) lastOutgoingTs = m.timestampMs;
+      const isHumanVoice = Boolean(m.mediaLabel && /áudio/i.test(m.mediaLabel));
+      const isHumanText = !isAutomatedSystemOutgoingText(m.text || '');
+      if ((isHumanVoice || isHumanText) && m.timestampMs > lastHumanAttendantTs) {
+        lastHumanAttendantTs = m.timestampMs;
+      }
+    } else if (m.mediaLabel && /imagem|documento|pdf/i.test(m.mediaLabel)) {
+      if (m.timestampMs > lastClientMediaTs) lastClientMediaTs = m.timestampMs;
+    }
   }
-  const lastOutgoingMinutesAgo =
-    lastOutgoingTs > 0 ? Math.max(0, Math.round((Date.now() - lastOutgoingTs) / 60_000)) : null;
+
+  const now = Date.now();
+  const lastOutgoingMinutesAgo = lastOutgoingTs > 0 ? Math.max(0, Math.round((now - lastOutgoingTs) / 60_000)) : null;
+  const lastHumanAttendantMinutesAgo =
+    lastHumanAttendantTs > 0 ? Math.max(0, Math.round((now - lastHumanAttendantTs) / 60_000)) : null;
+  const recentClientMediaMinutesAgo =
+    lastClientMediaTs > 0 ? Math.max(0, Math.round((now - lastClientMediaTs) / 60_000)) : null;
 
   if (msgs.length === 0) {
     return {
       transcriptText: '(Sem mensagens anteriores gravadas nesta sessão)',
       lastOutgoingMinutesAgo,
+      lastHumanAttendantMinutesAgo,
+      lastHumanAttendantTs,
+      recentClientMediaMinutesAgo,
       labels
     };
   }
 
   const transcriptText = msgs
-    .slice(-14)
+    .slice(-15)
     .map((m) => {
       const brTime = new Date(m.timestampMs - 3 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ');
-      const who = m.fromMe ? 'EuDorama (Atendente/Sistema)' : 'Cliente';
+      const who = m.fromMe
+        ? isAutomatedSystemOutgoingText(m.text || '') && !(m.mediaLabel && /áudio/i.test(m.mediaLabel))
+          ? 'EuDorama (Mensagem Automática)'
+          : 'EuDorama (Atendente Humano)'
+        : 'Cliente';
       const content = [m.mediaLabel, m.text, m.aiSummary ? `[${m.aiSummary}]` : ''].filter(Boolean).join(' ');
-      return `[${brTime}] ${who}: ${content.slice(0, 350)}`;
+      return `[${brTime}] ${who}: ${content.slice(0, 360)}`;
     })
     .join('\n');
 
-  return { transcriptText, lastOutgoingMinutesAgo, labels };
+  return {
+    transcriptText,
+    lastOutgoingMinutesAgo,
+    lastHumanAttendantMinutesAgo,
+    lastHumanAttendantTs,
+    recentClientMediaMinutesAgo,
+    labels
+  };
 }
 
 async function replyPrivate(event: IncomingWhatsAppMessageEvent, text: string) {
@@ -344,12 +436,14 @@ async function handleTvPhotoFlow(event: IncomingWhatsAppMessageEvent, client: an
     return false;
   }
 
-  const prompt = `Analise a imagem enviada no WhatsApp.
-1. "isTvCodeScreen": true SOMENTE se mostrar tela de TV/aparelho pedindo código de login/ativação (4-8 letras/números). Comprovantes PIX/cenas = false.
-2. "app": "viki" (tela AZUL, viki.com/samsung|lgtv|androidtv ou logo Viki) ou "iqiyi" (NUNCA azul, geralmente escura/verde/branca, iq.com/tv ou logo iQIYI).
-3. Se "viki", "tvModel": "samsung" (/samsung), "lg" (/lg), senão "android".
-4. "tvCode": 4-8 letras/números sem espaço/hífen.
-Legenda: "${event.text || ''}"
+  const { transcriptText } = buildRecentConversationBlock(event);
+  const prompt = `Contexto recente da conversa:\n${transcriptText}\n\nAnalise a imagem enviada agora pela cliente no WhatsApp.
+1. "isTvCodeScreen": true SOMENTE se a foto mostrar literalmente a tela de login/pareamento de uma TV exibindo um código curto de ativação (4-8 letras/números) junto de instruções como viki.com/samsungtv, viki.com/lgtv, viki.com/androidtv, iq.com/tv ou QR Code de login na TV.
+   IMPORTANTE: Comprovantes PIX, prints de conversa, telas de erro/loja de aplicativos ("app indisponível"), cenas/capas de doramas ou telas pedindo assinatura = SEMPRE false!
+2. "app": "viki" (tela AZUL da Rakuten Viki / viki.com) ou "iqiyi" (tela escura/verde/branca iQIYI / iq.com/tv).
+3. Se "viki", "tvModel": "samsung" (/samsungtv), "lg" (/lgtv), senão "android".
+4. "tvCode": SOMENTE o código alfanumérico de ativação (4-8 caracteres, NUNCA o nome do app ou da marca).
+Legenda da imagem: "${event.text || ''}"
 JSON: {"isTvCodeScreen": boolean, "app": "viki"|"iqiyi"|null, "tvModel": "samsung"|"lg"|"android"|null, "tvCode": string|null}`;
 
   const parsed = await callGeminiJson([
@@ -366,7 +460,7 @@ JSON: {"isTvCodeScreen": boolean, "app": "viki"|"iqiyi"|null, "tvModel": "samsun
 
   const app = parsed.app === 'viki' ? 'viki' : parsed.app === 'iqiyi' ? 'iqiyi' : null;
   const tvCode = String(parsed.tvCode || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
-  if (!app || !/^[a-zA-Z0-9]{4,8}$/.test(tvCode)) return false;
+  if (!app || !isValidTvActivationCode(tvCode)) return false;
 
   event.mediaHandled = true;
   pendingTvRequests.delete(client.id);
@@ -402,257 +496,261 @@ function detectTvModelFromText(text: string): VikiTvModel | null {
   return null;
 }
 
-function extractStrictTvCodeTokens(text: string): string[] {
-  const tokens = text
+function extractCandidateTvTokensFromText(text: string): string[] {
+  return text
     .replace(/[-–—]/g, '')
     .split(/\s+/)
     .map((t) => t.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, ''))
-    .filter((t) => /^[a-zA-Z0-9]{4,8}$/.test(t) && (/\d/.test(t) || t === t.toUpperCase()));
-  return tokens;
+    .filter((t) => isValidTvActivationCode(t, text));
 }
 
-function tryParseTvCodeLocally(text: string): { tvCode: string; app: 'viki' | 'iqiyi' | null; tvModel: VikiTvModel | null } | null {
-  const trimmed = text.trim();
-  const compact = trimmed.replace(/[\s-]/g, '');
-  if (/^[a-zA-Z0-9]{4,8}$/.test(compact) && (/\d/.test(compact) || compact === compact.toUpperCase())) {
-    return { tvCode: compact, app: null, tvModel: null };
-  }
+function shouldRunContextualClientAi(text: string, hasPendingTv: boolean): boolean {
+  const clean = text.trim();
+  if (clean.length < 2) return false;
+  if (hasPendingTv) return true;
 
-  const app = detectAppFromText(trimmed);
-  const tvModel = detectTvModelFromText(trimmed);
-  const tokens = extractStrictTvCodeTokens(trimmed);
-  // Ignora palavras de marca em caixa alta (ex: LG, TV, VIKI, IQIYI, SAMSUNG)
-  const codeCandidates = tokens.filter((t) => !/^(VIKI|IQIYI|IQYI|TV|LG|TCL|SONY|AOC|PASS|PLUS|VIP)$/i.test(t));
-
-  if (app && codeCandidates.length === 1) {
-    return { tvCode: codeCandidates[0], app, tvModel };
-  }
-  return null;
-}
-
-function looksLikeTvCodeMessage(text: string): boolean {
-  const trimmed = text.trim();
-  if (trimmed.length < 4 || trimmed.length > 180) return false;
-
-  const compact = trimmed.replace(/[\s-]/g, '');
-  if (/^[a-zA-Z0-9]{4,8}$/.test(compact) && (/\d/.test(compact) || compact === compact.toUpperCase())) {
-    return true;
-  }
-
-  const hasTvContext = /\b(tv|c[oó]digo|cod|conectar|ativar|viki|iqiyi|iqyi|iqi|tela|apareceu|samsung|lg|android)\b/i.test(trimmed);
-  const tokens = extractStrictTvCodeTokens(trimmed).filter(
-    (t) => !/^(VIKI|IQIYI|IQYI|TV|LG|TCL|SONY|AOC|PASS|PLUS|VIP)$/i.test(t)
-  );
-  return hasTvContext && tokens.length > 0;
-}
-
-async function handleTvTextFlow(event: IncomingWhatsAppMessageEvent, client: any): Promise<boolean> {
-  const text = String(event.text || '').trim();
-  if (!text) return false;
-
-  const existing = pendingTvRequests.get(client.id);
-  if (existing && Date.now() - existing.createdAt > PENDING_TV_TTL_MS) {
-    pendingTvRequests.delete(client.id);
-  }
-
-  const pending = pendingTvRequests.get(client.id);
-
-  // 1. Se a cliente está respondendo à pergunta de app ou marca da TV
-  if (pending) {
-    if (pending.stage === 'need_app') {
-      let app = detectAppFromText(text);
-      let tvModel = detectTvModelFromText(text);
-
-      if (!app) {
-        const parsed = await callGeminiJson([
-          {
-            text: `A cliente enviou antes o código de TV "${pending.tvCode}" e perguntamos qual é o app (Viki ou iQIYI).
-Resposta da cliente: "${text}"
-Responda APENAS JSON: {"app": "viki" | "iqiyi" | null, "tvModel": "samsung" | "lg" | "android" | null, "newCode": string | null}`
-          }
-        ], 'privado_tv');
-        if (parsed?.app === 'viki' || parsed?.app === 'iqiyi') app = parsed.app;
-        if (parsed?.tvModel === 'samsung' || parsed?.tvModel === 'lg' || parsed?.tvModel === 'android') tvModel = parsed.tvModel;
-        if (parsed?.newCode && /^[a-zA-Z0-9]{4,8}$/.test(String(parsed.newCode))) {
-          pending.tvCode = String(parsed.newCode);
-        }
-      }
-
-      if (app === 'iqiyi') {
-        pendingTvRequests.delete(client.id);
-        return executeTvAutomationJob({
-          event,
-          client,
-          app: 'iqiyi',
-          tvCode: pending.tvCode,
-          tvModel: 'android',
-          sourceLabel: 'o código da sua TV'
-        });
-      }
-
-      if (app === 'viki') {
-        if (tvModel) {
-          pendingTvRequests.delete(client.id);
-          return executeTvAutomationJob({
-            event,
-            client,
-            app: 'viki',
-            tvCode: pending.tvCode,
-            tvModel,
-            sourceLabel: 'o código da sua TV'
-          });
-        }
-        pendingTvRequests.set(client.id, {
-          ...pending,
-          app: 'viki',
-          stage: 'need_tv_model',
-          createdAt: Date.now()
-        });
-        await replyPrivate(
-          event,
-          `Perfeito, é para o *Viki Pass*! 📺✨\nQual é a *marca da sua TV* (ex: Samsung, LG, Android TV, TCL, Philips)?`
-        );
-        return true;
-      }
-    } else if (pending.stage === 'need_tv_model') {
-      let tvModel = detectTvModelFromText(text);
-      if (!tvModel) {
-        const parsed = await callGeminiJson([
-          {
-            text: `A cliente quer conectar o código "${pending.tvCode}" no Viki Pass e perguntamos a marca da TV.
-Resposta da cliente: "${text}"
-Regras: Samsung -> "samsung", LG -> "lg", qualquer outra TV Android/Google TV/TCL/Philips/Sony/TV Box/Fire TV -> "android". Se não responder marca de TV, retorne null.
-Responda APENAS JSON: {"tvModel": "samsung" | "lg" | "android" | null}`
-          }
-        ], 'privado_tv');
-        if (parsed?.tvModel === 'samsung' || parsed?.tvModel === 'lg' || parsed?.tvModel === 'android') {
-          tvModel = parsed.tvModel;
-        }
-      }
-
-      if (tvModel) {
-        pendingTvRequests.delete(client.id);
-        return executeTvAutomationJob({
-          event,
-          client,
-          app: 'viki',
-          tvCode: pending.tvCode,
-          tvModel,
-          sourceLabel: 'o código da sua TV'
-        });
-      }
-    }
-  }
-
-  // 2. Nova mensagem de texto com possível código de TV
-  const localTv = tryParseTvCodeLocally(text);
-  let tvCode = localTv?.tvCode || '';
-  let app: 'viki' | 'iqiyi' | null = localTv?.app || null;
-  let tvModel: VikiTvModel | null = localTv?.tvModel || null;
-
-  if (!localTv) {
-    if (!looksLikeTvCodeMessage(text)) return false;
-
-    const { transcriptText } = buildRecentConversationBlock(event);
-    const prompt = `Histórico recente da conversa:\n${transcriptText}\n\nNova mensagem da cliente: "${text}"
-"isTvCodeMessage": true SOMENTE se a cliente estiver enviando agora um código de ativação de TV (4-8 letras/números exibido na TV Viki ou iQIYI). Se pelo contexto da conversa for valor, PIX, senha, protocolo, resposta a uma pergunta do atendente ou outro assunto, retorne false!
-"tvCode": 4-8 letras/números sem espaço/hífen.
-"app": "viki"|"iqiyi"|null (use o contexto da conversa se o app já tiver sido citado).
-"tvModel": "samsung"|"lg"|"android"|null.
-JSON: {"isTvCodeMessage": boolean, "tvCode": string|null, "app": "viki"|"iqiyi"|null, "tvModel": "samsung"|"lg"|"android"|null}`;
-
-    const parsed = await callGeminiJson([{ text: prompt }], 'privado_tv');
-    if (!parsed?.isTvCodeMessage || !parsed?.tvCode) return false;
-
-    tvCode = String(parsed.tvCode || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
-    if (!/^[a-zA-Z0-9]{4,8}$/.test(tvCode)) return false;
-
-    app = parsed.app === 'viki' ? 'viki' : parsed.app === 'iqiyi' ? 'iqiyi' : detectAppFromText(text);
-    tvModel =
-      parsed.tvModel === 'samsung' || parsed.tvModel === 'lg' || parsed.tvModel === 'android'
-        ? parsed.tvModel
-        : detectTvModelFromText(text);
-  }
-
-  if (!app) {
-    pendingTvRequests.set(client.id, {
-      tvCode,
-      app: null,
-      tvModel,
-      stage: 'need_app',
-      createdAt: Date.now()
-    });
-    await replyPrivate(
-      event,
-      `Recebi o código *${tvCode}*! 📱✨\nPara eu conectar sua TV, qual é o aplicativo: *Viki Pass* ou *iQIYI*?`
-    );
-    return true;
-  }
-
-  if (app === 'viki' && !tvModel) {
-    pendingTvRequests.set(client.id, {
-      tvCode,
-      app: 'viki',
-      tvModel: null,
-      stage: 'need_tv_model',
-      createdAt: Date.now()
-    });
-    await replyPrivate(
-      event,
-      `Recebi o código *${tvCode}* para o *Viki Pass*! 📺✨\nQual é a *marca da sua TV* (ex: Samsung, LG, Android TV, TCL, Philips)?`
-    );
-    return true;
-  }
-
-  pendingTvRequests.delete(client.id);
-  return executeTvAutomationJob({
-    event,
-    client,
-    app,
-    tvCode,
-    tvModel: tvModel || 'android',
-    sourceLabel: 'o código da sua TV'
-  });
-}
-
-async function handleCredentialRequestFlow(event: IncomingWhatsAppMessageEvent, client: any): Promise<boolean> {
-  if (!event.text || event.text.length < 3) return false;
-
-  // Pré-filtro barato para não gastar IA em qualquer "oi" / "obrigada"
-  if (!/email|e-mail|senha|login|acesso|dados|credencial|conta|entrar|logar/i.test(event.text)) {
+  // Cortesia/confirmações curtas isoladas ou apenas nome de um app (ex: cliente mandou PIX e escreveu "IQIYI" ou "Viki") -> silêncio imediato!
+  if (
+    /^(?:oi+|ol[aá]+|bom\s+dia|boa\s+tarde|boa\s+noite|ok+|okay|certo|t[aá]\s*bom|beleza|entendi|obrigad[oa]+|obgd[oa]?|valeu|am[eé]m|sim+|n[aã]o+|pronto|feito|viki(?:\s+pass)?|iqiyi|iqyi|wetv|kocowa\+?|dramabox|youku|os\s+dois|todos?)[\s!.,?🌸💜❤️👍🙏]*$/i.test(
+      clean
+    )
+  ) {
     return false;
   }
 
-  const lastAt = privateCredCooldowns.get(client.id) || 0;
-  if (Date.now() - lastAt < 60 * 1000) return false;
-
-  const obviousCredRequest =
-    /^(?:oi[\s,!.]*)?(?:qual\s+(?:[eé]\s+)?(?:o\s+)?(?:meu\s+|a\s+minha\s+)?(?:login|e-?mail|senha|acesso)|(?:me\s+)?(?:manda|envia|passa|inform[ae])\s+(?:o\s+|a\s+|os\s+)?(?:meu\s+|minha\s+|meus\s+)?(?:login|e-?mail|senha|acesso|dados|credenciais)|esqueci\s+(?:a\s+|minha\s+)?senha|quais\s+(?:s[aã]o\s+)?(?:os\s+)?meus\s+dados)/i.test(
-      event.text.trim()
+  const candidateCodes = extractCandidateTvTokensFromText(clean);
+  const isStandaloneValidCode = clean.split(/\s+/).length === 1 && candidateCodes.length === 1;
+  const hasExplicitTvCodeIntent =
+    candidateCodes.length > 0 && /\b(c[oó]digo|cod|conectar|parear|ativar|viki\.com|iq\.com)\b/i.test(clean);
+  const hasCredOrAccountQuestionSignal =
+    /\b(venc\w*|validade|expir\w*|quando|quais\s+(?:s[aã]o\s+)?(?:os\s+)?(?:meus?\s+)?(?:apps?|aplicativos?|planos?|assinaturas?)|qual\s+(?:[eé]\s+)?(?:o\s+|a\s+)?(?:meu|minha)|aplicativos?\s+que\s+tenho|meus?\s+apps?|minha\s+assinatura|est[aá]\s+em\s+dia|quantos?\s+dias\s+faltam|e-?mail|senha|login|meus?\s+acessos?|dados\s+de\s+acesso|credencia\w*|esqueci\s+a?\s*senha)\b/i.test(
+      clean
     );
 
-  if (!obviousCredRequest) {
-    const { transcriptText } = buildRecentConversationBlock(event);
-    const prompt = `Histórico recente da conversa:\n${transcriptText}\n\nÚltima mensagem da cliente: "${event.text}"\nAnalisando o contexto real da conversa acima, a cliente está pedindo agora que enviemos o e-mail/senha/login de acesso dela (e isso ainda não acabou de ser respondido na mensagem anterior)?\nJSON: {"wantsCredentials": boolean}`;
-    const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais', 250);
-    if (!parsed?.wantsCredentials) return false;
+  return isStandaloneValidCode || hasExplicitTvCodeIntent || hasCredOrAccountQuestionSignal;
+}
+
+async function handleUnifiedClientTextFlow(
+  event: IncomingWhatsAppMessageEvent,
+  client: any,
+  queryText: string
+): Promise<boolean> {
+  const clean = String(queryText || '').trim();
+  if (!clean) return false;
+
+  const ctx = buildRecentConversationBlock(event);
+
+  // Limpa estado pendente de TV se expirou OU se um atendente humano falou manualmente depois que a pergunta foi feita
+  const existingPending = pendingTvRequests.get(client.id);
+  if (existingPending) {
+    const expired = Date.now() - existingPending.createdAt > PENDING_TV_TTL_MS;
+    const humanIntervenedAfter = ctx.lastHumanAttendantTs > existingPending.createdAt + 2000;
+    const codeActuallyInvalid = !isValidTvActivationCode(existingPending.tvCode);
+    if (expired || humanIntervenedAfter || codeActuallyInvalid) {
+      pendingTvRequests.delete(client.id);
+    }
   }
 
+  const pendingTv = pendingTvRequests.get(client.id) || null;
+
+  // Se a cliente acabou de enviar imagem/PDF (ex: comprovante PIX há <= 2 min) e escreveu apenas nome de app/valor, nunca interceptar aqui
+  if (
+    !pendingTv &&
+    ctx.recentClientMediaMinutesAgo !== null &&
+    ctx.recentClientMediaMinutesAgo <= 2 &&
+    clean.length <= 30 &&
+    !/\b(senha|login|e-?mail|quando\s+vence)\b/i.test(clean)
+  ) {
+    return false;
+  }
+
+  if (!shouldRunContextualClientAi(clean, Boolean(pendingTv))) {
+    return false;
+  }
+
+  const ownSubs = buildClientOwnMonthlySubsSummary(client);
   const creds = await getActiveServicesAndCredentialsForClient(client);
-  if (creds.length === 0) return false;
-
-  privateCredCooldowns.set(client.id, Date.now());
-
-  const blocks = creds.map(
-    (c) => `🎬 *${c.serviceName}*\n📧 E-mail: \`${c.email}\`\n🔑 Senha: \`${c.password}\``
-  );
-
   const firstName = String(client.client_name || 'Dorameira').trim().split(' ')[0];
-  const msg = `Olá, ${firstName}! Aqui estão os seus acessos ativos na *EuDorama*: 🌸\n\n${blocks.join('\n\n')}\n\nSe precisar conectar na TV, pode acessar o painel ou me mandar uma foto do código da TV por aqui! 💜📺`;
 
-  await replyPrivate(event, msg);
-  console.log(`[Privado IA] 🔑 Credenciais enviadas para ${client.client_name} (${creds.length} apps).`);
-  return true;
+  const subsLines = ownSubs.map((s) => {
+    const expBr = s.expiryDate.toLocaleDateString('pt-BR');
+    const paidBr = !Number.isNaN(new Date(s.paidAtStr).getTime())
+      ? new Date(s.paidAtStr).toLocaleDateString('pt-BR')
+      : '-';
+    const statusTxt =
+      s.daysRemaining > 0
+        ? `ativo (faltam ${s.daysRemaining} dia(s))`
+        : s.daysRemaining === 0
+          ? 'vence HOJE'
+          : `vencido há ${Math.abs(s.daysRemaining)} dia(s)`;
+    const tolTxt = s.toleranceStr ? ` | tolerância até ${new Date(s.toleranceStr).toLocaleDateString('pt-BR')}` : '';
+    return `- ${s.serviceName}: vence em ${expBr} (${statusTxt}, último pagamento em ${paidBr}${tolTxt})`;
+  });
+
+  const pendingBlock = pendingTv
+    ? `\nESTADO PENDENTE DE CONEXÃO DE TV: há poucos instantes a cliente enviou o código validado "${pendingTv.tvCode}" e perguntamos ${pendingTv.stage === 'need_app' ? 'qual é o aplicativo (Viki Pass ou iQIYI)' : 'qual é a marca da TV para o Viki Pass (Samsung, LG ou Android TV)'}. Verifique se a nova mensagem dela responde DIRETAMENTE a essa pergunta; se ela mudou de assunto, reclamou de problema ou está falando de outra coisa, retorne "action": "none"!\n`
+    : '';
+
+  const prompt = `Você é a inteligência de autoatendimento da *EuDorama* analisando em profundidade o contexto de uma conversa de WhatsApp com a cliente *${firstName}* (${client.phone_number}).
+Hoje é ${new Date().toLocaleDateString('pt-BR')}. Etiquetas do chat: [${ctx.labels.join(', ') || 'nenhuma'}].${ctx.lastHumanAttendantMinutesAgo !== null ? ` Última mensagem de ATENDENTE HUMANO há ${ctx.lastHumanAttendantMinutesAgo} min.` : ''}
+
+=== HISTÓRICO RECENTE DA CONVERSA (LEIA COM ATENÇÃO TOTAL AO CONTEXTO!) ===
+${ctx.transcriptText}
+${pendingBlock}
+=== NOVA MENSAGEM DA CLIENTE ===
+"${clean}"
+
+=== DADOS EXCLUSIVOS DO CADASTRO DA CLIENTE ${firstName} ===
+Assinaturas mensais (${ownSubs.length}):
+${subsLines.join('\n') || 'nenhuma'}
+Apps com credencial ativa disponível: ${creds.map((c) => c.serviceName).join(', ') || 'nenhum'}
+
+SUA MISSÃO: entender o contexto real da conversa e escolher EXATAMENTE UMA ação abaixo. Na dúvida, escolha SEMPRE "none" (ficar em silêncio para o humano atender)!
+
+1. "none" (FICAR 100% EM SILÊNCIO — USE EM TODOS ESTES CASOS):
+   - Quando um ATENDENTE HUMANO está conversando ativamente com a cliente (ex: trocando áudios/mensagens nos últimos minutos, tirando dúvida técnica, negociando renovação/PIX/combo/promoção) e a mensagem da cliente faz parte desse diálogo humano;
+   - Quando a cliente está relatando um problema técnico, reclamando ou comentando algo sobre a TV/celular/app SEM enviar um código real de ativação (ex.: "minha smart TV da AOC Roku não tem mais o app IQIYI", "fica ruim assistir pelo celular", "a TV saiu da conta", "está travando", "não consigo baixar");
+   - Quando a cliente apenas citou o nome de um aplicativo ("IQIYI", "Viki", "os dois") após mandar comprovante PIX ou respondendo cobrança/promoção;
+   - Quando a resposta já foi enviada nas últimas mensagens acima (zero repetição!).
+
+2. "connect_tv":
+   - SOMENTE quando a cliente estiver genuinamente querendo logar/ativar o app na TV AGORA e:
+     (a) enviou na mensagem um CÓDIGO REAL DE ATIVAÇÃO exibido na tela da TV (4 a 8 caracteres alfanuméricos como "tun7dr", "aakekx", "x8p4k2" — NUNCA confunda o nome de um app como "IQIYI"/"VIKI", marca de TV como "ROKU"/"AOC"/"SAMSUNG", valor ou palavra em português com um código!), OU
+     (b) está respondendo diretamente ao ESTADO PENDENTE DE CONEXÃO DE TV acima informando o app ("viki" ou "iqiyi") ou a marca da TV ("samsung", "lg" ou "android").
+
+3. "send_credentials":
+   - SOMENTE quando a cliente pedir claramente o login / e-mail / senha de acesso dela agora (ex: "qual meu login e senha do Viki?", "esqueci minha senha", "me manda meus dados de acesso") e os acessos ainda não acabaram de ser enviados logo acima.
+
+4. "answer_account_question":
+   - SOMENTE quando a cliente fizer uma pergunta objetiva e direta sobre os próprios dados cadastrais acima (ex: "quando vence meu Viki?", "quais aplicativos eu tenho ativos?", "quantos dias faltam pra vencer?") e não houver atendimento humano ativo tratando outro assunto.
+   - Se escolher esta ação, escreva "replyText" de forma CURTA, OBJETIVA, SIMPÁTICA E DIRETA AO PONTO (máximo 2 a 3 linhas curtas, respondendo somente o que ela perguntou, sem textos longos e sem citar dados de terceiros).
+
+Responda APENAS JSON válido:
+{
+  "action": "none" | "connect_tv" | "send_credentials" | "answer_account_question",
+  "tvCode": string | null,
+  "app": "viki" | "iqiyi" | null,
+  "tvModel": "samsung" | "lg" | "android" | null,
+  "replyText": string | null
+}`;
+
+  const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais', 550);
+  if (!parsed?.action || parsed.action === 'none') {
+    if (pendingTv) pendingTvRequests.delete(client.id);
+    return false;
+  }
+
+  // AÇÃO 1: CONECTAR TV (com validação rígida anti-falso-positivo em TypeScript!)
+  if (parsed.action === 'connect_tv') {
+    const rawCandidateCode = parsed.tvCode || pendingTv?.tvCode || null;
+    const cleanedCode = String(rawCandidateCode || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
+    const cameFromPending = Boolean(pendingTv && cleanedCode.toUpperCase() === pendingTv.tvCode.toUpperCase());
+
+    if (!isValidTvActivationCode(cleanedCode, cameFromPending ? undefined : clean)) {
+      console.log(`[Privado IA] 🛑 Código de TV rejeitado pela validação estrita ("${cleanedCode}") na msg: "${clean}"`);
+      pendingTvRequests.delete(client.id);
+      return false;
+    }
+
+    const app: 'viki' | 'iqiyi' | null =
+      parsed.app === 'viki' || parsed.app === 'iqiyi'
+        ? parsed.app
+        : pendingTv?.app || detectAppFromText(clean);
+    const tvModel: VikiTvModel | null =
+      parsed.tvModel === 'samsung' || parsed.tvModel === 'lg' || parsed.tvModel === 'android'
+        ? parsed.tvModel
+        : pendingTv?.tvModel || detectTvModelFromText(clean);
+
+    // Se a cliente só tem 1 entre Viki/iQIYI ativo no cadastro e não especificou qual app, já infere pelo cadastro dela!
+    let resolvedApp = app;
+    if (!resolvedApp) {
+      const activeTvApps = creds
+        .map((c) => c.canonicalKey)
+        .filter((k): k is 'viki' | 'iqiyi' => k === 'viki' || k === 'iqiyi');
+      if (activeTvApps.length === 1) {
+        resolvedApp = activeTvApps[0];
+      }
+    }
+
+    if (!resolvedApp) {
+      pendingTvRequests.set(client.id, {
+        tvCode: cleanedCode,
+        app: null,
+        tvModel,
+        stage: 'need_app',
+        createdAt: Date.now()
+      });
+      await replyPrivate(
+        event,
+        `Recebi o código *${cleanedCode}*! 📺\nÉ para conectar no *Viki Pass* ou no *iQIYI*?`
+      );
+      return true;
+    }
+
+    if (resolvedApp === 'viki' && !tvModel) {
+      pendingTvRequests.set(client.id, {
+        tvCode: cleanedCode,
+        app: 'viki',
+        tvModel: null,
+        stage: 'need_tv_model',
+        createdAt: Date.now()
+      });
+      await replyPrivate(
+        event,
+        `Qual é a *marca da sua TV* para eu conectar o *Viki Pass* (código *${cleanedCode}*)? (Ex: Samsung, LG, TCL, Android TV)`
+      );
+      return true;
+    }
+
+    pendingTvRequests.delete(client.id);
+    return executeTvAutomationJob({
+      event,
+      client,
+      app: resolvedApp,
+      tvCode: cleanedCode,
+      tvModel: tvModel || 'android',
+      sourceLabel: 'o código da sua TV'
+    });
+  }
+
+  // AÇÃO 2: ENVIAR CREDENCIAIS
+  if (parsed.action === 'send_credentials') {
+    const lastAt = privateCredCooldowns.get(client.id) || 0;
+    if (Date.now() - lastAt < 60 * 1000) return false;
+    if (creds.length === 0) return false;
+
+    const requestedApp = parsed.app || detectAppFromText(clean);
+    const filteredCreds = requestedApp
+      ? creds.filter((c) => c.canonicalKey === requestedApp)
+      : creds;
+    const targetCreds = filteredCreds.length > 0 ? filteredCreds : creds;
+
+    privateCredCooldowns.set(client.id, Date.now());
+    const blocks = targetCreds.map(
+      (c) => `🎬 *${c.serviceName}*\n📧 E-mail: \`${c.email}\`\n🔑 Senha: \`${c.password}\``
+    );
+    await replyPrivate(
+      event,
+      `Olá, ${firstName}! Seguem seus dados de acesso ativos: 🌸\n\n${blocks.join('\n\n')}`
+    );
+    console.log(`[Privado IA] 🔑 Credenciais enviadas para ${client.client_name} (${targetCreds.length} apps).`);
+    return true;
+  }
+
+  // AÇÃO 3: RESPONDER DÚVIDA OBJETIVA SOBRE A CONTA DELA
+  if (parsed.action === 'answer_account_question' && String(parsed.replyText || '').trim()) {
+    const lastAt = privateCredCooldowns.get(client.id) || 0;
+    if (Date.now() - lastAt < 15 * 1000) return false;
+    if (ownSubs.length === 0) return false;
+
+    const finalReply = String(parsed.replyText).trim();
+    privateCredCooldowns.set(client.id, Date.now());
+    await replyPrivate(event, finalReply);
+    console.log(`[Privado IA] 📋 Dúvida contextual respondida para ${client.client_name}.`);
+    return true;
+  }
+
+  return false;
 }
 
 async function transcribeClientAudio(event: IncomingWhatsAppMessageEvent): Promise<string> {
@@ -718,90 +816,6 @@ function buildClientOwnMonthlySubsSummary(client: any): Array<{
   return out;
 }
 
-async function handleClientAccountQuestionFlow(
-  event: IncomingWhatsAppMessageEvent,
-  client: any,
-  queryText: string
-): Promise<boolean> {
-  const clean = String(queryText || '').trim();
-  if (!clean || clean.length < 3) return false;
-
-  // Pré-filtro barato para perguntas sobre vencimento, aplicativos ativos, assinatura, pagamento ou status
-  if (
-    !/venc|validade|expira|quando|quais|qual|aplicativo|app|assinatura|plano|tenho|ativo|ativa|renova|paguei|pagamento|falta|dias|em dia|acesso|conta|login|senha|e-?mail/i.test(
-      clean
-    )
-  ) {
-    return false;
-  }
-
-  const lastAt = privateCredCooldowns.get(client.id) || 0;
-  if (Date.now() - lastAt < 15 * 1000) return false;
-
-  const ownSubs = buildClientOwnMonthlySubsSummary(client);
-  if (ownSubs.length === 0) return false;
-
-  const creds = await getActiveServicesAndCredentialsForClient(client);
-  const { transcriptText, lastOutgoingMinutesAgo, labels } = buildRecentConversationBlock(event);
-
-  const firstName = String(client.client_name || 'Dorameira').trim().split(' ')[0];
-  const subsLines = ownSubs.map((s) => {
-    const expBr = s.expiryDate.toLocaleDateString('pt-BR');
-    const paidBr = !Number.isNaN(new Date(s.paidAtStr).getTime())
-      ? new Date(s.paidAtStr).toLocaleDateString('pt-BR')
-      : '-';
-    const statusTxt =
-      s.daysRemaining > 0
-        ? `ativo (faltam ${s.daysRemaining} dia(s))`
-        : s.daysRemaining === 0
-          ? 'vence HOJE'
-          : `vencido há ${Math.abs(s.daysRemaining)} dia(s)`;
-    const tolTxt = s.toleranceStr ? ` | tolerância até ${new Date(s.toleranceStr).toLocaleDateString('pt-BR')}` : '';
-    return `- ${s.serviceName}: vence em ${expBr} (${statusTxt}, início/último pagamento em ${paidBr}${tolTxt})`;
-  });
-
-  const credLines = creds.map((c) => `- ${c.serviceName}: e-mail ${c.email} | senha ${c.password}`);
-
-  const prompt = `Você é a atendente inteligente da *EuDorama* analisando uma conversa de WhatsApp com a cliente *${firstName}* (${client.phone_number}).
-REGRA DE PRIVACIDADE ABSOLUTA: você só enxerga os dados vinculados ao número da PRÓPRIA cliente *${firstName}* abaixo e NUNCA deve citar terceiros, regras internas ou planos anuais.
-Hoje é ${new Date().toLocaleDateString('pt-BR')}. Etiquetas do chat: [${labels.join(', ') || 'nenhuma'}].${lastOutgoingMinutesAgo !== null ? ` Última mensagem enviada por EuDorama há ${lastOutgoingMinutesAgo} min.` : ''}
-
-=== HISTÓRICO RECENTE DA CONVERSA ===
-${transcriptText}
-
-=== NOVA MENSAGEM DA CLIENTE ===
-"${clean}"
-
-=== DADOS REAIS DO CADASTRO DA CLIENTE ${firstName} ===
-Assinaturas mensais (${ownSubs.length}):
-${subsLines.join('\n')}
-
-Credenciais ativas vinculadas ao cadastro dela (SÓ informe e-mail/senha se ela pedir login/senha/acesso!):
-${credLines.join('\n') || 'nenhuma'}
-
-REGRAS CRÍTICAS DE INTELIGÊNCIA E CONTEXTO (NUNCA RESPONDA NADA SEM SENTIDO!):
-1. Leia TODA a conversa recente acima antes de decidir.
-2. Retorne \`"shouldReply": false\` (FIQUE EM SILÊNCIO para o humano atender) nos seguintes casos:
-   - Se a mensagem da cliente for continuação/resposta a uma conversa manual ativa com o atendente (ex.: negociando valor/PIX/combo/desconto, escolhendo qual app quer contratar, respondendo uma pergunta do atendente, agradecendo, confirmando "ok/obrigada/vou olhar", reclamando de erro complexo que exige humano, ou falando de dorama/assunto que não é consulta dos dados acima);
-   - Se a resposta que você daria já acabou de ser informada nas últimas mensagens acima (evite repetição robótica!);
-   - Se você não tiver 100% de certeza de que a resposta faz total sentido dentro do fluxo da conversa.
-3. Retorne \`"shouldReply": true\` SOMENTE quando a cliente estiver genuinamente fazendo uma pergunta direta sobre os próprios dados cadastrais acima (ex.: "quando vence meu Viki?", "quais aplicativos eu tenho?", "quanto tempo falta pra minha assinatura vencer?", "qual meu login/senha do IQIYI?") e a sua resposta encaixar perfeitamente no contexto da conversa.
-4. Quando \`shouldReply = true\`, escreva \`replyText\` em português do Brasil, natural, simpática, objetiva e conectada ao que ela perguntou (não despeje dados que ela não pediu — se ela perguntou só quando vence o Viki, responda direto do Viki!).
-
-Responda APENAS JSON válido: {"shouldReply": boolean, "replyText": "string"}`;
-
-  const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais', 800);
-  if (!parsed || parsed.shouldReply !== true || !String(parsed.replyText || '').trim()) {
-    return false;
-  }
-
-  const finalReply = String(parsed.replyText).trim();
-  privateCredCooldowns.set(client.id, Date.now());
-  await replyPrivate(event, finalReply);
-  console.log(`[Privado IA] 📋 Dúvida contextual respondida para ${client.client_name}.`);
-  return true;
-}
-
 async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Promise<void> {
   if (event.fromMe || !getGeminiApiKey()) return;
   if (!event.phoneDigits || isAuthorizedAdminPhone(event.phoneDigits) || isStudyAiPhone(event.phoneDigits)) return;
@@ -833,11 +847,7 @@ async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Prom
 
   if (effectiveText) {
     const textEvent = effectiveText === event.text ? event : { ...event, text: effectiveText };
-    const handledTvText = await handleTvTextFlow(textEvent, client);
-    if (handledTvText) return;
-    const handledAccountQuestion = await handleClientAccountQuestionFlow(textEvent, client, effectiveText);
-    if (handledAccountQuestion) return;
-    await handleCredentialRequestFlow(textEvent, client);
+    await handleUnifiedClientTextFlow(textEvent, client, effectiveText);
   }
 }
 

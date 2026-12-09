@@ -3,6 +3,7 @@ import { isAuthorizedAdminPhone, isStudyAiPhone, mentionsNonMonthlyPlan } from '
 import {
   applyChatLabelByName,
   applyMessageLabelByName,
+  getChatTranscript,
   getPhoneDigitsVariants,
   hasChatOrMessageLabel,
   registerIncomingMessageHandler,
@@ -549,10 +550,15 @@ async function inferAppsFromConversationContext(
   amount: number,
   caption?: string
 ): Promise<Array<{ serviceName: string; canonicalKey: string; price: number }>> {
+  const storedMsgs = getChatTranscript(phoneDigits).slice(-12);
+  const storedTranscript = storedMsgs
+    .map((m) => `${m.fromMe ? 'Atendente' : 'Cliente'}: ${[m.mediaLabel, m.text, m.aiSummary ? `[${m.aiSummary}]` : ''].filter(Boolean).join(' ').slice(0, 240)}`)
+    .join('\n');
   const history = (recentChatContext.get(phoneDigits) || []).slice(-8);
-  const transcript = history
+  const memTranscript = history
     .map((m) => `${m.fromMe ? 'Atendente' : 'Cliente'}: ${String(m.text || '').slice(0, 180)}`)
     .join('\n');
+  const transcript = storedTranscript || memTranscript;
   const fullContext = [transcript, caption ? `Legenda: ${caption.slice(0, 180)}` : '']
     .filter(Boolean)
     .join('\n')
@@ -597,7 +603,15 @@ async function handlePendingDisambiguationReply(
     (client?.id ? pendingPaymentSelections.get(client.id) : undefined);
   if (!pending) return false;
 
-  if (Date.now() - pending.createdAtMs > 24 * 60 * 60 * 1000) {
+  const storedMsgs = getChatTranscript(event.jid || event.phoneDigits);
+  const humanSpokeAfterPending = storedMsgs.some(
+    (m) =>
+      m.fromMe &&
+      m.timestampMs > pending.createdAtMs + 2500 &&
+      (Boolean(m.mediaLabel && /áudio/i.test(m.mediaLabel)) || !/🌸|🍿|comprovante|Qual aplicativo você deseja/i.test(m.text || ''))
+  );
+
+  if (Date.now() - pending.createdAtMs > 30 * 60 * 1000 || humanSpokeAfterPending) {
     pendingPaymentSelections.delete(key);
     pendingPaymentSelections.delete(event.phoneDigits);
     if (client?.id) pendingPaymentSelections.delete(client.id);
@@ -606,17 +620,22 @@ async function handlePendingDisambiguationReply(
 
   if (!event.text) return false;
 
+  const recentContext = storedMsgs
+    .slice(-8)
+    .map((m) => `${m.fromMe ? 'EuDorama' : 'Cliente'}: ${[m.mediaLabel, m.text, m.aiSummary ? `[${m.aiSummary}]` : ''].filter(Boolean).join(' ').slice(0, 220)}`)
+    .join('\n');
+
   const optionsText = pending.options
     .map((o, idx) => `${idx + 1} - ${o.serviceName}${o.isNewAddition ? '' : ` (vence ${formatExpiryShort(o.expiryDate)})`}`)
     .join('\n');
 
-  const prompt = `A cliente está respondendo qual(is) aplicativo(s) deseja ativar/renovar com o comprovante enviado.
+  const prompt = `Contexto recente da conversa:\n${recentContext}\n\nPerguntamos anteriormente qual(is) aplicativo(s) a cliente deseja ativar/renovar com o comprovante enviado.
 Opções disponíveis:
 ${optionsText}
 
-Resposta da cliente: "${event.text}"
+Nova mensagem da cliente: "${event.text}"
 
-Identifique os números das opções (1-based) que a cliente escolheu. Se ela disser "todos" ou "os dois", inclua todas as opções correspondentes. Se a mensagem NÃO tiver relação com essa escolha, retorne "matched": false.
+Identifique os números das opções (1-based) SOMENTE se a cliente estiver genuinamente respondendo qual app quer ativar com aquele comprovante. Se a mensagem for sobre outro assunto, dúvida técnica, agradecimento ou conversa com o atendente, retorne "matched": false!
 Responda APENAS JSON válido: {"matched": boolean, "selectedNumbers": number[]}`;
 
   const parsed = await callGeminiJson([{ text: prompt }]);
