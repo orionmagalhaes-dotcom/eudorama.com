@@ -1922,12 +1922,22 @@ export interface KocowaAssistedCheckoutSummary {
   rawSnippet: string;
 }
 
+export interface KocowaAssistedBillingProfile {
+  firstName: string;
+  lastName: string;
+  address1: string;
+  city: string;
+  state: string;
+  cep: string;
+}
+
 export interface KocowaAssistedCheckoutResponse {
   success: boolean;
   sessionId?: string;
   stage?: 'awaiting_user_card' | 'awaiting_pay_authorization' | 'completed' | 'blocked' | 'closed' | 'error';
   url?: string;
   addCardClicked?: boolean;
+  prefilledFields?: string[];
   summary?: KocowaAssistedCheckoutSummary;
   activated?: boolean;
   planText?: string;
@@ -1954,6 +1964,7 @@ const postKocowaCheckoutAction = async (
 export const openAssistedKocowaCheckoutRequest = (params: {
   email: string;
   password: string;
+  billingProfile?: KocowaAssistedBillingProfile;
 }) => postKocowaCheckoutAction('/api/whatsapp/kocowa-signup/open-checkout', params);
 
 export const inspectAssistedKocowaCheckoutRequest = (sessionId: string) =>

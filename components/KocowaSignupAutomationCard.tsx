@@ -31,8 +31,20 @@ import {
   type KocowaSignupHistoryRecord,
   type KocowaSignupAccountResult,
   type KocowaAssistedCheckoutResponse,
+  type KocowaAssistedBillingProfile,
 } from '../services/clientService';
 import { saveCredential } from '../services/credentialService';
+
+const DEFAULT_BILLING_PROFILE: KocowaAssistedBillingProfile = {
+  firstName: 'ORION SAIMON',
+  lastName: 'MAGALHÃES COSTA',
+  address1: 'Rua Antunino Cunha',
+  city: 'Alcântaras',
+  state: 'Ceará',
+  cep: '62120-000',
+};
+
+const BILLING_PROFILE_STORAGE_KEY = 'eudorama_kocowa_nonfinancial_billing';
 
 interface KocowaSignupAutomationCardProps {
   onCredentialsChanged?: () => Promise<void> | void;
@@ -76,6 +88,22 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
   const [planStatusByEmail, setPlanStatusByEmail] = useState<
     Record<string, { activated: boolean; planText: string; message: string }>
   >({});
+  const [showBillingSettings, setShowBillingSettings] = useState(false);
+  const [billingProfile, setBillingProfile] = useState<KocowaAssistedBillingProfile>(() => {
+    try {
+      const raw = localStorage.getItem(BILLING_PROFILE_STORAGE_KEY);
+      if (raw) {
+        return { ...DEFAULT_BILLING_PROFILE, ...JSON.parse(raw) };
+      }
+    } catch {}
+    return DEFAULT_BILLING_PROFILE;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(BILLING_PROFILE_STORAGE_KEY, JSON.stringify(billingProfile));
+    } catch {}
+  }, [billingProfile]);
 
   const loadHistory = async () => {
     const list = await fetchKocowaSignupHistory();
@@ -191,7 +219,11 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
     setAssistedLoading(true);
     setAssistedEmail(email);
     try {
-      const res = await openAssistedKocowaCheckoutRequest({ email, password: accountPassword });
+      const res = await openAssistedKocowaCheckoutRequest({
+        email,
+        password: accountPassword,
+        billingProfile,
+      });
       setAssistedSession(res);
       if (!res.success) {
         setError(res.message || 'Falha ao abrir checkout assistido.');
@@ -337,18 +369,81 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
         </div>
       </div>
 
-      <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
-        <input
-          type="checkbox"
-          checked={saveToCredentials}
-          onChange={(e) => setSaveToCredentials(e.target.checked)}
-          disabled={isRunning}
-          className="w-4 h-4 accent-purple-600 rounded"
-        />
-        <span className="text-xs font-bold text-gray-700 dark:text-gray-300">
-          Salvar automaticamente em Credenciais do Painel (Kocowa+)
-        </span>
-      </label>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={saveToCredentials}
+            onChange={(e) => setSaveToCredentials(e.target.checked)}
+            disabled={isRunning}
+            className="w-4 h-4 accent-purple-600 rounded"
+          />
+          <span className="text-xs font-bold text-gray-700 dark:text-gray-300">
+            Salvar automaticamente em Credenciais do Painel (Kocowa+)
+          </span>
+        </label>
+
+        <button
+          type="button"
+          onClick={() => setShowBillingSettings((v) => !v)}
+          className="px-3 py-1.5 rounded-xl text-[10px] font-black uppercase bg-indigo-50 text-indigo-700 border border-indigo-100 flex items-center gap-1"
+        >
+          Dados cadastrais (Nome/Endereço)
+          {showBillingSettings ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+        </button>
+      </div>
+
+      {showBillingSettings && (
+        <div className="rounded-2xl border border-indigo-100 dark:border-slate-700 bg-indigo-50/40 dark:bg-slate-800/40 p-4 space-y-2">
+          <p className="text-[10px] font-black uppercase text-indigo-600">
+            Preenchimento automático ao abrir checkout (cartão e CPF ficam exclusivos para você digitar no navegador)
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <input
+              type="text"
+              value={billingProfile.firstName}
+              onChange={(e) => setBillingProfile((p) => ({ ...p, firstName: e.target.value }))}
+              placeholder="Primeiro nome"
+              className="bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+            />
+            <input
+              type="text"
+              value={billingProfile.lastName}
+              onChange={(e) => setBillingProfile((p) => ({ ...p, lastName: e.target.value }))}
+              placeholder="Sobrenome"
+              className="bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+            />
+            <input
+              type="text"
+              value={billingProfile.address1}
+              onChange={(e) => setBillingProfile((p) => ({ ...p, address1: e.target.value }))}
+              placeholder="Endereço"
+              className="bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+            />
+            <input
+              type="text"
+              value={billingProfile.city}
+              onChange={(e) => setBillingProfile((p) => ({ ...p, city: e.target.value }))}
+              placeholder="Cidade"
+              className="bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+            />
+            <input
+              type="text"
+              value={billingProfile.state}
+              onChange={(e) => setBillingProfile((p) => ({ ...p, state: e.target.value }))}
+              placeholder="Estado"
+              className="bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+            />
+            <input
+              type="text"
+              value={billingProfile.cep}
+              onChange={(e) => setBillingProfile((p) => ({ ...p, cep: e.target.value }))}
+              placeholder="CEP"
+              className="bg-white dark:bg-slate-900 border border-indigo-100 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+            />
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="flex items-center gap-2 text-xs font-bold text-red-700 bg-red-50 border border-red-100 rounded-xl p-3">
