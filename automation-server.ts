@@ -81,6 +81,9 @@ import {
   runIqiyiSignupBatchJob,
   getIqiyiSignupHistory,
   validateIqiyiPassword,
+  openAssistedIqiyiVipCheckout,
+  closeAssistedIqiyiVipCheckout,
+  verifyIqiyiAccountVip,
   type IqiyiSignupBatchJob
 } from './server/iqiyiSignupAutomationWorker.ts';
 
@@ -845,6 +848,48 @@ const server = createServer(async (req, res) => {
       sendJson(res, 200, { success: true, accounts });
     } catch (e: any) {
       sendJson(res, 500, { success: false, message: e?.message || 'Erro ao carregar histórico iQIYI' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/iqiyi-signup/open-vip-checkout') {
+    try {
+      const data = await readJsonBody(req);
+      const email = String(data.email || '').trim();
+      const password = String(data.password || '');
+      const result = await openAssistedIqiyiVipCheckout({ email, password });
+      sendJson(res, result.success ? 200 : 400, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao abrir checkout VIP do iQIYI' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/iqiyi-signup/close-vip-checkout') {
+    try {
+      const data = await readJsonBody(req);
+      const sessionId = String(data.sessionId || '').trim();
+      if (!sessionId) {
+        sendJson(res, 400, { success: false, message: 'sessionId é obrigatório.' });
+        return;
+      }
+      const result = await closeAssistedIqiyiVipCheckout(sessionId);
+      sendJson(res, 200, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao fechar sessão iQIYI' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/iqiyi-signup/check-vip') {
+    try {
+      const data = await readJsonBody(req);
+      const email = String(data.email || '').trim();
+      const password = String(data.password || '');
+      const result = await verifyIqiyiAccountVip({ email, password });
+      sendJson(res, result.success ? 200 : 400, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao verificar VIP do iQIYI' });
     }
     return;
   }

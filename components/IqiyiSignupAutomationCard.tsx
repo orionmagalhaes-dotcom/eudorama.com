@@ -13,14 +13,22 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronUp,
+  CreditCard,
+  ExternalLink,
+  ShieldCheck,
+  XCircle,
 } from 'lucide-react';
 import {
   startIqiyiSignupBatch,
   getIqiyiSignupBatchStatus,
   fetchIqiyiSignupHistory,
+  openAssistedIqiyiVipCheckoutRequest,
+  closeAssistedIqiyiVipCheckoutRequest,
+  verifyIqiyiAccountVipRequest,
   type IqiyiSignupBatchJob,
   type IqiyiSignupHistoryRecord,
   type IqiyiSignupAccountResult,
+  type IqiyiVipCheckoutResponse,
 } from '../services/clientService';
 import { saveCredential } from '../services/credentialService';
 
@@ -59,6 +67,14 @@ export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps>
   const [showHistory, setShowHistory] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [savingIndex, setSavingIndex] = useState<number | null>(null);
+  const [vipEmail, setVipEmail] = useState<string | null>(null);
+  const [vipPassword, setVipPassword] = useState<string>('');
+  const [vipSession, setVipSession] = useState<IqiyiVipCheckoutResponse | null>(null);
+  const [vipLoading, setVipLoading] = useState(false);
+  const [checkingVipEmail, setCheckingVipEmail] = useState<string | null>(null);
+  const [vipStatusByEmail, setVipStatusByEmail] = useState<
+    Record<string, { activated: boolean; vipText: string; message: string }>
+  >({});
 
   const loadHistory = async () => {
     const list = await fetchIqiyiSignupHistory();
@@ -165,6 +181,47 @@ export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps>
       }
     } finally {
       setSavingIndex(null);
+    }
+  };
+
+  const handleOpenVipCheckout = async (email: string, accountPassword: string) => {
+    setError(null);
+    setVipLoading(true);
+    setVipEmail(email);
+    setVipPassword(accountPassword);
+    try {
+      const res = await openAssistedIqiyiVipCheckoutRequest({ email, password: accountPassword });
+      setVipSession(res);
+      if (!res.success) {
+        setError(res.message || 'Falha ao abrir página VIP do iQIYI.');
+      }
+    } finally {
+      setVipLoading(false);
+    }
+  };
+
+  const handleCloseVipCheckout = async () => {
+    if (vipSession?.sessionId) {
+      await closeAssistedIqiyiVipCheckoutRequest(vipSession.sessionId);
+    }
+    setVipSession(null);
+    setVipEmail(null);
+  };
+
+  const handleVerifyVipStatus = async (email: string, accountPassword: string) => {
+    setCheckingVipEmail(email);
+    try {
+      const res = await verifyIqiyiAccountVipRequest({ email, password: accountPassword });
+      setVipStatusByEmail((prev) => ({
+        ...prev,
+        [email]: {
+          activated: res.activated,
+          vipText: res.vipText,
+          message: res.message,
+        },
+      }));
+    } finally {
+      setCheckingVipEmail(null);
     }
   };
 
@@ -339,6 +396,54 @@ export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps>
                           <CheckCircle2 size={12} /> Salva em Credenciais
                         </span>
                       )}
+                      {acc.status === 'success' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenVipCheckout(acc.email, acc.password)}
+                            disabled={vipLoading}
+                            className="px-2.5 py-1.5 rounded-lg bg-teal-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
+                          >
+                            <CreditCard size={12} />
+                            Aderir VIP (PC)
+                          </button>
+                          <a
+                            href="https://www.iq.com/brLogin#"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-emerald-200 dark:border-slate-700 text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300 flex items-center gap-1"
+                          >
+                            <ExternalLink size={12} />
+                            Abrir iQIYI (Celular)
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => handleVerifyVipStatus(acc.email, acc.password)}
+                            disabled={checkingVipEmail === acc.email}
+                            className="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
+                          >
+                            {checkingVipEmail === acc.email ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
+                            Verificar VIP Ativo
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {acc.email && vipStatusByEmail[acc.email] && (
+                    <div
+                      className={`text-xs font-bold rounded-xl px-3 py-2 border ${
+                        vipStatusByEmail[acc.email].activated
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-800'
+                      }`}
+                    >
+                      <p>{vipStatusByEmail[acc.email].message}</p>
+                      {vipStatusByEmail[acc.email].vipText && (
+                        <p className="text-[11px] font-semibold whitespace-pre-line mt-1">
+                          {vipStatusByEmail[acc.email].vipText}
+                        </p>
+                      )}
                     </div>
                   )}
 
@@ -384,6 +489,48 @@ export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps>
         </div>
       )}
 
+      {vipSession && (
+        <div className="rounded-2xl border-2 border-teal-200 dark:border-teal-800 bg-teal-50/60 dark:bg-slate-800/70 p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-black uppercase text-teal-700 dark:text-teal-300 flex items-center gap-1.5">
+                <CreditCard size={15} />
+                Checkout VIP Assistido — {vipEmail}
+              </p>
+              <p className="text-xs font-bold text-gray-700 dark:text-gray-200 mt-0.5">
+                {vipSession.message}
+              </p>
+              {vipSession.url && (
+                <p className="text-[10px] font-semibold text-teal-700 dark:text-teal-300 mt-0.5 break-all">
+                  URL aberta: {vipSession.url}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={handleCloseVipCheckout}
+              className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-[10px] font-black uppercase text-gray-600 dark:text-gray-300 flex items-center gap-1"
+            >
+              <XCircle size={12} />
+              Fechar navegador
+            </button>
+          </div>
+          {vipEmail && (
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => handleVerifyVipStatus(vipEmail, vipPassword || password)}
+                disabled={checkingVipEmail === vipEmail}
+                className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black uppercase flex items-center gap-1.5 disabled:opacity-60"
+              >
+                {checkingVipEmail === vipEmail ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
+                Já concluí o pagamento — Verificar VIP Ativo
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {showHistory && (
         <div className="pt-2 border-t border-emerald-100 dark:border-slate-800 space-y-2">
           <p className="text-[10px] font-black uppercase tracking-widest text-emerald-600">
@@ -392,27 +539,74 @@ export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps>
           {history.length === 0 ? (
             <p className="text-xs font-bold text-gray-400">Nenhuma conta iQIYI criada ainda pelo gerador.</p>
           ) : (
-            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+            <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1">
               {history.slice(0, 20).map((item) => (
                 <div
                   key={item.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-100 dark:border-slate-800 bg-gray-50/70 dark:bg-slate-800/40 px-3 py-2"
+                  className="rounded-xl border border-gray-100 dark:border-slate-800 bg-gray-50/70 dark:bg-slate-800/40 px-3 py-2 space-y-2"
                 >
-                  <div className="min-w-0">
-                    <p className="text-xs font-black text-gray-800 dark:text-gray-100 break-all">{item.email}</p>
-                    <p className="text-[10px] font-bold text-gray-500">
-                      Senha: <span className="font-mono text-emerald-600">{item.password}</span> •{' '}
-                      {new Date(item.createdAt).toLocaleString()}
-                    </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-black text-gray-800 dark:text-gray-100 break-all">{item.email}</p>
+                      <p className="text-[10px] font-bold text-gray-500">
+                        Senha: <span className="font-mono text-emerald-600">{item.password}</span> •{' '}
+                        {new Date(item.createdAt).toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(`${item.email}\n${item.password}`, `iq-hist-${item.id}`)}
+                        className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-[10px] font-black uppercase text-gray-700 dark:text-gray-200 flex items-center gap-1"
+                      >
+                        {copiedKey === `iq-hist-${item.id}` ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                        Copiar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenVipCheckout(item.email, item.password)}
+                        disabled={vipLoading}
+                        className="px-2.5 py-1 rounded-lg bg-teal-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
+                      >
+                        <CreditCard size={12} />
+                        Aderir VIP (PC)
+                      </button>
+                      <a
+                        href="https://www.iq.com/brLogin#"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-slate-700 text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300 flex items-center gap-1"
+                      >
+                        <ExternalLink size={12} />
+                        Celular
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => handleVerifyVipStatus(item.email, item.password)}
+                        disabled={checkingVipEmail === item.email}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
+                      >
+                        {checkingVipEmail === item.email ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
+                        Verificar VIP
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(`${item.email}\n${item.password}`, `iq-hist-${item.id}`)}
-                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-[10px] font-black uppercase text-gray-700 dark:text-gray-200 flex items-center gap-1"
-                  >
-                    {copiedKey === `iq-hist-${item.id}` ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
-                    Copiar
-                  </button>
+                  {vipStatusByEmail[item.email] && (
+                    <div
+                      className={`text-[11px] font-bold rounded-lg px-2.5 py-1.5 border ${
+                        vipStatusByEmail[item.email].activated
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-800'
+                      }`}
+                    >
+                      <p>{vipStatusByEmail[item.email].message}</p>
+                      {vipStatusByEmail[item.email].vipText && (
+                        <p className="text-[10px] font-semibold whitespace-pre-line mt-0.5">
+                          {vipStatusByEmail[item.email].vipText}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
