@@ -65,6 +65,12 @@ import {
   restoreArtifactsFromSupabase,
   startArtifactsBackupLoop
 } from './server/stateBackupSync.ts';
+import {
+  createKocowaSignupBatchJob,
+  runKocowaSignupBatchJob,
+  getKocowaSignupHistory,
+  type KocowaSignupBatchJob
+} from './server/kocowaSignupAutomationWorker.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const MOTOR_TOKEN = String(
@@ -77,6 +83,7 @@ const MOTOR_TOKEN = String(
 const tvJobs = new Map<string, VikiTvAutomationJobStatus>();
 const iqiyiTvJobs = new Map<string, IqiyiTvAutomationJobStatus>();
 const passwordJobs = new Map<string, VikiPasswordAutomationJobStatus>();
+const kocowaSignupJobs = new Map<string, KocowaSignupBatchJob>();
 const MAX_CACHED_JOBS = 200;
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
 
@@ -615,6 +622,68 @@ const server = createServer(async (req, res) => {
       sendJson(res, 200, result);
     } catch (e: any) {
       sendJson(res, 500, { success: false, active: false, error: e?.message || 'Erro ao verificar assinatura Viki' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/kocowa-signup/start') {
+    try {
+      const data = await readJsonBody(req);
+      const password = String(data.password || '').trim();
+      const quantity = Math.max(1, Math.min(20, Math.floor(Number(data.quantity) || 1)));
+      const saveToCredentials = Boolean(data.saveToCredentials);
+      const name = String(data.name || 'eudorama').trim() || 'eudorama';
+
+      if (password.length < 6) {
+        sendJson(res, 400, { success: false, message: 'A senha precisa ter pelo menos 6 caracteres.' });
+        return;
+      }
+
+      const job = createKocowaSignupBatchJob({ password, quantity, saveToCredentials, name });
+      kocowaSignupJobs.set(job.jobId, job);
+      pruneJobMap(kocowaSignupJobs);
+
+      void runKocowaSignupBatchJob(job, (updated) => {
+        kocowaSignupJobs.set(job.jobId, updated);
+      }).catch((err: any) => {
+        console.error('[KocowaSignup] Erro fatal no lote:', err?.message || err);
+        const current = kocowaSignupJobs.get(job.jobId);
+        if (current) {
+          current.status = 'failed';
+          current.message = err?.message || 'Erro interno no worker Kocowa+';
+          current.updatedAt = new Date().toISOString();
+          kocowaSignupJobs.set(job.jobId, { ...current });
+        }
+      });
+
+      sendJson(res, 200, { success: true, jobId: job.jobId, job });
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao iniciar automação Kocowa+' });
+    }
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/whatsapp/kocowa-signup/status') {
+    const jobId = String(parsedUrl.query?.jobId || '').trim();
+    if (!jobId) {
+      sendJson(res, 400, { success: false, message: 'jobId é obrigatório.' });
+      return;
+    }
+    const job = kocowaSignupJobs.get(jobId);
+    if (!job) {
+      sendJson(res, 404, { success: false, message: 'Job Kocowa+ não encontrado.' });
+      return;
+    }
+    sendJson(res, 200, { success: true, job });
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/whatsapp/kocowa-signup/history') {
+    try {
+      const accounts = getKocowaSignupHistory();
+      sendJson(res, 200, { success: true, accounts });
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao carregar histórico Kocowa+' });
     }
     return;
   }
