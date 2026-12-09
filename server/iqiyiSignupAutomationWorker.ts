@@ -770,3 +770,295 @@ export const runIqiyiSignupBatchJob = async (
   cloneAndEmit();
   return job;
 };
+
+// --- ASSISTED VIP CHECKOUT (PC + MOBILE): NEVER READS OR FILLS CARD/CPF DATA, NO CHECKOUT SCREENSHOTS ---
+
+export interface IqiyiVipCheckoutSessionResult {
+  success: boolean;
+  sessionId?: string;
+  url?: string;
+  vipClicked?: boolean;
+  vipModalText?: string;
+  message: string;
+}
+
+interface IqiyiVipCheckoutSession {
+  sessionId: string;
+  email: string;
+  browser: any;
+  context: any;
+  page: any;
+  createdAt: string;
+  lastUsedAt: number;
+  idleTimer?: NodeJS.Timeout;
+}
+
+const iqiyiVipCheckoutSessions = new Map<string, IqiyiVipCheckoutSession>();
+const IQIYI_CHECKOUT_IDLE_TTL_MS = 10 * 60 * 1000;
+const IQIYI_CHECKOUT_PROFILE_DIR = path.resolve(path.join('artifacts', 'iqiyi-checkout-profile'));
+
+const closeIqiyiSessionInternal = async (sessionId: string) => {
+  const session = iqiyiVipCheckoutSessions.get(sessionId);
+  if (!session) return;
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer);
+  }
+  iqiyiVipCheckoutSessions.delete(sessionId);
+  await session.context?.close?.().catch(() => {});
+  await session.browser?.close?.().catch(() => {});
+};
+
+const touchIqiyiSession = (session: IqiyiVipCheckoutSession) => {
+  session.lastUsedAt = Date.now();
+  if (session.idleTimer) clearTimeout(session.idleTimer);
+  session.idleTimer = setTimeout(() => {
+    void closeIqiyiSessionInternal(session.sessionId);
+  }, IQIYI_CHECKOUT_IDLE_TTL_MS);
+  session.idleTimer.unref?.();
+};
+
+const signInIqiyiOnPage = async (page: any, context: any, email: string, password: string): Promise<void> => {
+  await page.goto(IQIYI_LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 35_000 });
+  await page.waitForTimeout(2500);
+  await dismissIqiyiCookies(page);
+
+  const startBtn = page.locator('button.button, .next-btn-box').first();
+  if (await startBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+    await startBtn.click({ timeout: 5000 });
+    await page.waitForTimeout(1500);
+  }
+
+  const pwLoginBtn = page
+    .locator('.passport-btn-login')
+    .filter({ hasText: /palavra-passe|password|senha/i })
+    .first();
+  await pwLoginBtn.waitFor({ state: 'visible', timeout: 10_000 });
+  await pwLoginBtn.click({ timeout: 5000 });
+  await page.waitForTimeout(1500);
+
+  const emailInput = page.locator('.passport-content input.passport-input__input[type="text"]').first();
+  const pwInput = page.locator('.passport-content input.passport-input__input[type="password"]').first();
+  await emailInput.waitFor({ state: 'visible', timeout: 10_000 });
+  await emailInput.fill(email);
+  await pwInput.fill(password);
+
+  const submitLogin = page.locator('.passport-content .passport-btn-primary:visible').first();
+  await submitLogin.click({ timeout: 5000 });
+
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    await page.waitForTimeout(500);
+    const curCookies = await context.cookies('https://www.iq.com').catch(() => []);
+    const hasCookie = curCookies.some(
+      (c: any) =>
+        (c.name === 'I00001' || c.name === 'I00002' || c.name === 'P00001' || c.name === 'P00003') &&
+        String(c.value || '').length > 5
+    );
+    if (hasCookie || !page.url().includes('brLogin')) break;
+  }
+
+  const errAfterLogin = await collectIqiyiVisibleErrors(page);
+  if (errAfterLogin.length > 0 && page.url().includes('brLogin')) {
+    throw new Error(errAfterLogin.join(' | '));
+  }
+};
+
+export const openAssistedIqiyiVipCheckout = async (params: {
+  email: string;
+  password: string;
+}): Promise<IqiyiVipCheckoutSessionResult> => {
+  const email = String(params.email || '').trim();
+  const password = String(params.password || '');
+  if (!email || !password) {
+    return { success: false, message: 'E-mail e senha são obrigatórios.' };
+  }
+
+  for (const oldId of Array.from(iqiyiVipCheckoutSessions.keys())) {
+    await closeIqiyiSessionInternal(oldId);
+  }
+
+  let browser: any = null;
+  let context: any = null;
+
+  try {
+    const { chromium } = await import('patchright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    ensureDir(IQIYI_CHECKOUT_PROFILE_DIR);
+
+    try {
+      context = await chromium.launchPersistentContext(IQIYI_CHECKOUT_PROFILE_DIR, {
+        headless: false,
+        locale: 'pt-BR',
+        viewport: { width: 1280, height: 900 },
+        ...(executablePath ? { executablePath } : {}),
+      });
+      browser = { close: () => context.close() };
+    } catch (persistErr: any) {
+      console.warn('[IqiyiCheckout] Perfil persistente indisponivel, usando contexto efemero:', persistErr?.message || persistErr);
+      browser = await chromium.launch({
+        headless: false,
+        ...(executablePath ? { executablePath } : {}),
+      });
+      context = await browser.newContext({ locale: 'pt-BR', viewport: { width: 1280, height: 900 } });
+    }
+
+    await context.clearCookies().catch(() => {});
+    const page = context.pages?.()[0] || (await context.newPage());
+
+    await page.goto('https://www.iq.com/', { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+    await page
+      .evaluate(() => {
+        try { localStorage.clear(); } catch {}
+        try { sessionStorage.clear(); } catch {}
+      })
+      .catch(() => {});
+
+    await signInIqiyiOnPage(page, context, email, password);
+
+    const captcha = await detectIqiyiCaptcha(page);
+    if (captcha) {
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
+      return { success: false, message: `CAPTCHA_BLOCKED: ${captcha}` };
+    }
+
+    await page.waitForTimeout(2500);
+    await dismissIqiyiCookies(page);
+
+    let vipClicked = false;
+    let targetPage: any = page;
+
+    const vipHoverTarget = page.locator('a.user-level-tag').first();
+    if (await vipHoverTarget.isVisible({ timeout: 4000 }).catch(() => false)) {
+      await vipHoverTarget.hover({ timeout: 3000 }).catch(() => {});
+      await page.waitForTimeout(1200);
+    }
+
+    const joinVipBtn = page
+      .locator('.join-link.header-vip-button-wrapper, [class*="header-vip-button"], a[href*="/vip/order"]')
+      .or(page.locator('div, a, button').filter({ hasText: /^Aderir a VIP$/i }))
+      .first();
+
+    if (await joinVipBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+      const [popup] = await Promise.all([
+        page.waitForEvent('popup', { timeout: 5000 }).catch(() => null),
+        joinVipBtn.click({ timeout: 4000 }).catch(() => {}),
+      ]);
+      if (popup) {
+        targetPage = popup;
+        await targetPage.waitForLoadState('domcontentloaded', { timeout: 20_000 }).catch(() => {});
+      }
+      vipClicked = true;
+      await targetPage.waitForTimeout(4000);
+    } else {
+      await page.goto('https://www.iq.com/vip/order?lang=pt_br', { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+      await page.waitForTimeout(4000);
+    }
+
+    const captchaVip = await detectIqiyiCaptcha(targetPage);
+    if (captchaVip) {
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
+      return { success: false, url: targetPage.url(), message: `CAPTCHA_BLOCKED: ${captchaVip}` };
+    }
+
+    const vipModalText = await targetPage
+      .evaluate(() => (document.body?.innerText || '').trim().slice(0, 700))
+      .catch(() => '');
+
+    const sessionId = `iqiyi_vip_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const session: IqiyiVipCheckoutSession = {
+      sessionId,
+      email,
+      browser,
+      context,
+      page: targetPage,
+      createdAt: nowIso(),
+      lastUsedAt: Date.now(),
+    };
+    iqiyiVipCheckoutSessions.set(sessionId, session);
+    touchIqiyiSession(session);
+
+    return {
+      success: true,
+      sessionId,
+      url: targetPage.url(),
+      vipClicked,
+      vipModalText,
+      message: 'Página VIP do iQIYI aberta no navegador visível. Complete o pagamento diretamente na página oficial.',
+    };
+  } catch (err: any) {
+    await context?.close?.().catch(() => {});
+    await browser?.close?.().catch(() => {});
+    return {
+      success: false,
+      message: err?.message || 'Erro ao abrir checkout VIP do iQIYI.',
+    };
+  }
+};
+
+export const closeAssistedIqiyiVipCheckout = async (sessionId: string): Promise<{ success: boolean }> => {
+  await closeIqiyiSessionInternal(sessionId);
+  return { success: true };
+};
+
+export const verifyIqiyiAccountVip = async (params: {
+  email: string;
+  password: string;
+}): Promise<{ success: boolean; activated: boolean; vipText: string; url?: string; message: string }> => {
+  const email = String(params.email || '').trim();
+  const password = String(params.password || '');
+  if (!email || !password) {
+    return { success: false, activated: false, vipText: '', message: 'E-mail e senha são obrigatórios.' };
+  }
+
+  let browser: any = null;
+  let context: any = null;
+  try {
+    const { chromium } = await import('patchright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    browser = await chromium.launch({
+      headless: true,
+      ...(executablePath ? { executablePath } : {}),
+    });
+    context = await browser.newContext({ locale: 'pt-BR', viewport: { width: 1280, height: 900 } });
+    const page = await context.newPage();
+
+    await signInIqiyiOnPage(page, context, email, password);
+    const captcha = await detectIqiyiCaptcha(page);
+    if (captcha) {
+      return { success: false, activated: false, vipText: '', url: page.url(), message: `CAPTCHA_BLOCKED: ${captcha}` };
+    }
+
+    await page.goto('https://www.iq.com/personal?tab=vip', { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+    await page.waitForTimeout(4000);
+
+    const status = await page.evaluate(() => {
+      const text = (document.body?.innerText || '').trim();
+      const nonVipJoin = /aderir\s+a\s+vip|join\s+vip|ativar\s+vip|torne-se\s+vip/i.test(text);
+      const hasVipActive = /vip\s+ativo|validade|v[aá]lido\s+at[eé]|renova|expira|standard\s+vip|premium\s+vip/i.test(text) && !nonVipJoin;
+      const snippet = text.slice(0, 600);
+      return { activated: hasVipActive, vipText: snippet };
+    });
+
+    return {
+      success: true,
+      activated: status.activated,
+      vipText: status.vipText,
+      url: page.url(),
+      message: status.activated
+        ? 'Assinatura VIP ativa nesta conta iQIYI!'
+        : 'Conta verificada, porém assinatura VIP ainda não aparece como ativa.',
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      activated: false,
+      vipText: '',
+      message: err?.message || 'Erro ao verificar status VIP da conta iQIYI.',
+    };
+  } finally {
+    await context?.close?.().catch(() => {});
+    await browser?.close?.().catch(() => {});
+  }
+};

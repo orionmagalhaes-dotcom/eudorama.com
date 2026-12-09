@@ -2094,3 +2094,62 @@ export const fetchIqiyiSignupHistory = async (): Promise<IqiyiSignupHistoryRecor
   }
 };
 
+export interface IqiyiVipCheckoutResponse {
+  success: boolean;
+  sessionId?: string;
+  url?: string;
+  vipClicked?: boolean;
+  vipModalText?: string;
+  message: string;
+}
+
+export const openAssistedIqiyiVipCheckoutRequest = async (params: {
+  email: string;
+  password: string;
+}): Promise<IqiyiVipCheckoutResponse> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/iqiyi-signup/open-vip-checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.message) {
+    return { success: false, message: `HTTP ${res.status}` };
+  }
+  return data;
+};
+
+export const closeAssistedIqiyiVipCheckoutRequest = async (sessionId: string): Promise<{ success: boolean }> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/iqiyi-signup/close-vip-checkout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId }),
+  });
+  return res.json().catch(() => ({ success: false }));
+};
+
+export const verifyIqiyiAccountVipRequest = async (params: {
+  email: string;
+  password: string;
+}): Promise<{ success: boolean; activated: boolean; vipText: string; url?: string; message: string }> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/iqiyi-signup/check-vip`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.message) {
+    return { success: false, activated: false, vipText: '', message: `HTTP ${res.status}` };
+  }
+  return {
+    success: Boolean(data?.success),
+    activated: Boolean(data?.activated),
+    vipText: String(data?.vipText || ''),
+    url: data?.url,
+    message: String(data?.message || ''),
+  };
+};
+
