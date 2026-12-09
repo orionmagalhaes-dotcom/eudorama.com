@@ -1877,7 +1877,7 @@ export const startKocowaSignupBatch = async (params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok) {
     return { success: false, message: data?.message || `HTTP ${res.status}` };
   }
@@ -1889,7 +1889,7 @@ export const getKocowaSignupBatchStatus = async (
 ): Promise<{ success: boolean; job?: KocowaSignupBatchJob; message?: string }> => {
   const base = resolveWhatsappMotorBaseUrl();
   const res = await fetch(`${base}/api/whatsapp/kocowa-signup/status?jobId=${encodeURIComponent(jobId)}`);
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok) {
     return { success: false, message: data?.message || `HTTP ${res.status}` };
   }
@@ -1901,7 +1901,7 @@ export const fetchKocowaSignupHistory = async (): Promise<KocowaSignupHistoryRec
     const base = resolveWhatsappMotorBaseUrl();
     const res = await fetch(`${base}/api/whatsapp/kocowa-signup/history`);
     if (!res.ok) return [];
-    const data = await res.json().catch(() => ({}));
+    const data: any = await res.json().catch(() => ({}));
     return Array.isArray(data?.accounts) ? data.accounts : [];
   } catch {
     return [];
@@ -1954,7 +1954,7 @@ const postKocowaCheckoutAction = async (
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok && !data?.message) {
     return { success: false, stage: 'error', message: `HTTP ${res.status}` };
   }
@@ -1986,7 +1986,7 @@ export const verifyKocowaAccountPlanRequest = async (params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok && !data?.message) {
     return { success: false, activated: false, planText: '', message: `HTTP ${res.status}` };
   }
@@ -2063,7 +2063,7 @@ export const startIqiyiSignupBatch = async (params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok) {
     return { success: false, message: data?.message || `HTTP ${res.status}` };
   }
@@ -2075,7 +2075,7 @@ export const getIqiyiSignupBatchStatus = async (
 ): Promise<{ success: boolean; job?: IqiyiSignupBatchJob; message?: string }> => {
   const base = resolveWhatsappMotorBaseUrl();
   const res = await fetch(`${base}/api/whatsapp/iqiyi-signup/status?jobId=${encodeURIComponent(jobId)}`);
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok) {
     return { success: false, message: data?.message || `HTTP ${res.status}` };
   }
@@ -2087,7 +2087,7 @@ export const fetchIqiyiSignupHistory = async (): Promise<IqiyiSignupHistoryRecor
     const base = resolveWhatsappMotorBaseUrl();
     const res = await fetch(`${base}/api/whatsapp/iqiyi-signup/history`);
     if (!res.ok) return [];
-    const data = await res.json().catch(() => ({}));
+    const data: any = await res.json().catch(() => ({}));
     return Array.isArray(data?.accounts) ? data.accounts : [];
   } catch {
     return [];
@@ -2113,7 +2113,7 @@ export const openAssistedIqiyiVipCheckoutRequest = async (params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok && !data?.message) {
     return { success: false, message: `HTTP ${res.status}` };
   }
@@ -2140,7 +2140,7 @@ export const verifyIqiyiAccountVipRequest = async (params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok && !data?.message) {
     return { success: false, activated: false, vipText: '', message: `HTTP ${res.status}` };
   }
@@ -2177,7 +2177,7 @@ export const openVikiPaymentUpdateRequest = async (params: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
   });
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok && !data?.message) {
     return { success: false, status: 'error', message: `HTTP ${res.status}` };
   }
@@ -2191,7 +2191,7 @@ export const getVikiPaymentUpdateStatusRequest = async (
   const res = await fetch(
     `${base}/api/whatsapp/viki-payment-update/status?sessionId=${encodeURIComponent(sessionId)}`
   );
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok && !data?.message) {
     return { success: false, status: 'error', message: `HTTP ${res.status}` };
   }
@@ -2207,7 +2207,7 @@ export const verifyAndRenewVikiPaymentRequest = async (
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId }),
   });
-  const data = await res.json().catch(() => ({}));
+  const data: any = await res.json().catch(() => ({}));
   if (!res.ok && !data?.message) {
     return { success: false, status: 'error', message: `HTTP ${res.status}` };
   }
@@ -2222,5 +2222,81 @@ export const closeVikiPaymentUpdateRequest = async (sessionId: string): Promise<
     body: JSON.stringify({ sessionId }),
   });
   return res.json().catch(() => ({ success: false }));
+};
+
+export interface VikiBillingSyncResponse {
+  success: boolean;
+  credentialId?: string;
+  email: string;
+  lastPaymentDateIso?: string;
+  lastPaymentDateBr?: string;
+  expiryDateIso?: string;
+  expiryDateBr?: string;
+  updateOnDateBr?: string;
+  planText?: string;
+  paymentMethod?: string;
+  total?: string;
+  hasPaymentErrorBanner: boolean;
+  updatedInDb: boolean;
+  rowsCount: number;
+  message: string;
+  error?: string;
+}
+
+export interface VikiBillingBatchSyncResponse {
+  success: boolean;
+  total: number;
+  syncedCount: number;
+  failedCount: number;
+  results: VikiBillingSyncResponse[];
+  message?: string;
+}
+
+export const syncVikiBillingHistoryRequest = async (params: {
+  credentialId?: string;
+  email: string;
+  password: string;
+}): Promise<VikiBillingSyncResponse> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/viki-billing/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.message) {
+    return {
+      success: false,
+      email: params.email,
+      hasPaymentErrorBanner: false,
+      updatedInDb: false,
+      rowsCount: 0,
+      message: `HTTP ${res.status}`,
+    };
+  }
+  return data;
+};
+
+export const syncAllVikiBillingHistoryRequest = async (
+  credentialIds?: string[]
+): Promise<VikiBillingBatchSyncResponse> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/viki-billing/sync`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ syncAll: true, ...(credentialIds?.length ? { credentialIds } : {}) }),
+  });
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.total) {
+    return {
+      success: false,
+      total: 0,
+      syncedCount: 0,
+      failedCount: 0,
+      results: [],
+      message: data?.message || `HTTP ${res.status}`,
+    };
+  }
+  return data;
 };
 

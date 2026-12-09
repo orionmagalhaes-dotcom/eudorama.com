@@ -16,7 +16,9 @@ import {
   openVikiPaymentUpdateSession,
   getVikiPaymentUpdateSessionStatus,
   verifyAndRenewVikiPaymentSession,
-  closeVikiPaymentUpdateSession
+  closeVikiPaymentUpdateSession,
+  syncVikiCredentialFromBillingHistory,
+  syncAllVikiCredentialsFromBillingHistory
 } from './server/vikiSubscriptionCheckWorker.ts';
 import {
   createInitialIqiyiJobStatus,
@@ -701,6 +703,27 @@ const server = createServer(async (req, res) => {
       sendJson(res, 200, result);
     } catch (e: any) {
       sendJson(res, 500, { success: false, message: e?.message || 'Erro ao fechar sessão Viki' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/viki-billing/sync') {
+    try {
+      const data = await readJsonBody(req);
+      const syncAll = Boolean(data.syncAll);
+      if (syncAll) {
+        const credentialIds = Array.isArray(data.credentialIds) ? data.credentialIds.map(String) : undefined;
+        const result = await syncAllVikiCredentialsFromBillingHistory(credentialIds);
+        sendJson(res, result.success ? 200 : 400, result);
+        return;
+      }
+      const credentialId = data.credentialId ? String(data.credentialId) : undefined;
+      const email = String(data.email || '').trim();
+      const password = String(data.password || '');
+      const result = await syncVikiCredentialFromBillingHistory({ credentialId, email, password });
+      sendJson(res, result.success ? 200 : 400, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao sincronizar histórico Viki' });
     }
     return;
   }
