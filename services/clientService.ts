@@ -2153,3 +2153,74 @@ export const verifyIqiyiAccountVipRequest = async (params: {
   };
 };
 
+export interface VikiPaymentUpdateResponse {
+  success: boolean;
+  sessionId?: string;
+  status: 'awaiting_user_update' | 'checking' | 'updated_and_renewed' | 'closed' | 'error';
+  portalUrl?: string;
+  currentUrl?: string;
+  hasPaymentErrorBanner?: boolean;
+  renewed?: boolean;
+  renewedAt?: string;
+  planText?: string;
+  message: string;
+}
+
+export const openVikiPaymentUpdateRequest = async (params: {
+  credentialId?: string;
+  email: string;
+  password: string;
+}): Promise<VikiPaymentUpdateResponse> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/viki-payment-update/open`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.message) {
+    return { success: false, status: 'error', message: `HTTP ${res.status}` };
+  }
+  return data;
+};
+
+export const getVikiPaymentUpdateStatusRequest = async (
+  sessionId: string
+): Promise<VikiPaymentUpdateResponse> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(
+    `${base}/api/whatsapp/viki-payment-update/status?sessionId=${encodeURIComponent(sessionId)}`
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.message) {
+    return { success: false, status: 'error', message: `HTTP ${res.status}` };
+  }
+  return data;
+};
+
+export const verifyAndRenewVikiPaymentRequest = async (
+  sessionId: string
+): Promise<VikiPaymentUpdateResponse> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/viki-payment-update/verify-renew`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.message) {
+    return { success: false, status: 'error', message: `HTTP ${res.status}` };
+  }
+  return data;
+};
+
+export const closeVikiPaymentUpdateRequest = async (sessionId: string): Promise<{ success: boolean }> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/viki-payment-update/close`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId }),
+  });
+  return res.json().catch(() => ({ success: false }));
+};
+

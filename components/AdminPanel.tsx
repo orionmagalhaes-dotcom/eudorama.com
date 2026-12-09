@@ -36,6 +36,11 @@ import {
     getVikiPasswordAutomationStatus,
     type VikiPasswordAutomationStep,
     type VikiPasswordAutomationExecutionStatus,
+    openVikiPaymentUpdateRequest,
+    getVikiPaymentUpdateStatusRequest,
+    verifyAndRenewVikiPaymentRequest,
+    closeVikiPaymentUpdateRequest,
+    type VikiPaymentUpdateResponse,
     supabase
 } from '../services/clientService';
 import {
@@ -45,7 +50,7 @@ import {
     ShieldCheck, UsersRound, ArrowUpRight, ArrowDownRight, MessageCircle,
     Sun, Moon, Fingerprint, Copy, Check, Zap, BarChart3, TrendingUp, Wallet, PieChart, Undo2, TrendingDown, Settings2,
     Activity, Banknote, CreditCard, Eraser, ListFilter, ArrowUpDown, Wifi, Filter, ChevronRight, History, Tv2,
-    UserX, Heart, ChevronLeft, Send, CalendarCheck, Sparkles, Layers
+    UserX, Heart, ChevronLeft, Send, CalendarCheck, Sparkles, Layers, ExternalLink
 } from 'lucide-react';
 
 // --- PROPS INTERFACE ---
@@ -695,6 +700,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         checkedAt?: string;
         error?: string;
     }>>({});
+    const [vikiPayUpdateById, setVikiPayUpdateById] = useState<Record<string, {
+        loading: boolean;
+        sessionId?: string;
+        status?: VikiPaymentUpdateResponse['status'];
+        portalUrl?: string;
+        renewed?: boolean;
+        renewedAt?: string;
+        planText?: string;
+        hasPaymentErrorBanner?: boolean;
+        message?: string;
+        error?: string;
+    }>>({});
+    const vikiPayPollRef = useRef<Record<string, number>>({});
 
     const [clientForm, setClientForm] = useState<Partial<ClientDBRow>>({
         phone_number: '', client_name: '', subscriptions: [], duration_months: 1, is_debtor: false, purchase_date: toLocalInput(new Date().toISOString()), client_password: '', observation: ''
@@ -1131,6 +1149,145 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                 }
             }));
         }
+    };
+
+    const stopVikiPayPoll = (credId: string) => {
+        const timerId = vikiPayPollRef.current[credId];
+        if (timerId) {
+            window.clearInterval(timerId);
+            delete vikiPayPollRef.current[credId];
+        }
+    };
+
+    useEffect(() => {
+        return () => {
+            Object.keys(vikiPayPollRef.current).forEach(stopVikiPayPoll);
+        };
+    }, []);
+
+    const applyVikiRenewalState = async (credId: string, res: VikiPaymentUpdateResponse) => {
+        const renewedAt = res.renewedAt || new Date().toISOString();
+        setCredentials(prev => prev.map(c => (c.id === credId ? { ...c, publishedAt: renewedAt } : c)));
+        setVikiPayUpdateById(prev => ({
+            ...prev,
+            [credId]: {
+                loading: false,
+                sessionId: res.sessionId,
+                status: 'updated_and_renewed',
+                portalUrl: res.portalUrl,
+                renewed: true,
+                renewedAt,
+                planText: res.planText,
+                hasPaymentErrorBanner: false,
+                message: res.message || 'Pagamento atualizado e conta renovada no painel!',
+            }
+        }));
+        await loadData();
+    };
+
+    const handleOpenVikiPaymentUpdate = async (cred: AppCredential) => {
+        stopVikiPayPoll(cred.id);
+        setVikiPayUpdateById(prev => ({
+            ...prev,
+            [cred.id]: { loading: true, message: 'Abrindo página de pagamento na Viki...' }
+        }));
+        try {
+            const res = await openVikiPaymentUpdateRequest({
+                credentialId: cred.id,
+                email: cred.email,
+                password: cred.password
+            });
+            if (!res.success || !res.sessionId) {
+                setVikiPayUpdateById(prev => ({
+                    ...prev,
+                    [cred.id]: {
+                        loading: false,
+                        status: 'error',
+                        error: res.message || 'Não foi possível abrir a página de pagamento.'
+                    }
+                }));
+                return;
+            }
+
+            setVikiPayUpdateById(prev => ({
+                ...prev,
+                [cred.id]: {
+                    loading: false,
+                    sessionId: res.sessionId,
+                    status: res.status,
+                    portalUrl: res.portalUrl,
+                    hasPaymentErrorBanner: res.hasPaymentErrorBanner,
+                    planText: res.planText,
+                    message: res.message,
+                }
+            }));
+
+            const sessionId = res.sessionId;
+            vikiPayPollRef.current[cred.id] = window.setInterval(async () => {
+                const st = await getVikiPaymentUpdateStatusRequest(sessionId);
+                if (st.status === 'updated_and_renewed' && st.renewed) {
+                    stopVikiPayPoll(cred.id);
+                    await applyVikiRenewalState(cred.id, st);
+                } else if (st.status === 'closed') {
+                    stopVikiPayPoll(cred.id);
+                }
+            }, 3500);
+        } catch (err: any) {
+            setVikiPayUpdateById(prev => ({
+                ...prev,
+                [cred.id]: {
+                    loading: false,
+                    status: 'error',
+                    error: err?.message || 'Erro ao contatar o motor.'
+                }
+            }));
+        }
+    };
+
+    const handleVerifyAndRenewVikiPayment = async (cred: AppCredential) => {
+        const current = vikiPayUpdateById[cred.id];
+        if (!current?.sessionId) return;
+        setVikiPayUpdateById(prev => ({
+            ...prev,
+            [cred.id]: { ...prev[cred.id], loading: true, error: undefined }
+        }));
+        try {
+            const res = await verifyAndRenewVikiPaymentRequest(current.sessionId);
+            if (res.success && res.renewed) {
+                stopVikiPayPoll(cred.id);
+                await applyVikiRenewalState(cred.id, res);
+            } else {
+                setVikiPayUpdateById(prev => ({
+                    ...prev,
+                    [cred.id]: {
+                        ...prev[cred.id],
+                        loading: false,
+                        status: res.status || 'awaiting_user_update',
+                        hasPaymentErrorBanner: res.hasPaymentErrorBanner,
+                        message: res.message,
+                        error: res.success ? undefined : res.message
+                    }
+                }));
+            }
+        } catch (err: any) {
+            setVikiPayUpdateById(prev => ({
+                ...prev,
+                [cred.id]: { ...prev[cred.id], loading: false, error: err?.message || 'Erro ao verificar.' }
+            }));
+        }
+    };
+
+    const handleCloseVikiPaymentUpdate = async (cred: AppCredential) => {
+        const current = vikiPayUpdateById[cred.id];
+        stopVikiPayPoll(cred.id);
+        if (current?.sessionId) {
+            await closeVikiPaymentUpdateRequest(current.sessionId);
+        }
+        setVikiPayUpdateById(prev => {
+            const copy = { ...prev };
+            delete copy[cred.id];
+            return copy;
+        });
     };
 
     const financeStats = useMemo(() => {
@@ -4270,31 +4427,84 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                     <p className="font-mono text-sm text-indigo-400 dark:text-indigo-300 mt-1 bg-indigo-50/50 dark:bg-indigo-900/30 p-2 rounded-lg inline-block">{c.password}</p>
                                                     {c.service.toLowerCase().includes('viki') && (() => {
                                                         const subCheck = vikiSubCheckById[c.id];
+                                                        const payUpdate = vikiPayUpdateById[c.id];
                                                         return (
-                                                            <div className="mt-3 flex flex-wrap items-center gap-2">
-                                                                <button
-                                                                    type="button"
-                                                                    disabled={Boolean(subCheck?.loading)}
-                                                                    onClick={() => handleCheckVikiSubscription(c)}
-                                                                    className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-black uppercase flex items-center gap-1.5 border border-indigo-200 dark:border-indigo-800 disabled:opacity-50 transition-all"
-                                                                >
-                                                                    {subCheck?.loading ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
-                                                                    {subCheck?.loading ? 'Verificando...' : 'Verificar Assinatura'}
-                                                                </button>
-                                                                {subCheck && !subCheck.loading && (
-                                                                    subCheck.error ? (
-                                                                        <span className="px-2.5 py-1 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-black">
-                                                                            ⚠️ {subCheck.error}
-                                                                        </span>
-                                                                    ) : subCheck.active ? (
-                                                                        <span className="px-2.5 py-1 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-black">
-                                                                            ✅ Ativo {subCheck.planText ? `(${subCheck.planText})` : ''}
-                                                                        </span>
-                                                                    ) : (
-                                                                        <span className="px-2.5 py-1 rounded-xl bg-red-50 text-red-700 border border-red-200 text-[10px] font-black">
-                                                                            ❌ Inativo (sem plano atual)
-                                                                        </span>
-                                                                    )
+                                                            <div className="mt-3 space-y-2">
+                                                                <div className="flex flex-wrap items-center gap-2">
+                                                                    <button
+                                                                        type="button"
+                                                                        disabled={Boolean(subCheck?.loading)}
+                                                                        onClick={() => handleCheckVikiSubscription(c)}
+                                                                        className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-black uppercase flex items-center gap-1.5 border border-indigo-200 dark:border-indigo-800 disabled:opacity-50 transition-all"
+                                                                    >
+                                                                        {subCheck?.loading ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
+                                                                        {subCheck?.loading ? 'Verificando...' : 'Verificar Assinatura'}
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        disabled={Boolean(payUpdate?.loading)}
+                                                                        onClick={() => handleOpenVikiPaymentUpdate(c)}
+                                                                        className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-[10px] font-black uppercase flex items-center gap-1.5 shadow-sm disabled:opacity-50 transition-all"
+                                                                    >
+                                                                        {payUpdate?.loading ? <Loader2 size={12} className="animate-spin" /> : <CreditCard size={12} />}
+                                                                        {payUpdate?.loading ? 'Abrindo...' : 'Atualizar Pagamento'}
+                                                                    </button>
+                                                                    {subCheck && !subCheck.loading && (
+                                                                        subCheck.error ? (
+                                                                            <span className="px-2.5 py-1 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-black">
+                                                                                ⚠️ {subCheck.error}
+                                                                            </span>
+                                                                        ) : subCheck.active ? (
+                                                                            <span className="px-2.5 py-1 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-black">
+                                                                                ✅ Ativo {subCheck.planText ? `(${subCheck.planText})` : ''}
+                                                                            </span>
+                                                                        ) : (
+                                                                            <span className="px-2.5 py-1 rounded-xl bg-red-50 text-red-700 border border-red-200 text-[10px] font-black">
+                                                                                ❌ Inativo (sem plano atual)
+                                                                            </span>
+                                                                        )
+                                                                    )}
+                                                                </div>
+                                                                {payUpdate && (
+                                                                    <div className={`rounded-2xl p-3 border text-[11px] space-y-2 ${payUpdate.status === 'updated_and_renewed' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : payUpdate.error ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-purple-50/70 border-purple-200 text-purple-900 dark:bg-slate-800/70 dark:border-slate-700 dark:text-purple-200'}`}>
+                                                                        <p className="font-bold">
+                                                                            {payUpdate.error || payUpdate.message}
+                                                                        </p>
+                                                                        {payUpdate.planText && (
+                                                                            <p className="text-[10px] font-semibold opacity-90">{payUpdate.planText}</p>
+                                                                        )}
+                                                                        {payUpdate.status !== 'updated_and_renewed' && payUpdate.sessionId && (
+                                                                            <div className="flex flex-wrap items-center gap-2">
+                                                                                {payUpdate.portalUrl && (
+                                                                                    <a
+                                                                                        href={payUpdate.portalUrl}
+                                                                                        target="_blank"
+                                                                                        rel="noreferrer"
+                                                                                        className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-purple-200 dark:border-slate-600 text-[10px] font-black uppercase text-purple-700 dark:text-purple-300 flex items-center gap-1"
+                                                                                    >
+                                                                                        <ExternalLink size={12} />
+                                                                                        Abrir no Celular / Aba
+                                                                                    </a>
+                                                                                )}
+                                                                                <button
+                                                                                    type="button"
+                                                                                    disabled={payUpdate.loading}
+                                                                                    onClick={() => handleVerifyAndRenewVikiPayment(c)}
+                                                                                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-50"
+                                                                                >
+                                                                                    <RefreshCw size={12} />
+                                                                                    Já atualizei — Verificar e Renovar
+                                                                                </button>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={() => handleCloseVikiPaymentUpdate(c)}
+                                                                                    className="px-2.5 py-1.5 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-700 text-[10px] font-black uppercase"
+                                                                                >
+                                                                                    Fechar
+                                                                                </button>
+                                                                            </div>
+                                                                        )}
+                                                                    </div>
                                                                 )}
                                                             </div>
                                                         );
