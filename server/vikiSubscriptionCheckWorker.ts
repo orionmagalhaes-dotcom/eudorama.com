@@ -209,38 +209,61 @@ export async function checkVikiSubscriptionStatus(params: {
 async function signInVikiOnPage(page: any, email: string, password: string): Promise<void> {
   console.log('[Viki] Efetuando login para:', email);
   if (!page.url().includes('sign_in') && !page.url().includes('sign-in')) {
-    await page.goto('https://www.viki.com/sign_in', { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.goto('https://www.viki.com/sign-in', { waitUntil: 'networkidle', timeout: 25_000 }).catch(() => {});
     await page.waitForTimeout(1200);
   }
 
-  const emailBtn = page.locator('button[aria-label="Email Sign In Button" i], button:has-text("Continue with Email"), button:has-text("Continuar com")');
-  if (await emailBtn.count()) {
-    await emailBtn.first().click();
-    await page.waitForTimeout(800);
-  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const emailInputCheck = page.locator('input[placeholder="Email"], input[type="email"]');
+    const passInputCheck = page.locator('input[type="password"]');
+    if ((await emailInputCheck.count()) > 0 && (await passInputCheck.count()) > 0) {
+      if (await emailInputCheck.first().isVisible().catch(() => false)) break;
+    }
 
-  const switchToLogin = page
-    .getByRole('button', { name: /^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i })
-    .or(page.getByText(/^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i));
-  if (await switchToLogin.count()) {
-    await switchToLogin.first().click().catch(() => {});
-    await page.waitForTimeout(600);
+    const emailBtn = page.locator(
+      'button[aria-label="Email Sign In Button" i], button:has-text("Continue with email"), button:has-text("Continue with Email"), button:has-text("Continuar com")'
+    );
+    if (await emailBtn.count()) {
+      await emailBtn.first().click().catch(() => {});
+      await page.waitForTimeout(900);
+    }
+
+    const switchToLogin = page
+      .getByRole('button', { name: /^log in with email$|^log in$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i })
+      .or(page.getByText(/^log in with email$|^fazer login com e-?mail$|^iniciar sess[aã]o com e-?mail$/i));
+    if (await switchToLogin.count()) {
+      await switchToLogin.first().click().catch(() => {});
+      await page.waitForTimeout(700);
+    }
+    await page.waitForTimeout(800);
   }
 
   const emailInput = page.locator('input[placeholder="Email"], input[type="email"]');
   const passInput = page.locator('input[type="password"]');
+  await emailInput.first().waitFor({ state: 'visible', timeout: 15_000 }).catch(() => {});
   if ((await emailInput.count()) && (await passInput.count())) {
     await emailInput.first().fill(email);
     await passInput.first().fill(password);
-    const submitBtn = passInput
+    await page.waitForTimeout(400);
+
+    const formSubmit = passInput
       .first()
       .locator('xpath=ancestor::form[1]')
-      .locator('button[type="submit"], button:has-text("Continue"), button:has-text("Continuar")')
-      .or(page.locator('button:has-text("Continue"), button:has-text("Continuar"), button[type="submit"]'));
-    if (await submitBtn.count()) {
-      await submitBtn.first().click();
-      await page.waitForTimeout(4500);
+      .locator('button[type="submit"], button:has-text("Continue"), button:has-text("Continuar")');
+
+    if (await formSubmit.count()) {
+      await Promise.allSettled([
+        page.waitForURL((u: URL) => !u.href.includes('sign-in') && !u.href.includes('sign_in'), { timeout: 15_000 }),
+        formSubmit.first().click(),
+      ]);
     }
+    if (page.url().includes('sign-in') || page.url().includes('sign_in')) {
+      await Promise.allSettled([
+        page.waitForURL((u: URL) => !u.href.includes('sign-in') && !u.href.includes('sign_in'), { timeout: 12_000 }),
+        passInput.first().press('Enter'),
+      ]);
+    }
+    await page.waitForTimeout(1500);
   }
 }
 
@@ -355,8 +378,12 @@ const analyzeVikiSubscriptionText = (bodyText: string): { hasPaymentError: boole
   };
 };
 
-async function renewVikiCredentialInSupabase(credentialId: string | undefined, email: string): Promise<string> {
-  const renewedAt = new Date().toISOString();
+async function renewVikiCredentialInSupabase(
+  credentialId: string | undefined,
+  email: string,
+  customPublishedAtIso?: string
+): Promise<string> {
+  const renewedAt = customPublishedAtIso || new Date().toISOString();
   try {
     const supabase = getServerSupabase();
     if (credentialId && credentialId.trim()) {
@@ -371,28 +398,350 @@ async function renewVikiCredentialInSupabase(credentialId: string | undefined, e
       .update({ published_at: renewedAt })
       .ilike('email', email.trim());
     if (emailErr) {
-      console.error('[VikiPayment] Erro ao renovar published_at no Supabase:', emailErr.message);
+      console.error('[VikiPayment] Erro ao atualizar published_at no Supabase:', emailErr.message);
     }
   } catch (err: any) {
-    console.error('[VikiPayment] Excecao ao renovar credencial no Supabase:', err?.message || err);
+    console.error('[VikiPayment] Excecao ao atualizar credencial no Supabase:', err?.message || err);
   }
   return renewedAt;
 }
 
-const finalizeVikiRenewal = async (session: VikiPaymentUpdateSession, planText: string) => {
+const finalizeVikiRenewal = async (
+  session: VikiPaymentUpdateSession,
+  planText: string,
+  confirmedPaidIso?: string
+) => {
   if (session.renewed) return;
-  const renewedAt = await renewVikiCredentialInSupabase(session.credentialId, session.email);
+  const renewedAt = await renewVikiCredentialInSupabase(session.credentialId, session.email, confirmedPaidIso);
   session.renewed = true;
   session.renewedAt = renewedAt;
   session.hasPaymentErrorBanner = false;
-  session.planText = planText || 'Pagamento atualizado e assinatura ativa';
+  session.planText = planText || 'Pagamento confirmado e assinatura ativa';
   session.status = 'updated_and_renewed';
-  session.message = 'Forma de pagamento atualizada! Conta Viki renovada automaticamente no Painel Admin.';
+  session.message = 'Pagamento reconhecido no histórico! Conta Viki atualizada automaticamente no Painel Admin.';
   if (session.watchTimer) clearInterval(session.watchTimer);
   setTimeout(() => {
     void closeVikiPaymentInternal(session.sessionId);
   }, 4000).unref?.();
 };
+
+export interface VikiBillingTransaction {
+  rawDate: string;
+  dateIso: string;
+  dateBr: string;
+  dateMs: number;
+  plan: string;
+  status: string;
+  isPaid: boolean;
+  paymentMethod: string;
+  total: string;
+}
+
+export interface VikiBillingSyncResult {
+  success: boolean;
+  credentialId?: string;
+  email: string;
+  lastPaymentDateIso?: string;
+  lastPaymentDateBr?: string;
+  expiryDateIso?: string;
+  expiryDateBr?: string;
+  updateOnDateBr?: string;
+  planText?: string;
+  paymentMethod?: string;
+  total?: string;
+  hasPaymentErrorBanner: boolean;
+  updatedInDb: boolean;
+  rowsCount: number;
+  message: string;
+  error?: string;
+}
+
+const VIKI_MONTH_MAP: Record<string, number> = {
+  jan: 0, janeiro: 0, january: 0,
+  fev: 1, fevereiro: 1, feb: 1, february: 1,
+  mar: 2, marco: 2, march: 2,
+  abr: 3, abril: 3, apr: 3, april: 3,
+  mai: 4, maio: 4, may: 4,
+  jun: 5, junho: 5, june: 5,
+  jul: 6, julho: 6, july: 6,
+  ago: 7, agosto: 7, aug: 7, august: 7,
+  set: 8, setembro: 8, sep: 8, sept: 8, september: 8,
+  out: 9, outubro: 9, oct: 9, october: 9,
+  nov: 10, novembro: 10, november: 10,
+  dez: 11, dezembro: 11, dec: 11, december: 11,
+};
+
+function parseVikiBillingDate(raw: string): { dateIso: string; dateBr: string; dateMs: number } | null {
+  const cleaned = String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\./g, '')
+    .trim();
+  if (!cleaned) return null;
+
+  let day = 0;
+  let monthIdx = -1;
+  let year = 0;
+
+  // Ex: "29 de nov de 2026" ou "4 de nov de 2026"
+  const ptMatch = cleaned.match(/(\d{1,2})\s+de\s+([a-z]+)\s+de\s+(\d{4})/);
+  if (ptMatch) {
+    day = parseInt(ptMatch[1], 10);
+    monthIdx = VIKI_MONTH_MAP[ptMatch[2]] ?? -1;
+    year = parseInt(ptMatch[3], 10);
+  }
+
+  // Ex: "nov 29, 2026" ou "november 29, 2026"
+  if (monthIdx === -1) {
+    const enMatch = cleaned.match(/([a-z]+)\s+(\d{1,2}),?\s+(\d{4})/);
+    if (enMatch) {
+      monthIdx = VIKI_MONTH_MAP[enMatch[1]] ?? -1;
+      day = parseInt(enMatch[2], 10);
+      year = parseInt(enMatch[3], 10);
+    }
+  }
+
+  // Ex: "2026-11-29"
+  if (monthIdx === -1) {
+    const isoMatch = cleaned.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (isoMatch) {
+      year = parseInt(isoMatch[1], 10);
+      monthIdx = parseInt(isoMatch[2], 10) - 1;
+      day = parseInt(isoMatch[3], 10);
+    }
+  }
+
+  // Ex: "29/11/2026"
+  if (monthIdx === -1) {
+    const brMatch = cleaned.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+    if (brMatch) {
+      day = parseInt(brMatch[1], 10);
+      monthIdx = parseInt(brMatch[2], 10) - 1;
+      year = parseInt(brMatch[3], 10);
+    }
+  }
+
+  if (year < 2020 || monthIdx < 0 || monthIdx > 11 || day < 1 || day > 31) return null;
+  const utcMs = Date.UTC(year, monthIdx, day, 12, 0, 0, 0);
+  const d = new Date(utcMs);
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== monthIdx || d.getUTCDate() !== day) return null;
+
+  const dd = String(day).padStart(2, '0');
+  const mm = String(monthIdx + 1).padStart(2, '0');
+  return {
+    dateIso: d.toISOString(),
+    dateBr: `${dd}/${mm}/${year}`,
+    dateMs: utcMs,
+  };
+}
+
+function addDaysUtcNoon(baseMs: number, days: number): { iso: string; br: string } {
+  const d = new Date(baseMs + days * 24 * 60 * 60 * 1000);
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = d.getUTCFullYear();
+  return { iso: d.toISOString(), br: `${dd}/${mm}/${yyyy}` };
+}
+
+function isVikiTransactionPaid(statusText: string): boolean {
+  const s = String(statusText || '').trim();
+  if (!s) return false;
+  if (/\b(failed|falh(?:ou|a)|declined|recusado|pending|pendente|refunded|reembolsado|canceled|cancelled|cancelado|unpaid|past[_\s-]*due|error|erro)\b/i.test(s)) {
+    return false;
+  }
+  return /\b(paid|pago|succeeded|completed|conclu[ií]do|aprovado|approved)\b/i.test(s);
+}
+
+async function extractVikiBillingHistoryFromPage(page: any): Promise<{
+  transactions: VikiBillingTransaction[];
+  latestPaid: VikiBillingTransaction | null;
+  hasPaymentError: boolean;
+  planText: string;
+  fetchFailed: boolean;
+  notLoggedIn?: boolean;
+}> {
+  let subAnalyzed = { hasPaymentError: false, active: false, planText: '' };
+  let subBody = '';
+  try {
+    await page.goto('https://www.viki.com/user-account-settings#subscription', {
+      waitUntil: 'domcontentloaded',
+      timeout: 30_000,
+    }).catch(() => {});
+    await page.waitForTimeout(2800);
+    subBody = String((await page.locator('body').innerText().catch(() => '')) || '');
+    subAnalyzed = analyzeVikiSubscriptionText(subBody);
+  } catch {}
+
+  const looksLoggedOut =
+    page.url().includes('sign-in') ||
+    page.url().includes('sign_in') ||
+    (/create a viki account for free|continue with google|continue with email|iniciar sess[aã]o|fazer login/i.test(subBody) &&
+      !/current plan|plano atual|billing history|hist[oó]rico de fatura[cç][aã]o/i.test(subBody));
+  if (looksLoggedOut) {
+    return {
+      transactions: [],
+      latestPaid: null,
+      hasPaymentError: false,
+      planText: '',
+      fetchFailed: false,
+      notLoggedIn: true,
+    };
+  }
+
+  let rawRows: string[][] = [];
+  let hasPaymentError = subAnalyzed.hasPaymentError;
+  let fetchFailed = false;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const billingTab = page
+      .locator('button, [role="tab"], a')
+      .filter({ hasText: /^(billing history|hist[oó]rico de fatura[cç][aã]o|hist[oó]rico de cobran[cç]a)$/i })
+      .first();
+    if (await billingTab.isVisible({ timeout: 2500 }).catch(() => false)) {
+      await billingTab.click({ timeout: 4000 }).catch(() => {});
+      await page.waitForTimeout(3000);
+    } else {
+      await page.goto('https://www.viki.com/user-account-settings#billing-history', {
+        waitUntil: 'domcontentloaded',
+        timeout: 30_000,
+      }).catch(() => {});
+      await page.waitForTimeout(3500);
+    }
+
+    await page
+      .waitForSelector('table tbody tr, [data-testid^="history-row"]', { timeout: 6000 })
+      .catch(() => {});
+
+    const pageDump = await page.evaluate(() => {
+      const trs = Array.from(document.querySelectorAll('table tbody tr')).map((tr) =>
+        Array.from(tr.querySelectorAll('td')).map((td) =>
+          (td.innerText || '')
+            .replace(/^(DATA DE FATURA[ÇC][ÃA]O|PLANO|ESTADO|M[ÉE]TODO DE PAGAMENTO|TOTAL|BILLING DATE|PLAN|STATUS|PAYMENT METHOD)\s*/i, '')
+            .trim()
+        )
+      );
+      const bodyText = String(document.body?.innerText || '');
+      return { trs, bodyText };
+    });
+
+    if (
+      /couldn'?t process your payment|update your payment method|n[aã]o foi poss[ií]vel processar (o seu |seu )?pagamento|atualiz(?:e|ar) (?:sua )?forma de pagamento|payment failed/i.test(
+        pageDump.bodyText
+      )
+    ) {
+      hasPaymentError = true;
+    }
+
+    fetchFailed = /n[aã]o nos foi poss[ií]vel obter a informa[cç][aã]o do seu hist[oó]rico|couldn'?t retrieve your billing history|unable to retrieve.*billing/i.test(
+      pageDump.bodyText
+    );
+
+    const validDataRows = (pageDump.trs || []).filter((cols: string[]) => cols.length >= 3 && Boolean(parseVikiBillingDate(cols[0])));
+    if (validDataRows.length > 0) {
+      rawRows = validDataRows;
+      fetchFailed = false;
+      break;
+    }
+
+    // Sem erro de API e texto explícito de zero transações -> encerra sem esperar à toa
+    if (!fetchFailed && /fim de transa[cç][õo]es|end of transactions|no transactions|sem transa[cç][õo]es/i.test(pageDump.bodyText)) {
+      break;
+    }
+
+    if (attempt < 3) {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+      await page.waitForTimeout(3000);
+    }
+  }
+
+  const transactions: VikiBillingTransaction[] = [];
+  for (const cols of rawRows) {
+    const parsed = parseVikiBillingDate(cols[0] || '');
+    if (!parsed) continue;
+    const plan = String(cols[1] || '').trim();
+    const status = String(cols[2] || '').trim();
+    const paymentMethod = String(cols[3] || '').trim();
+    const total = String(cols[4] || '').trim();
+    transactions.push({
+      rawDate: cols[0] || '',
+      dateIso: parsed.dateIso,
+      dateBr: parsed.dateBr,
+      dateMs: parsed.dateMs,
+      plan,
+      status,
+      isPaid: isVikiTransactionPaid(status),
+      paymentMethod,
+      total,
+    });
+  }
+
+  const paidList = transactions.filter((t) => t.isPaid).sort((a, b) => b.dateMs - a.dateMs);
+  const latestPaid = paidList[0] || null;
+
+  return {
+    transactions,
+    latestPaid,
+    hasPaymentError,
+    planText: subAnalyzed.planText || latestPaid?.plan || '',
+    fetchFailed,
+  };
+}
+
+async function verifyVikiSessionPaymentAndMaybeRenew(session: VikiPaymentUpdateSession): Promise<{
+  renewed: boolean;
+  hasPaymentError: boolean;
+  planText: string;
+  message: string;
+}> {
+  const checkPage = await session.context.newPage();
+  try {
+    const info = await extractVikiBillingHistoryFromPage(checkPage);
+    if (info.hasPaymentError) {
+      return {
+        renewed: false,
+        hasPaymentError: true,
+        planText: info.planText,
+        message: 'A Viki ainda exibe alerta de falha no pagamento. Conclua a atualização e aguarde a cobrança ser aprovada.',
+      };
+    }
+
+    if (!info.latestPaid) {
+      return {
+        renewed: false,
+        hasPaymentError: false,
+        planText: info.planText,
+        message: info.fetchFailed
+          ? 'Não foi possível ler o Histórico de Faturação da Viki agora. Tente clicar em Verificar novamente ou use Sincronizar Histórico.'
+          : 'Nenhum pagamento confirmado (Pago/Paid) encontrado no Histórico de Faturação. A data do ciclo não foi alterada.',
+      };
+    }
+
+    const ageDays = Math.floor((Date.now() - info.latestPaid.dateMs) / (1000 * 60 * 60 * 24));
+    if (ageDays > 5) {
+      // Não falsifica ciclo para "hoje" quando não houve cobrança recente no #billing-history
+      await renewVikiCredentialInSupabase(session.credentialId, session.email, info.latestPaid.dateIso);
+      const exp = addDaysUtcNoon(info.latestPaid.dateMs, 37);
+      const upd = addDaysUtcNoon(info.latestPaid.dateMs, 38);
+      return {
+        renewed: false,
+        hasPaymentError: false,
+        planText: info.planText,
+        message: `Cartão atualizado, mas ainda não consta cobrança recente 'Pago/Paid'. Último pago real: ${info.latestPaid.dateBr} (vence +37d em ${exp.br}, atualizar em ${upd.br}).`,
+      };
+    }
+
+    await finalizeVikiRenewal(session, info.planText, info.latestPaid.dateIso);
+    return {
+      renewed: true,
+      hasPaymentError: false,
+      planText: session.planText || info.planText,
+      message: session.message,
+    };
+  } finally {
+    await checkPage.close().catch(() => {});
+  }
+}
 
 export async function openVikiPaymentUpdateSession(params: {
   credentialId?: string;
@@ -550,22 +899,10 @@ export async function openVikiPaymentUpdateSession(params: {
         const curUrl = String(session.page?.url?.() || '');
         if (curUrl.includes('viki.com/user-account-settings')) {
           await session.page.waitForTimeout(2500);
-          let text = String((await session.page.locator('body').innerText().catch(() => '')) || '');
-          let analyzed = analyzeVikiSubscriptionText(text);
-          if (!analyzed.active && !analyzed.hasPaymentError) {
-            const subTab = session.page
-              .locator('button, [role="tab"], a')
-              .filter({ hasText: /^(subscription|assinatura)$/i })
-              .first();
-            if (await subTab.isVisible({ timeout: 1500 }).catch(() => false)) {
-              await subTab.click({ timeout: 3000 }).catch(() => {});
-              await session.page.waitForTimeout(3000);
-              text = String((await session.page.locator('body').innerText().catch(() => '')) || '');
-              analyzed = analyzeVikiSubscriptionText(text);
-            }
-          }
-          if (analyzed.active && !analyzed.hasPaymentError) {
-            await finalizeVikiRenewal(session, analyzed.planText);
+          const checkOutcome = await verifyVikiSessionPaymentAndMaybeRenew(session);
+          session.hasPaymentErrorBanner = checkOutcome.hasPaymentError;
+          if (!checkOutcome.renewed && checkOutcome.message) {
+            session.message = checkOutcome.message;
           }
         }
       } catch {
@@ -640,53 +977,35 @@ export async function verifyAndRenewVikiPaymentSession(sessionId: string): Promi
   session.status = 'checking';
 
   try {
-    // Verifica em uma nova aba na sessao ja logada para nao interromper se o portal ainda estiver aberto,
-    // ou recarrega #subscription caso ja tenha saido do portal.
-    const checkPage = await session.context.newPage();
-    try {
-      await checkPage.goto('https://www.viki.com/user-account-settings#subscription', {
-        waitUntil: 'domcontentloaded',
-        timeout: 30_000,
-      });
-      await checkPage.waitForTimeout(4500);
-      const bodyText = String((await checkPage.locator('body').innerText().catch(() => '')) || '');
-      const analyzed = analyzeVikiSubscriptionText(bodyText);
-
-      if (analyzed.active && !analyzed.hasPaymentError) {
-        await checkPage.close().catch(() => {});
-        await finalizeVikiRenewal(session, analyzed.planText);
-        return {
-          success: true,
-          sessionId,
-          status: 'updated_and_renewed',
-          portalUrl: session.portalUrl,
-          hasPaymentErrorBanner: false,
-          renewed: true,
-          renewedAt: session.renewedAt,
-          planText: session.planText,
-          message: session.message,
-        };
-      }
-
-      session.hasPaymentErrorBanner = analyzed.hasPaymentError;
-      session.status = 'awaiting_user_update';
-      session.message = analyzed.hasPaymentError
-        ? 'A Viki ainda exibe alerta de falha no pagamento. Conclua a atualização da forma de pagamento e tente novamente.'
-        : 'Assinatura ainda não confirmada após atualização. Aguarde alguns segundos e clique em verificar novamente.';
-
+    const checkOutcome = await verifyVikiSessionPaymentAndMaybeRenew(session);
+    if (checkOutcome.renewed) {
       return {
-        success: false,
+        success: true,
         sessionId,
-        status: session.status,
+        status: 'updated_and_renewed',
         portalUrl: session.portalUrl,
-        hasPaymentErrorBanner: analyzed.hasPaymentError,
-        renewed: false,
-        planText: analyzed.planText,
+        hasPaymentErrorBanner: false,
+        renewed: true,
+        renewedAt: session.renewedAt,
+        planText: session.planText,
         message: session.message,
       };
-    } finally {
-      await checkPage.close().catch(() => {});
     }
+
+    session.hasPaymentErrorBanner = checkOutcome.hasPaymentError;
+    session.status = 'awaiting_user_update';
+    session.message = checkOutcome.message;
+
+    return {
+      success: false,
+      sessionId,
+      status: session.status,
+      portalUrl: session.portalUrl,
+      hasPaymentErrorBanner: checkOutcome.hasPaymentError,
+      renewed: false,
+      planText: checkOutcome.planText,
+      message: session.message,
+    };
   } catch (err: any) {
     session.status = 'awaiting_user_update';
     return {
@@ -703,4 +1022,188 @@ export async function verifyAndRenewVikiPaymentSession(sessionId: string): Promi
 export async function closeVikiPaymentUpdateSession(sessionId: string): Promise<{ success: boolean }> {
   await closeVikiPaymentInternal(sessionId);
   return { success: true };
+}
+
+async function syncSingleVikiAccountWithBrowser(
+  browser: any,
+  acc: { credentialId?: string; email: string; password: string }
+): Promise<VikiBillingSyncResult> {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: 'pt-BR' });
+  const page = await ctx.newPage();
+  try {
+    await signInVikiOnPage(page, acc.email, acc.password);
+    let info = await extractVikiBillingHistoryFromPage(page);
+
+    if (info.notLoggedIn) {
+      await signInVikiOnPage(page, acc.email, acc.password);
+      info = await extractVikiBillingHistoryFromPage(page);
+    }
+
+    if (info.notLoggedIn) {
+      return {
+        success: false,
+        credentialId: acc.credentialId,
+        email: acc.email,
+        hasPaymentErrorBanner: false,
+        updatedInDb: false,
+        rowsCount: 0,
+        planText: '',
+        message: 'Não foi possível autenticar nesta conta Viki (tela de login não avançou).',
+        error: 'LOGIN_FAILED',
+      };
+    }
+
+    if (!info.latestPaid) {
+      return {
+        success: false,
+        credentialId: acc.credentialId,
+        email: acc.email,
+        hasPaymentErrorBanner: info.hasPaymentError,
+        updatedInDb: false,
+        rowsCount: info.transactions.length,
+        planText: info.planText,
+        message: info.fetchFailed
+          ? 'A Viki retornou erro temporário ao carregar Histórico de Faturação.'
+          : 'Nenhum pagamento confirmado (Pago/Paid) encontrado no histórico desta conta.',
+        error: info.fetchFailed ? 'BILLING_HISTORY_UNAVAILABLE' : 'NO_PAID_TRANSACTIONS',
+      };
+    }
+
+    await renewVikiCredentialInSupabase(acc.credentialId, acc.email, info.latestPaid.dateIso);
+    const exp = addDaysUtcNoon(info.latestPaid.dateMs, 37);
+    const upd = addDaysUtcNoon(info.latestPaid.dateMs, 38);
+
+    return {
+      success: true,
+      credentialId: acc.credentialId,
+      email: acc.email,
+      lastPaymentDateIso: info.latestPaid.dateIso,
+      lastPaymentDateBr: info.latestPaid.dateBr,
+      expiryDateIso: exp.iso,
+      expiryDateBr: exp.br,
+      updateOnDateBr: upd.br,
+      planText: info.latestPaid.plan || info.planText,
+      paymentMethod: info.latestPaid.paymentMethod,
+      total: info.latestPaid.total,
+      hasPaymentErrorBanner: info.hasPaymentError,
+      updatedInDb: true,
+      rowsCount: info.transactions.length,
+      message: `Último pagamento: ${info.latestPaid.dateBr} • +37d: ${exp.br} • Atualizar no 38º dia (${upd.br})${info.hasPaymentError ? ' [Atenção: pagamento pendente/falho na conta]' : ''}`,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      credentialId: acc.credentialId,
+      email: acc.email,
+      hasPaymentErrorBanner: false,
+      updatedInDb: false,
+      rowsCount: 0,
+      message: err?.message || 'Erro ao sincronizar histórico de faturamento Viki.',
+      error: err?.message || 'SYNC_ERROR',
+    };
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+export async function syncVikiCredentialFromBillingHistory(params: {
+  credentialId?: string;
+  email: string;
+  password: string;
+}): Promise<VikiBillingSyncResult> {
+  const email = String(params.email || '').trim();
+  const password = String(params.password || '');
+  const credentialId = params.credentialId ? String(params.credentialId).trim() : undefined;
+
+  if (!email || !password) {
+    return {
+      success: false,
+      credentialId,
+      email,
+      hasPaymentErrorBanner: false,
+      updatedInDb: false,
+      rowsCount: 0,
+      message: 'E-mail e senha são obrigatórios para sincronizar o histórico.',
+      error: 'MISSING_CREDENTIALS',
+    };
+  }
+
+  const { chromium } = await import('patchright');
+  const executablePath = resolveChromiumExe(chromium);
+  const proxy = getProxyConfig();
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    ...(executablePath ? { executablePath } : {}),
+    ...(proxy ? { proxy } : {}),
+  });
+
+  try {
+    return await syncSingleVikiAccountWithBrowser(browser, { credentialId, email, password });
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+export async function syncAllVikiCredentialsFromBillingHistory(credentialIds?: string[]): Promise<{
+  success: boolean;
+  total: number;
+  syncedCount: number;
+  failedCount: number;
+  results: VikiBillingSyncResult[];
+}> {
+  const supabase = getServerSupabase();
+  let query = supabase
+    .from('credentials')
+    .select('id, service, email, password, is_visible')
+    .ilike('service', '%viki%')
+    .eq('is_visible', true)
+    .order('email');
+
+  if (Array.isArray(credentialIds) && credentialIds.length > 0) {
+    query = query.in('id', credentialIds);
+  }
+
+  const { data: creds, error } = await query;
+  if (error || !Array.isArray(creds)) {
+    return { success: false, total: 0, syncedCount: 0, failedCount: 0, results: [] };
+  }
+
+  const validCreds = creds.filter((c: any) => c.email && c.password && !String(c.email).toLowerCase().includes('demo'));
+  if (validCreds.length === 0) {
+    return { success: true, total: 0, syncedCount: 0, failedCount: 0, results: [] };
+  }
+
+  const { chromium } = await import('patchright');
+  const executablePath = resolveChromiumExe(chromium);
+  const proxy = getProxyConfig();
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    ...(executablePath ? { executablePath } : {}),
+    ...(proxy ? { proxy } : {}),
+  });
+
+  const results: VikiBillingSyncResult[] = [];
+  try {
+    for (const c of validCreds) {
+      const r = await syncSingleVikiAccountWithBrowser(browser, {
+        credentialId: String(c.id),
+        email: String(c.email).trim(),
+        password: String(c.password),
+      });
+      results.push(r);
+    }
+  } finally {
+    await browser.close().catch(() => {});
+  }
+
+  const syncedCount = results.filter((r) => r.success && r.updatedInDb).length;
+  return {
+    success: syncedCount > 0 || results.length === 0,
+    total: results.length,
+    syncedCount,
+    failedCount: results.length - syncedCount,
+    results,
+  };
 }

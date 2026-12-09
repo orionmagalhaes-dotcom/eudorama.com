@@ -298,8 +298,7 @@ async function syncPasswordToDatabase(email: string, newPassword: string): Promi
     
     console.log(`[DB Sync] Atualizando supabase para a conta ${email}...`);
     const { error } = await supabase.from('credentials').update({
-      password: newPassword,
-      published_at: new Date().toISOString()
+      password: newPassword
     }).eq('email', email);
     
     if (error) {

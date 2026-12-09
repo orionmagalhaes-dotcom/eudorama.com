@@ -41,6 +41,9 @@ import {
     verifyAndRenewVikiPaymentRequest,
     closeVikiPaymentUpdateRequest,
     type VikiPaymentUpdateResponse,
+    syncVikiBillingHistoryRequest,
+    syncAllVikiBillingHistoryRequest,
+    type VikiBillingSyncResponse,
     openAssistedIqiyiVipCheckoutRequest,
     closeAssistedIqiyiVipCheckoutRequest,
     verifyIqiyiAccountVipRequest,
@@ -716,6 +719,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         error?: string;
     }>>({});
     const vikiPayPollRef = useRef<Record<string, number>>({});
+    const [vikiBillingSyncById, setVikiBillingSyncById] = useState<Record<string, {
+        loading: boolean;
+        success?: boolean;
+        lastPaymentDateBr?: string;
+        expiryDateBr?: string;
+        updateOnDateBr?: string;
+        hasPaymentErrorBanner?: boolean;
+        message?: string;
+        error?: string;
+    }>>({});
+    const [vikiBatchSyncState, setVikiBatchSyncState] = useState<{
+        loading: boolean;
+        message?: string;
+        error?: string;
+    }>({ loading: false });
     const [iqiyiPayById, setIqiyiPayById] = useState<Record<string, {
         loading: boolean;
         sessionId?: string;
@@ -1300,6 +1318,80 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             delete copy[cred.id];
             return copy;
         });
+    };
+
+    const applyVikiBillingSyncResult = (credId: string, res: VikiBillingSyncResponse) => {
+        if (res.success && res.lastPaymentDateIso) {
+            setCredentials(prev => prev.map(c => (c.id === credId ? { ...c, publishedAt: res.lastPaymentDateIso! } : c)));
+        }
+        setVikiBillingSyncById(prev => ({
+            ...prev,
+            [credId]: {
+                loading: false,
+                success: res.success,
+                lastPaymentDateBr: res.lastPaymentDateBr,
+                expiryDateBr: res.expiryDateBr,
+                updateOnDateBr: res.updateOnDateBr,
+                hasPaymentErrorBanner: res.hasPaymentErrorBanner,
+                message: res.message,
+                error: res.success ? undefined : res.message
+            }
+        }));
+    };
+
+    const handleSyncVikiBillingHistory = async (cred: AppCredential) => {
+        setVikiBillingSyncById(prev => ({
+            ...prev,
+            [cred.id]: { loading: true, message: 'Lendo #billing-history na Viki...' }
+        }));
+        try {
+            const res = await syncVikiBillingHistoryRequest({
+                credentialId: cred.id,
+                email: cred.email,
+                password: cred.password
+            });
+            applyVikiBillingSyncResult(cred.id, res);
+            if (res.success && res.updatedInDb) {
+                await loadData();
+            }
+        } catch (err: any) {
+            setVikiBillingSyncById(prev => ({
+                ...prev,
+                [cred.id]: { loading: false, error: err?.message || 'Erro ao sincronizar histórico Viki.' }
+            }));
+        }
+    };
+
+    const handleSyncAllVikiBillingHistory = async (vikiCreds: AppCredential[]) => {
+        if (vikiCreds.length === 0) return;
+        const ids = vikiCreds.map(c => c.id);
+        setVikiBatchSyncState({ loading: true, message: `Sincronizando histórico de ${vikiCreds.length} contas Viki...` });
+        ids.forEach(id => {
+            setVikiBillingSyncById(prev => ({ ...prev, [id]: { loading: true, message: 'Na fila de sincronização...' } }));
+        });
+        try {
+            const res = await syncAllVikiBillingHistoryRequest(ids);
+            (res.results || []).forEach(item => {
+                const targetId = item.credentialId || vikiCreds.find(c => c.email.toLowerCase() === item.email.toLowerCase())?.id;
+                if (targetId) applyVikiBillingSyncResult(targetId, item);
+            });
+            setVikiBatchSyncState({
+                loading: false,
+                message: `Sincronização concluída: ${res.syncedCount}/${res.total} conta(s) atualizada(s) pelo último pagamento.${res.failedCount > 0 ? ` (${res.failedCount} sem histórico/erro)` : ''}`,
+                error: res.success ? undefined : res.message
+            });
+            if (res.syncedCount > 0) {
+                await loadData();
+            }
+        } catch (err: any) {
+            setVikiBatchSyncState({
+                loading: false,
+                error: err?.message || 'Erro ao sincronizar contas Viki.'
+            });
+            ids.forEach(id => {
+                setVikiBillingSyncById(prev => ({ ...prev, [id]: { loading: false, error: 'Falha no lote.' } }));
+            });
+        }
     };
 
     const handleOpenIqiyiVipCheckout = async (cred: AppCredential) => {
@@ -2549,7 +2641,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                         const savedId = await saveCredential({
                             ...credential,
                             password: localNewPassword,
-                            publishedAt: new Date().toISOString()
+                            publishedAt: credential.publishedAt
                         });
 
                         if (!savedId) {
@@ -2565,8 +2657,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                             continue;
                         }
 
-                        // Atualiza o estado local imediatamente para refletir a nova senha na UI
-                        setCredentials(prev => prev.map(c => c.id === credential.id ? { ...c, password: localNewPassword, publishedAt: new Date().toISOString() } : c));
+                        // Atualiza o estado local mantendo publishedAt intacto (ciclo de cobrança vem do histórico)
+                        setCredentials(prev => prev.map(c => c.id === credential.id ? { ...c, password: localNewPassword } : c));
 
                         successCount += 1;
                         updateAdminVikiPasswordJob(credential.id, (job) => ({
@@ -2712,7 +2804,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         if (existing) {
             const emailChanged = existing.email !== credForm.email;
             const passwordChanged = existing.password !== credForm.password;
-            if (emailChanged || passwordChanged) {
+            const isVikiCred = (credForm.service || existing.service || '').toLowerCase().includes('viki');
+            if ((emailChanged || passwordChanged) && !isVikiCred) {
                 publishedAt = new Date().toISOString();
             } else if (!credForm.publishedAt) {
                 publishedAt = existing.publishedAt;
@@ -4410,7 +4503,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                 <div key={serviceName} className="space-y-4">
                                     <div className="flex flex-wrap items-center justify-between gap-3 px-2">
                                         <h4 className="text-xs font-black text-indigo-400 uppercase tracking-widest">{serviceName}</h4>
-                                        <div className="flex items-center gap-2">
+                                        <div className="flex flex-wrap items-center gap-2">
+                                            {serviceName.toLowerCase().includes('viki') && (
+                                                <button
+                                                    type="button"
+                                                    disabled={vikiBatchSyncState.loading}
+                                                    onClick={() => handleSyncAllVikiBillingHistory(creds as AppCredential[])}
+                                                    className="px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-700 text-[10px] font-black uppercase transition-all shadow-sm flex items-center gap-1.5 border border-teal-200 disabled:opacity-50"
+                                                    title="Entra em cada conta Viki (#billing-history), pega o último pagamento Pago e calcula +37d (atualização no 38º dia)"
+                                                >
+                                                    {vikiBatchSyncState.loading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                                                    {vikiBatchSyncState.loading ? 'Sincronizando...' : 'Sincronizar Pagamentos (#billing)'}
+                                                </button>
+                                            )}
                                             <button
                                                 onClick={async () => {
                                                     if (!confirm(`Deseja distribuir os clientes de ${serviceName} que ainda não possuem credencial vinculada por igual entre as contas disponíveis?`)) return;
@@ -4441,6 +4546,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                             </button>
                                         </div>
                                     </div>
+                                    {serviceName.toLowerCase().includes('viki') && (vikiBatchSyncState.message || vikiBatchSyncState.error) && (
+                                        <div className={`mx-2 px-3 py-2 rounded-xl text-[11px] font-bold border ${vikiBatchSyncState.error ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-teal-50 border-teal-200 text-teal-800'}`}>
+                                            {vikiBatchSyncState.error || vikiBatchSyncState.message}
+                                        </div>
+                                    )}
                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                                         {(creds as AppCredential[]).map(c => {
                                             const details = credentialClientDetails[c.id];
@@ -4509,6 +4619,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                     {c.service.toLowerCase().includes('viki') && (() => {
                                                         const subCheck = vikiSubCheckById[c.id];
                                                         const payUpdate = vikiPayUpdateById[c.id];
+                                                        const billingSync = vikiBillingSyncById[c.id];
                                                         return (
                                                             <div className="mt-3 space-y-2">
                                                                 <div className="flex flex-wrap items-center gap-2">
@@ -4530,6 +4641,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                                         {payUpdate?.loading ? <Loader2 size={12} className="animate-spin" /> : <CreditCard size={12} />}
                                                                         {payUpdate?.loading ? 'Abrindo...' : 'Atualizar Pagamento'}
                                                                     </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        disabled={Boolean(billingSync?.loading)}
+                                                                        onClick={() => handleSyncVikiBillingHistory(c)}
+                                                                        className="px-3 py-1.5 rounded-xl bg-teal-50 hover:bg-teal-100 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300 text-[10px] font-black uppercase flex items-center gap-1.5 border border-teal-200 dark:border-teal-800 disabled:opacity-50 transition-all"
+                                                                        title="Lê #billing-history desta conta e ajusta início/vencimento para último pagamento + 37 dias (38º dia)"
+                                                                    >
+                                                                        {billingSync?.loading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                                                                        {billingSync?.loading ? 'Lendo histórico...' : 'Sincronizar Histórico'}
+                                                                    </button>
                                                                     {subCheck && !subCheck.loading && (
                                                                         subCheck.error ? (
                                                                             <span className="px-2.5 py-1 rounded-xl bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-black">
@@ -4546,6 +4667,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                                         )
                                                                     )}
                                                                 </div>
+                                                                {billingSync && !billingSync.loading && (billingSync.message || billingSync.error) && (
+                                                                    <div className={`rounded-2xl px-3 py-2 border text-[11px] font-semibold ${billingSync.error || billingSync.hasPaymentErrorBanner ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-teal-50 border-teal-200 text-teal-800'}`}>
+                                                                        {billingSync.error || billingSync.message}
+                                                                    </div>
+                                                                )}
                                                                 {payUpdate && (
                                                                     <div className={`rounded-2xl p-3 border text-[11px] space-y-2 ${payUpdate.status === 'updated_and_renewed' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : payUpdate.error ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-purple-50/70 border-purple-200 text-purple-900 dark:bg-slate-800/70 dark:border-slate-700 dark:text-purple-200'}`}>
                                                                         <p className="font-bold">
