@@ -398,7 +398,7 @@ function syncLabeledLeadsFromWhatsApp(): boolean {
   return added;
 }
 
-export async function runLeadAutomationCycle(): Promise<{
+export async function runLeadAutomationCycle(options?: { force?: boolean }): Promise<{
   checked: number;
   step1Sent: number;
   step2Sent: number;
@@ -408,6 +408,12 @@ export async function runLeadAutomationCycle(): Promise<{
   loadLeadsFromFile();
   await syncLeadsFromSupabase();
   if (syncLabeledLeadsFromWhatsApp()) saveLeadsToFile();
+  if (!options?.force) {
+    const brasiliaHour = new Date(Date.now() - 3 * 60 * 60 * 1000).getUTCHours();
+    if (brasiliaHour < 15 || brasiliaHour >= 20) {
+      return { checked: 0, step1Sent: 0, step2Sent: 0, deleted: 0, converted: 0 };
+    }
+  }
   if (leadCycleRunning) {
     return { checked: 0, step1Sent: 0, step2Sent: 0, deleted: 0, converted: 0 };
   }

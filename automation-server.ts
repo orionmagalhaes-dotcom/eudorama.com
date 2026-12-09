@@ -534,7 +534,7 @@ const server = createServer(async (req, res) => {
 
   if (method === 'POST' && path === '/api/whatsapp/leads/trigger') {
     try {
-      const result = await runLeadAutomationCycle();
+      const result = await runLeadAutomationCycle({ force: true });
       sendJson(res, 200, { success: true, ...result });
     } catch (e: any) {
       sendJson(res, 500, { success: false, message: e?.message || 'Erro ao executar ciclo de leads' });
@@ -700,19 +700,19 @@ server.listen(PORT, '0.0.0.0', async () => {
   void connectWhatsApp();
   startArtifactsBackupLoop();
 
-  // Inicia o agendador de cobranças e a verificação diária de leads (1x por dia após 15h Brasília)
+  // Inicia o agendador de cobranças e a verificação diária de leads (1x por dia SOMENTE entre 15h e 20h Brasília)
   startDailyChargeScheduler();
   let lastLeadCycleDay = '';
   const checkDailyLeadCycle = () => {
     const brasilia = new Date(Date.now() - 3 * 60 * 60 * 1000);
     const dayKey = brasilia.toISOString().slice(0, 10);
     const hour = brasilia.getUTCHours();
-    if (hour >= 15 && lastLeadCycleDay !== dayKey) {
+    if (hour >= 15 && hour < 20 && lastLeadCycleDay !== dayKey) {
       lastLeadCycleDay = dayKey;
       void runLeadAutomationCycle();
     }
   };
-  setInterval(checkDailyLeadCycle, 60 * 60 * 1000);
+  setInterval(checkDailyLeadCycle, 15 * 60 * 1000);
 });
 
 process.on('unhandledRejection', (reason) => {
