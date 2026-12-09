@@ -21,6 +21,7 @@ import {
 import { getServicePrice } from '../services/pricingConfig.ts';
 import {
   getAccountDaysRemaining,
+  getAccountExpiryDate,
   getAccountMonthlyCost,
   getCapacityLimit,
   getCostSplit,
@@ -33,7 +34,8 @@ import {
   getAdminSpeakerName,
   IOHANNA_NOTIFY_PHONE,
   isAuthorizedAdminPhone,
-  mentionsNonMonthlyPlan
+  mentionsNonMonthlyPlan,
+  ORION_NOTIFY_PHONE
 } from './adminAccess.ts';
 import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
 import { getSystemAndAiUsageSnapshot } from './usageTracker.ts';
@@ -53,8 +55,13 @@ import {
 const supabase = getServerSupabase();
 const LEARNINGS_FILE = path.resolve(process.cwd(), 'artifacts/admin-ai-learnings.json');
 const UNDO_STACK_FILE = path.resolve(process.cwd(), 'artifacts/admin-ai-undo.json');
+const CRED_ALERTS_FILE = path.resolve(process.cwd(), 'artifacts/credential-expiry-alerts.json');
 const SUPABASE_LEARNINGS_KEY = 'admin_ai_learnings_v1';
+const SUPABASE_CRED_ALERTS_KEY = 'credential_expiry_alerts_v1';
 let learningsSupabaseSynced = false;
+let credAlertsSupabaseSynced = false;
+let credAlertLoopStarted = false;
+let credAlertRunning = false;
 
 type ClientUndoSnapshot = {
   id: string;
@@ -566,6 +573,184 @@ export async function notifyAdminPaymentSplit(params: {
     }
   } catch (err: any) {
     console.warn('[Admin Self IA] Falha ao notificar divisão de pagamento:', err?.message || err);
+  }
+}
+
+function loadSentCredAlerts(): Record<string, string> {
+  try {
+    if (!fs.existsSync(CRED_ALERTS_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(CRED_ALERTS_FILE, 'utf-8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSentCredAlerts(map: Record<string, string>) {
+  try {
+    const dir = path.dirname(CRED_ALERTS_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    // Mantém apenas registros dos últimos 30 dias
+    const cutoffMs = Date.now() - 30 * 86400_000;
+    const pruned: Record<string, string> = {};
+    for (const [k, iso] of Object.entries(map)) {
+      const ts = new Date(iso).getTime();
+      if (!Number.isNaN(ts) && ts >= cutoffMs) pruned[k] = iso;
+    }
+    const serialized = JSON.stringify(pruned);
+    fs.writeFileSync(CRED_ALERTS_FILE, serialized, 'utf-8');
+    void supabase
+      .from('history_settings')
+      .upsert({ key: SUPABASE_CRED_ALERTS_KEY, value: serialized }, { onConflict: 'key' })
+      .then(() => { });
+  } catch { }
+}
+
+async function syncSentCredAlertsFromSupabase(): Promise<Record<string, string>> {
+  const local = loadSentCredAlerts();
+  if (credAlertsSupabaseSynced) return local;
+  credAlertsSupabaseSynced = true;
+  try {
+    const { data, error } = await supabase
+      .from('history_settings')
+      .select('value')
+      .eq('key', SUPABASE_CRED_ALERTS_KEY)
+      .maybeSingle();
+    if (!error && data?.value) {
+      const remote = JSON.parse(String(data.value));
+      if (remote && typeof remote === 'object') {
+        const merged = { ...remote, ...local };
+        saveSentCredAlerts(merged);
+        return merged;
+      }
+    }
+  } catch { }
+  return local;
+}
+
+/**
+ * Verifica diariamente credenciais visíveis a <= 3 dias do vencimento (ou já vencidas)
+ * e envia alerta no WhatsApp para o Orion e para o próprio Business.
+ */
+export async function runCredentialExpiryAlertCheck(force = false): Promise<number> {
+  if (credAlertRunning) return 0;
+  const status = getWhatsAppStatus();
+  const myPhone = String(status.userPhone || '').replace(/\D/g, '');
+  if (status.state !== 'connected' || !myPhone) return 0;
+
+  const brasiliaHour = new Date(Date.now() - 3 * 60 * 60 * 1000).getUTCHours();
+  if (!force && (brasiliaHour < 8 || brasiliaHour >= 22)) return 0;
+
+  credAlertRunning = true;
+  try {
+    const sentMap = await syncSentCredAlertsFromSupabase();
+    const todayKey = getBrasiliaDateKey();
+
+    const [{ data: credsData, error: credErr }, { data: clientsData }] = await Promise.all([
+      supabase
+        .from('credentials')
+        .select('id,service,email,published_at,is_visible')
+        .eq('is_visible', true),
+      supabase
+        .from('clients')
+        .select('id,manual_credentials')
+        .eq('deleted', false)
+    ]);
+
+    if (credErr || !Array.isArray(credsData)) return 0;
+    const activeClients = Array.isArray(clientsData) ? clientsData : [];
+
+    const expiringList: Array<{
+      id: string;
+      service: string;
+      email: string;
+      daysLeft: number;
+      expiryBr: string;
+      usedCount: number;
+      alertKey: string;
+    }> = [];
+
+    for (const cred of credsData) {
+      const email = String(cred.email || '').trim();
+      if (!email || email.toLowerCase().includes('demo') || !cred.published_at) continue;
+
+      const daysLeft = getAccountDaysRemaining(cred.published_at, cred.service);
+      if (daysLeft > 3) continue;
+
+      const alertKey = `${cred.id}::${todayKey}`;
+      if (!force && sentMap[alertKey]) continue;
+
+      const serviceName = CANONICAL_TO_NAME[getCanonicalServiceKey(cred.service)] || cred.service;
+      let usedCount = 0;
+      for (const cRow of activeClients) {
+        if (getAssignedCredId(cRow.manual_credentials, serviceName) === cred.id) usedCount++;
+      }
+
+      const expDate = getAccountExpiryDate(cred.published_at, cred.service);
+      expiringList.push({
+        id: String(cred.id),
+        service: serviceName,
+        email,
+        daysLeft,
+        expiryBr: expDate.toLocaleDateString('pt-BR'),
+        usedCount,
+        alertKey
+      });
+    }
+
+    if (expiringList.length === 0) return 0;
+
+    expiringList.sort((a, b) => a.daysLeft - b.daysLeft);
+
+    const lines = expiringList.map((item) => {
+      const badge =
+        item.daysLeft < 0
+          ? `🔴 *VENCIDA há ${Math.abs(item.daysLeft)} dia(s)*`
+          : item.daysLeft === 0
+            ? `🟠 *Vence HOJE*`
+            : `🟡 *Falta(m) ${item.daysLeft} dia(s)*`;
+      return `• *${item.service}* — \`${item.email}\`\n   ${badge} (${item.expiryBr}) | ${item.usedCount} cliente(s) conectado(s)`;
+    });
+
+    const msg = [
+      `⚠️ *Alerta de Vencimento de Credenciais* (${todayKey.split('-').reverse().join('/')})`,
+      ``,
+      `As seguintes contas estão a *3 dias ou menos* de vencer (ou já vencidas):`,
+      ``,
+      ...lines,
+      ``,
+      `_Se já renovou alguma delas, pode me responder aqui mesmo: "renove o ciclo de <email>"._`
+    ].join('\n');
+
+    // 1) Envia para o próprio Business
+    registerSentSelfText(msg);
+    const bizRes = await sendWhatsAppTextMessage(myPhone, msg);
+    if (bizRes.messageId) registerSentSelfText(msg, bizRes.messageId);
+
+    // 2) Envia para o WhatsApp pessoal do Orion (se diferente do Business)
+    const isSamePhone = getPhoneDigitsVariants(myPhone).some((v) =>
+      getPhoneDigitsVariants(ORION_NOTIFY_PHONE).includes(v)
+    );
+    if (!isSamePhone) {
+      const orionRes = await sendWhatsAppTextMessage(ORION_NOTIFY_PHONE, msg);
+      if (orionRes.messageId) registerSentSelfText(msg, orionRes.messageId);
+      if (!orionRes.success) {
+        console.warn(`[Admin Self IA] ⚠️ Falha ao enviar alerta de credencial para Orion (${ORION_NOTIFY_PHONE}): ${orionRes.error || 'erro'}`);
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    for (const item of expiringList) {
+      sentMap[item.alertKey] = nowIso;
+    }
+    saveSentCredAlerts(sentMap);
+    console.log(`[Admin Self IA] ⚠️ Alerta de vencimento enviado para Orion e Business (${expiringList.length} credencial/is).`);
+    return expiringList.length;
+  } catch (err: any) {
+    console.warn('[Admin Self IA] Erro ao verificar vencimento de credenciais:', err?.message || err);
+    return 0;
+  } finally {
+    credAlertRunning = false;
   }
 }
 
@@ -4068,5 +4253,13 @@ Responda APENAS JSON válido:
 export function initWhatsAppAdminSelfAi() {
   void syncAdminLearningsFromSupabase();
   void syncAdminHistoryFromSupabase();
+  void syncSentCredAlertsFromSupabase();
   registerIncomingMessageHandler(handleSelfChatMessage);
+
+  if (!credAlertLoopStarted) {
+    credAlertLoopStarted = true;
+    setTimeout(() => void runCredentialExpiryAlertCheck(), 20_000).unref?.();
+    setTimeout(() => void runCredentialExpiryAlertCheck(), 45_000).unref?.();
+    setInterval(() => void runCredentialExpiryAlertCheck(), 15 * 60 * 1000).unref?.();
+  }
 }
