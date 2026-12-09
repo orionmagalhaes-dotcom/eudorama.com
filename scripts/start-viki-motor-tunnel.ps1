@@ -201,8 +201,8 @@ function Start-MotorIfNeeded($port, $logDir, $restartExisting) {
   if ([string]$env:VIKI_PATCHRIGHT_PROFILE_DIR) {
     $command += "&& set VIKI_PATCHRIGHT_PROFILE_DIR=$([string]$env:VIKI_PATCHRIGHT_PROFILE_DIR)"
   }
-  $command += "&& npx -y tsx automation-server.ts"
-  $process = Start-Process -WindowStyle Hidden -FilePath "cmd.exe" -WorkingDirectory (Get-Location) -ArgumentList @(
+  $command += "&& npx -y tsx watch --clear-screen=false --exclude ""artifacts/**"" --exclude ""dist/**"" --exclude ""viki-worker/**"" automation-server.ts"
+  $process = Start-Process -WindowStyle Hidden -FilePath "cmd.exe" -WorkingDirectory (Get-Location) -RedirectStandardOutput $out -RedirectStandardError $err -ArgumentList @(
     "/d",
     "/s",
     "/c",

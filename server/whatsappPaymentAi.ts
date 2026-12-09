@@ -300,7 +300,8 @@ async function renewClientSubscriptions(
       // Se venceu há mais de 15 dias, renova a partir de hoje; caso contrário, mantém o ciclo somando 30 dias
       const nextStart = daysSinceExpiry > 15 ? now : currentExpiry;
       const nextIso = nextStart.toISOString();
-      subs[item.index] = `${serviceName}|${nextIso}|0|${months}||${nextIso}`;
+      const paidNowIso = now.toISOString();
+      subs[item.index] = `${serviceName}|${nextIso}|0|${months}||${paidNowIso}`;
       newExpiry = calculateExpiry(nextIso, months);
     }
 
