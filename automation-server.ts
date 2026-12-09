@@ -69,6 +69,11 @@ import {
   createKocowaSignupBatchJob,
   runKocowaSignupBatchJob,
   getKocowaSignupHistory,
+  openAssistedKocowaCheckout,
+  inspectAssistedKocowaCheckout,
+  confirmAssistedKocowaCheckout,
+  closeAssistedKocowaCheckout,
+  verifyKocowaAccountPlan,
   type KocowaSignupBatchJob
 } from './server/kocowaSignupAutomationWorker.ts';
 
@@ -684,6 +689,81 @@ const server = createServer(async (req, res) => {
       sendJson(res, 200, { success: true, accounts });
     } catch (e: any) {
       sendJson(res, 500, { success: false, message: e?.message || 'Erro ao carregar histórico Kocowa+' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/kocowa-signup/open-checkout') {
+    try {
+      const data = await readJsonBody(req);
+      const email = String(data.email || '').trim();
+      const password = String(data.password || '');
+      const result = await openAssistedKocowaCheckout({ email, password });
+      sendJson(res, result.success ? 200 : 400, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao abrir checkout Kocowa+' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/kocowa-signup/checkout-inspect') {
+    try {
+      const data = await readJsonBody(req);
+      const sessionId = String(data.sessionId || '').trim();
+      if (!sessionId) {
+        sendJson(res, 400, { success: false, message: 'sessionId é obrigatório.' });
+        return;
+      }
+      const result = await inspectAssistedKocowaCheckout(sessionId);
+      sendJson(res, result.success ? 200 : 400, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao inspecionar checkout Kocowa+' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/kocowa-signup/checkout-confirm') {
+    try {
+      const data = await readJsonBody(req);
+      const sessionId = String(data.sessionId || '').trim();
+      const authorized = Boolean(data.authorized);
+      if (!sessionId) {
+        sendJson(res, 400, { success: false, message: 'sessionId é obrigatório.' });
+        return;
+      }
+      const result = await confirmAssistedKocowaCheckout(sessionId, authorized);
+      sendJson(res, result.success ? 200 : 400, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao confirmar pagamento Kocowa+' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/kocowa-signup/checkout-close') {
+    try {
+      const data = await readJsonBody(req);
+      const sessionId = String(data.sessionId || '').trim();
+      if (!sessionId) {
+        sendJson(res, 400, { success: false, message: 'sessionId é obrigatório.' });
+        return;
+      }
+      const result = await closeAssistedKocowaCheckout(sessionId);
+      sendJson(res, 200, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao fechar sessão Kocowa+' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/kocowa-signup/check-plan') {
+    try {
+      const data = await readJsonBody(req);
+      const email = String(data.email || '').trim();
+      const password = String(data.password || '');
+      const result = await verifyKocowaAccountPlan({ email, password });
+      sendJson(res, result.success ? 200 : 400, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao verificar plano Kocowa+' });
     }
     return;
   }

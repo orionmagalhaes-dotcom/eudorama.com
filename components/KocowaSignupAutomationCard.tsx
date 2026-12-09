@@ -13,14 +13,24 @@ import {
   AlertCircle,
   ChevronDown,
   ChevronUp,
+  CreditCard,
+  ExternalLink,
+  ShieldCheck,
+  XCircle,
 } from 'lucide-react';
 import {
   startKocowaSignupBatch,
   getKocowaSignupBatchStatus,
   fetchKocowaSignupHistory,
+  openAssistedKocowaCheckoutRequest,
+  inspectAssistedKocowaCheckoutRequest,
+  confirmAssistedKocowaCheckoutRequest,
+  closeAssistedKocowaCheckoutRequest,
+  verifyKocowaAccountPlanRequest,
   type KocowaSignupBatchJob,
   type KocowaSignupHistoryRecord,
   type KocowaSignupAccountResult,
+  type KocowaAssistedCheckoutResponse,
 } from '../services/clientService';
 import { saveCredential } from '../services/credentialService';
 
@@ -59,6 +69,13 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
   const [showHistory, setShowHistory] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [savingIndex, setSavingIndex] = useState<number | null>(null);
+  const [assistedEmail, setAssistedEmail] = useState<string | null>(null);
+  const [assistedSession, setAssistedSession] = useState<KocowaAssistedCheckoutResponse | null>(null);
+  const [assistedLoading, setAssistedLoading] = useState(false);
+  const [checkingPlanEmail, setCheckingPlanEmail] = useState<string | null>(null);
+  const [planStatusByEmail, setPlanStatusByEmail] = useState<
+    Record<string, { activated: boolean; planText: string; message: string }>
+  >({});
 
   const loadHistory = async () => {
     const list = await fetchKocowaSignupHistory();
@@ -166,6 +183,78 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
       }
     } finally {
       setSavingIndex(null);
+    }
+  };
+
+  const handleOpenAssistedCheckout = async (email: string, accountPassword: string) => {
+    setError(null);
+    setAssistedLoading(true);
+    setAssistedEmail(email);
+    try {
+      const res = await openAssistedKocowaCheckoutRequest({ email, password: accountPassword });
+      setAssistedSession(res);
+      if (!res.success) {
+        setError(res.message || 'Falha ao abrir checkout assistido.');
+      }
+    } finally {
+      setAssistedLoading(false);
+    }
+  };
+
+  const handleInspectCheckout = async () => {
+    if (!assistedSession?.sessionId) return;
+    setAssistedLoading(true);
+    try {
+      const res = await inspectAssistedKocowaCheckoutRequest(assistedSession.sessionId);
+      setAssistedSession(res);
+    } finally {
+      setAssistedLoading(false);
+    }
+  };
+
+  const handleConfirmCheckoutOnce = async () => {
+    if (!assistedSession?.sessionId) return;
+    setAssistedLoading(true);
+    try {
+      const res = await confirmAssistedKocowaCheckoutRequest(assistedSession.sessionId, true);
+      setAssistedSession(res);
+      if (assistedEmail && res.planText) {
+        setPlanStatusByEmail((prev) => ({
+          ...prev,
+          [assistedEmail]: {
+            activated: Boolean(res.activated),
+            planText: res.planText || '',
+            message: res.message,
+          },
+        }));
+      }
+    } finally {
+      setAssistedLoading(false);
+    }
+  };
+
+  const handleCloseAssistedCheckout = async () => {
+    if (assistedSession?.sessionId) {
+      await closeAssistedKocowaCheckoutRequest(assistedSession.sessionId);
+    }
+    setAssistedSession(null);
+    setAssistedEmail(null);
+  };
+
+  const handleVerifyAccountPlan = async (email: string, accountPassword: string) => {
+    setCheckingPlanEmail(email);
+    try {
+      const res = await verifyKocowaAccountPlanRequest({ email, password: accountPassword });
+      setPlanStatusByEmail((prev) => ({
+        ...prev,
+        [email]: {
+          activated: res.activated,
+          planText: res.planText,
+          message: res.message,
+        },
+      }));
+    } finally {
+      setCheckingPlanEmail(null);
     }
   };
 
@@ -340,6 +429,54 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
                           <CheckCircle2 size={12} /> Salva em Credenciais
                         </span>
                       )}
+                      {acc.status === 'success' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenAssistedCheckout(acc.email, acc.password)}
+                            disabled={assistedLoading}
+                            className="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
+                          >
+                            <CreditCard size={12} />
+                            Abrir Checkout (PC)
+                          </button>
+                          <a
+                            href="https://www.kocowa.com/pt_br/signin"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-purple-200 dark:border-slate-700 text-[10px] font-black uppercase text-purple-700 dark:text-purple-300 flex items-center gap-1"
+                          >
+                            <ExternalLink size={12} />
+                            Abrir Kocowa (Celular)
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => handleVerifyAccountPlan(acc.email, acc.password)}
+                            disabled={checkingPlanEmail === acc.email}
+                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
+                          >
+                            {checkingPlanEmail === acc.email ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
+                            Verificar Plano Ativo
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {acc.email && planStatusByEmail[acc.email] && (
+                    <div
+                      className={`text-xs font-bold rounded-xl px-3 py-2 border ${
+                        planStatusByEmail[acc.email].activated
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-800'
+                      }`}
+                    >
+                      <p>{planStatusByEmail[acc.email].message}</p>
+                      {planStatusByEmail[acc.email].planText && (
+                        <p className="text-[11px] font-semibold whitespace-pre-line mt-1">
+                          {planStatusByEmail[acc.email].planText}
+                        </p>
+                      )}
                     </div>
                   )}
 
@@ -385,6 +522,82 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
         </div>
       )}
 
+      {assistedSession && (
+        <div className="rounded-2xl border-2 border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-slate-800/70 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-black uppercase text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5">
+                <CreditCard size={15} />
+                Checkout Assistido — {assistedEmail}
+              </p>
+              <p className="text-xs font-bold text-gray-700 dark:text-gray-200 mt-0.5">
+                {assistedSession.message}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleCloseAssistedCheckout}
+              className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-[10px] font-black uppercase text-gray-600 dark:text-gray-300 flex items-center gap-1"
+            >
+              <XCircle size={12} />
+              Fechar navegador
+            </button>
+          </div>
+
+          {assistedSession.summary && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 bg-white dark:bg-slate-900 rounded-xl p-3 border border-indigo-100 dark:border-slate-700 text-[11px]">
+              <div>
+                <span className="font-black uppercase text-gray-400 block text-[9px]">Plano</span>
+                <span className="font-bold text-gray-800 dark:text-gray-100">{assistedSession.summary.planName || '—'}</span>
+              </div>
+              <div>
+                <span className="font-black uppercase text-gray-400 block text-[9px]">Cobrança imediata</span>
+                <span className="font-bold text-emerald-700 dark:text-emerald-400">{assistedSession.summary.immediateCharge || '—'}</span>
+              </div>
+              <div>
+                <span className="font-black uppercase text-gray-400 block text-[9px]">Renovação</span>
+                <span className="font-bold text-gray-800 dark:text-gray-100">
+                  {assistedSession.summary.renewalPrice || '—'} ({assistedSession.summary.billingFrequency || 'Mensal'})
+                </span>
+              </div>
+              <div>
+                <span className="font-black uppercase text-gray-400 block text-[9px]">Próxima cobrança</span>
+                <span className="font-bold text-gray-800 dark:text-gray-100">{assistedSession.summary.nextBillingDate || '—'}</span>
+              </div>
+            </div>
+          )}
+
+          {assistedSession.stage !== 'completed' && assistedSession.sessionId && (
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={handleInspectCheckout}
+                disabled={assistedLoading}
+                className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-indigo-200 dark:border-slate-700 text-[11px] font-black uppercase text-indigo-700 dark:text-indigo-300 flex items-center gap-1.5 disabled:opacity-60"
+              >
+                {assistedLoading ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
+                Já preenchi o cartão — Verificar resumo
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmCheckoutOnce}
+                disabled={assistedLoading}
+                className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black uppercase flex items-center gap-1.5 shadow disabled:opacity-60"
+              >
+                {assistedLoading ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />}
+                Autorizar e Concluir Pagamento (1x)
+              </button>
+            </div>
+          )}
+
+          {assistedSession.planText && (
+            <div className="bg-white dark:bg-slate-900 rounded-xl p-3 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-gray-800 dark:text-gray-100 whitespace-pre-line">
+              {assistedSession.planText}
+            </div>
+          )}
+        </div>
+      )}
+
       {showHistory && (
         <div className="pt-2 border-t border-purple-100 dark:border-slate-800 space-y-2">
           <p className="text-[10px] font-black uppercase tracking-widest text-purple-500">
@@ -393,27 +606,74 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
           {history.length === 0 ? (
             <p className="text-xs font-bold text-gray-400">Nenhuma conta criada ainda pelo gerador.</p>
           ) : (
-            <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+            <div className="max-h-64 overflow-y-auto space-y-1.5 pr-1">
               {history.slice(0, 20).map((item) => (
                 <div
                   key={item.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-100 dark:border-slate-800 bg-gray-50/70 dark:bg-slate-800/40 px-3 py-2"
+                  className="rounded-xl border border-gray-100 dark:border-slate-800 bg-gray-50/70 dark:bg-slate-800/40 px-3 py-2 space-y-2"
                 >
-                  <div className="min-w-0">
-                    <p className="text-xs font-black text-gray-800 dark:text-gray-100 break-all">{item.email}</p>
-                    <p className="text-[10px] font-bold text-gray-500">
-                      Senha: <span className="font-mono text-purple-600">{item.password}</span> •{' '}
-                      {new Date(item.createdAt).toLocaleString()}
-                    </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-black text-gray-800 dark:text-gray-100 break-all">{item.email}</p>
+                      <p className="text-[10px] font-bold text-gray-500">
+                        Senha: <span className="font-mono text-purple-600">{item.password}</span> •{' '}
+                        {new Date(item.createdAt).toLocaleString()}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(`${item.email}\n${item.password}`, `hist-${item.id}`)}
+                        className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-[10px] font-black uppercase text-gray-700 dark:text-gray-200 flex items-center gap-1"
+                      >
+                        {copiedKey === `hist-${item.id}` ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                        Copiar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenAssistedCheckout(item.email, item.password)}
+                        disabled={assistedLoading}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
+                      >
+                        <CreditCard size={12} />
+                        Checkout (PC)
+                      </button>
+                      <a
+                        href="https://www.kocowa.com/pt_br/signin"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-purple-200 dark:border-slate-700 text-[10px] font-black uppercase text-purple-700 dark:text-purple-300 flex items-center gap-1"
+                      >
+                        <ExternalLink size={12} />
+                        Celular
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => handleVerifyAccountPlan(item.email, item.password)}
+                        disabled={checkingPlanEmail === item.email}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
+                      >
+                        {checkingPlanEmail === item.email ? <Loader2 size={12} className="animate-spin" /> : <ShieldCheck size={12} />}
+                        Verificar Plano
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(`${item.email}\n${item.password}`, `hist-${item.id}`)}
-                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-[10px] font-black uppercase text-gray-700 dark:text-gray-200 flex items-center gap-1"
-                  >
-                    {copiedKey === `hist-${item.id}` ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
-                    Copiar
-                  </button>
+                  {planStatusByEmail[item.email] && (
+                    <div
+                      className={`text-[11px] font-bold rounded-lg px-2.5 py-1.5 border ${
+                        planStatusByEmail[item.email].activated
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-800'
+                      }`}
+                    >
+                      <p>{planStatusByEmail[item.email].message}</p>
+                      {planStatusByEmail[item.email].planText && (
+                        <p className="text-[10px] font-semibold whitespace-pre-line mt-0.5">
+                          {planStatusByEmail[item.email].planText}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

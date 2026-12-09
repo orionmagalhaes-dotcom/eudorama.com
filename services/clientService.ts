@@ -1908,3 +1908,83 @@ export const fetchKocowaSignupHistory = async (): Promise<KocowaSignupHistoryRec
   }
 };
 
+export interface KocowaAssistedCheckoutSummary {
+  planName: string;
+  immediateCharge: string;
+  renewalPrice: string;
+  billingFrequency: string;
+  nextBillingDate: string;
+  payButtonText: string;
+  hasAddCardButton: boolean;
+  hasAgreeCheckbox: boolean;
+  agreeChecked: boolean;
+  cardDetected: boolean;
+  rawSnippet: string;
+}
+
+export interface KocowaAssistedCheckoutResponse {
+  success: boolean;
+  sessionId?: string;
+  stage?: 'awaiting_user_card' | 'awaiting_pay_authorization' | 'completed' | 'blocked' | 'closed' | 'error';
+  url?: string;
+  addCardClicked?: boolean;
+  summary?: KocowaAssistedCheckoutSummary;
+  activated?: boolean;
+  planText?: string;
+  message: string;
+}
+
+const postKocowaCheckoutAction = async (
+  endpoint: string,
+  payload: Record<string, unknown>
+): Promise<KocowaAssistedCheckoutResponse> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}${endpoint}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.message) {
+    return { success: false, stage: 'error', message: `HTTP ${res.status}` };
+  }
+  return data;
+};
+
+export const openAssistedKocowaCheckoutRequest = (params: {
+  email: string;
+  password: string;
+}) => postKocowaCheckoutAction('/api/whatsapp/kocowa-signup/open-checkout', params);
+
+export const inspectAssistedKocowaCheckoutRequest = (sessionId: string) =>
+  postKocowaCheckoutAction('/api/whatsapp/kocowa-signup/checkout-inspect', { sessionId });
+
+export const confirmAssistedKocowaCheckoutRequest = (sessionId: string, authorized: boolean) =>
+  postKocowaCheckoutAction('/api/whatsapp/kocowa-signup/checkout-confirm', { sessionId, authorized });
+
+export const closeAssistedKocowaCheckoutRequest = (sessionId: string) =>
+  postKocowaCheckoutAction('/api/whatsapp/kocowa-signup/checkout-close', { sessionId });
+
+export const verifyKocowaAccountPlanRequest = async (params: {
+  email: string;
+  password: string;
+}): Promise<{ success: boolean; activated: boolean; planText: string; url?: string; message: string }> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/kocowa-signup/check-plan`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.message) {
+    return { success: false, activated: false, planText: '', message: `HTTP ${res.status}` };
+  }
+  return {
+    success: Boolean(data?.success),
+    activated: Boolean(data?.activated),
+    planText: String(data?.planText || ''),
+    url: data?.url,
+    message: String(data?.message || ''),
+  };
+};
+
