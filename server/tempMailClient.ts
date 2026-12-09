@@ -248,12 +248,14 @@ const extractVerificationFromContent = (html: string, text: string): {
 
   const prioritizedUrl =
     cleanedUrls.find((u) => /kocowa\.com\/process\/email-verify/i.test(u)) ||
-    cleanedUrls.find((u) => /kocowa|wavve/i.test(u) && /verify|confirm|activate|auth|token|valid/i.test(u)) ||
+    cleanedUrls.find((u) => /kocowa|wavve|iqiyi|iq\.com/i.test(u) && /verify|confirm|activate|auth|token|valid/i.test(u)) ||
     cleanedUrls.find((u) => /verify|confirm|activate|token/i.test(u)) ||
-    cleanedUrls.find((u) => /kocowa|wavve/i.test(u) && !/^https?:\/\/[^/]+\/?$/i.test(u));
+    cleanedUrls.find((u) => /kocowa|wavve|iqiyi|iq\.com/i.test(u) && !/^https?:\/\/[^/]+\/?$/i.test(u));
 
   const plain = `${text} ${html.replace(/<[^>]+>/g, ' ')}`.replace(/\s+/g, ' ').trim();
-  const codeMatch = plain.match(/(?:code|c[oó]digo|verif(?:ication|ica[cç][aã]o)?|confirm(?:ation|a[cç][aã]o)?|pin|otp)[^\d]{0,30}(\d{4,8})\b/i);
+  const codeMatch =
+    plain.match(/(?:verification\s*code|c[oó]digo\s*de\s*verifica[cç][aã]o|code\s*(?:is|:)|c[oó]digo\s*(?:é|:)|otp|pin|verif(?:y|icar))[^\d]{0,35}(\d{4,8})\b/i) ||
+    plain.match(/\b(\d{6})\b/);
 
   return {
     verificationUrl: prioritizedUrl,
@@ -262,12 +264,15 @@ const extractVerificationFromContent = (html: string, text: string): {
   };
 };
 
-export const waitForKocowaEmail = async (
+export const waitForVerificationEmail = async (
   inbox: TempMailInbox,
-  options: { timeoutMs?: number; pollIntervalMs?: number } = {}
+  options: { matchRegex?: RegExp; timeoutMs?: number; pollIntervalMs?: number } = {}
 ): Promise<VerificationEmailResult> => {
   const timeoutMs = options.timeoutMs ?? 35_000;
   const pollIntervalMs = options.pollIntervalMs ?? 3_000;
+  const matchRegex =
+    options.matchRegex ??
+    /kocowa|wavve|iqiyi|iq\.com|verify|confirm|welcome|bem-vindo|conta|account|c[oó]digo|code|registo|register/i;
   const deadline = Date.now() + timeoutMs;
   let lastCount = 0;
 
@@ -276,7 +281,7 @@ export const waitForKocowaEmail = async (
       const messages = await listTempMailMessages(inbox);
       lastCount = messages.length;
       const target =
-        messages.find((m) => /kocowa|wavve|verify|confirm|welcome|bem-vindo|conta|account/i.test(`${m.from} ${m.subject} ${m.intro || ''}`)) ||
+        messages.find((m) => matchRegex.test(`${m.from} ${m.subject} ${m.intro || ''}`)) ||
         messages[0];
 
       if (target && target.id) {
@@ -306,3 +311,12 @@ export const waitForKocowaEmail = async (
     rawMessageCount: lastCount,
   };
 };
+
+export const waitForKocowaEmail = async (
+  inbox: TempMailInbox,
+  options: { timeoutMs?: number; pollIntervalMs?: number } = {}
+): Promise<VerificationEmailResult> =>
+  waitForVerificationEmail(inbox, {
+    ...options,
+    matchRegex: /kocowa|wavve|verify|confirm|welcome|bem-vindo|conta|account/i,
+  });
