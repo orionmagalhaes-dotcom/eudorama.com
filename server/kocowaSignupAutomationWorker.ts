@@ -795,17 +795,38 @@ export interface AssistedCheckoutSummary {
   rawSnippet: string;
 }
 
+export interface AssistedCheckoutBillingProfile {
+  firstName?: string;
+  lastName?: string;
+  address1?: string;
+  city?: string;
+  state?: string;
+  cep?: string;
+}
+
 export interface AssistedCheckoutSessionResult {
   success: boolean;
   sessionId?: string;
   stage?: 'awaiting_user_card' | 'awaiting_pay_authorization' | 'completed' | 'blocked' | 'closed' | 'error';
   url?: string;
   addCardClicked?: boolean;
+  prefilledFields?: string[];
   summary?: AssistedCheckoutSummary;
   activated?: boolean;
   planText?: string;
   message: string;
 }
+
+const DEFAULT_NON_FINANCIAL_BILLING: Required<AssistedCheckoutBillingProfile> = {
+  firstName: 'ORION SAIMON',
+  lastName: 'MAGALHÃES COSTA',
+  address1: 'Rua Antunino Cunha',
+  city: 'Alcântaras',
+  state: 'Ceará',
+  cep: '62120-000',
+};
+
+const CHECKOUT_PERSISTENT_PROFILE_DIR = path.resolve(path.join('artifacts', 'kocowa-checkout-profile'));
 
 interface AssistedCheckoutSession {
   sessionId: string;
@@ -923,9 +944,10 @@ const extractSafeCheckoutSummary = async (page: any): Promise<AssistedCheckoutSu
       ? 'Mensal'
       : '';
 
+  const isInlineCardFormOpen = /detalhes do cart[aã]o/i.test(raw.cleanText) && /\bcancelar\b/i.test(raw.cleanText);
   const maskedCardDetected =
     /\*{4}\s*\d{4}|termina em\s*\d{4}|ending in\s*\d{4}|mastercard|visa|elo|amex/i.test(raw.cleanText) &&
-    !/adicionar.*cart[aã]o.*\n.*detalhes de pagamento/i.test(raw.cleanText.toLowerCase());
+    !isInlineCardFormOpen;
 
   return {
     planName,
@@ -937,9 +959,50 @@ const extractSafeCheckoutSummary = async (page: any): Promise<AssistedCheckoutSu
     hasAddCardButton: raw.addCardFound,
     hasAgreeCheckbox: raw.hasAgreeCheckbox,
     agreeChecked: raw.agreeChecked,
-    cardDetected: maskedCardDetected || (!raw.addCardFound && raw.payBtnFound),
+    cardDetected: !isInlineCardFormOpen && (maskedCardDetected || (!raw.addCardFound && raw.payBtnFound)),
     rawSnippet: raw.cleanText.slice(0, 1200),
   };
+};
+
+// Pre-fills ONLY non-financial personal & address fields (never touches card, expiry, CVV, or CPF).
+const prefillNonFinancialCheckoutFields = async (
+  page: any,
+  profile: Required<AssistedCheckoutBillingProfile>
+): Promise<string[]> => {
+  const filled: string[] = [];
+
+  const fillTextInput = async (key: string, selector: string, value: string) => {
+    const clean = String(value || '').trim();
+    if (!clean) return;
+    const loc = page.locator(selector).first();
+    if (await loc.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await loc.fill(clean).catch(() => {});
+      filled.push(key);
+    }
+  };
+
+  await fillTextInput('checkout_first_name', 'input[name="checkout_first_name"]', profile.firstName);
+  await fillTextInput('checkout_last_name', 'input[name="checkout_last_name"]', profile.lastName);
+  await fillTextInput('checkout_address1', 'input[name="checkout_address1"]', profile.address1);
+  await fillTextInput('checkout_city', 'input[name="checkout_city"]', profile.city);
+
+  const stateSelect = page.locator('select#state[name="state"], select[name="state"]').first();
+  if (profile.state.trim() && (await stateSelect.isVisible({ timeout: 1500 }).catch(() => false))) {
+    const picked = await stateSelect
+      .selectOption({ label: profile.state.trim() })
+      .then(() => true)
+      .catch(async () => {
+        return await stateSelect
+          .selectOption({ value: profile.state.trim() })
+          .then(() => true)
+          .catch(() => false);
+      });
+    if (picked) filled.push('state');
+  }
+
+  await fillTextInput('checkout_cep_code', 'input[name="checkout_cep_code"]', profile.cep);
+
+  return filled;
 };
 
 const extractSafeAccountPlanSummary = async (page: any): Promise<{ activated: boolean; planText: string }> => {
@@ -957,11 +1020,25 @@ const extractSafeAccountPlanSummary = async (page: any): Promise<{ activated: bo
 export const openAssistedKocowaCheckout = async (params: {
   email: string;
   password: string;
+  billingProfile?: AssistedCheckoutBillingProfile;
 }): Promise<AssistedCheckoutSessionResult> => {
   const email = String(params.email || '').trim();
   const password = String(params.password || '');
   if (!email || !password) {
     return { success: false, stage: 'error', message: 'E-mail e senha são obrigatórios.' };
+  }
+
+  const mergedProfile: Required<AssistedCheckoutBillingProfile> = {
+    firstName: String(params.billingProfile?.firstName || DEFAULT_NON_FINANCIAL_BILLING.firstName).trim(),
+    lastName: String(params.billingProfile?.lastName || DEFAULT_NON_FINANCIAL_BILLING.lastName).trim(),
+    address1: String(params.billingProfile?.address1 || DEFAULT_NON_FINANCIAL_BILLING.address1).trim(),
+    city: String(params.billingProfile?.city || DEFAULT_NON_FINANCIAL_BILLING.city).trim(),
+    state: String(params.billingProfile?.state || DEFAULT_NON_FINANCIAL_BILLING.state).trim(),
+    cep: String(params.billingProfile?.cep || DEFAULT_NON_FINANCIAL_BILLING.cep).trim(),
+  };
+
+  for (const oldId of Array.from(assistedCheckoutSessions.keys())) {
+    await closeSessionInternal(oldId);
   }
 
   let browser: any = null;
@@ -970,12 +1047,35 @@ export const openAssistedKocowaCheckout = async (params: {
   try {
     const { chromium } = await import('patchright');
     const executablePath = resolveChromiumExecutable(chromium);
-    browser = await chromium.launch({
-      headless: false,
-      ...(executablePath ? { executablePath } : {}),
-    });
-    context = await browser.newContext({ locale: 'pt-BR', viewport: { width: 1280, height: 900 } });
-    const page = await context.newPage();
+    ensureDir(CHECKOUT_PERSISTENT_PROFILE_DIR);
+
+    try {
+      context = await chromium.launchPersistentContext(CHECKOUT_PERSISTENT_PROFILE_DIR, {
+        headless: false,
+        locale: 'pt-BR',
+        viewport: { width: 1280, height: 900 },
+        ...(executablePath ? { executablePath } : {}),
+      });
+      browser = { close: () => context.close() };
+    } catch (persistErr: any) {
+      console.warn('[KocowaCheckout] Perfil persistente indisponivel, usando contexto efemero:', persistErr?.message || persistErr);
+      browser = await chromium.launch({
+        headless: false,
+        ...(executablePath ? { executablePath } : {}),
+      });
+      context = await browser.newContext({ locale: 'pt-BR', viewport: { width: 1280, height: 900 } });
+    }
+
+    await context.clearCookies().catch(() => {});
+    const page = context.pages?.()[0] || (await context.newPage());
+
+    await page.goto('https://www.kocowa.com/pt_br/', { waitUntil: 'domcontentloaded', timeout: 25_000 }).catch(() => {});
+    await page
+      .evaluate(() => {
+        try { localStorage.clear(); } catch {}
+        try { sessionStorage.clear(); } catch {}
+      })
+      .catch(() => {});
 
     await signInAndSelectProfileOnPage(page, email, password);
 
@@ -1023,6 +1123,12 @@ export const openAssistedKocowaCheckout = async (params: {
       await page.waitForTimeout(3000);
     }
 
+    let prefilledFields: string[] = [];
+    if (addCardClicked) {
+      prefilledFields = await prefillNonFinancialCheckoutFields(page, mergedProfile);
+      await page.locator('input[name="checkout_tax_identifier"]').first().scrollIntoViewIfNeeded().catch(() => {});
+    }
+
     const summary = await extractSafeCheckoutSummary(page);
     const sessionId = `kocowa_chk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const session: AssistedCheckoutSession = {
@@ -1043,10 +1149,11 @@ export const openAssistedKocowaCheckout = async (params: {
       stage: 'awaiting_user_card',
       url: page.url(),
       addCardClicked,
+      prefilledFields,
       summary,
       message: addCardClicked
-        ? 'Formulário de cartão aberto no navegador. Preencha cartão e CPF diretamente na página oficial.'
-        : 'Checkout aberto no navegador. Clique em Adicionar Novo Cartão (se necessário) e preencha diretamente.',
+        ? 'Formulário aberto com nome e endereço preenchidos. Preencha diretamente o cartão e o CPF na página oficial (autofill do navegador disponível).'
+        : 'Checkout aberto no navegador. Clique em Adicionar Novo Cartão e preencha diretamente.',
     };
   } catch (err: any) {
     await context?.close?.().catch(() => {});

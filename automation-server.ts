@@ -698,7 +698,18 @@ const server = createServer(async (req, res) => {
       const data = await readJsonBody(req);
       const email = String(data.email || '').trim();
       const password = String(data.password || '');
-      const result = await openAssistedKocowaCheckout({ email, password });
+      const bp = data.billingProfile && typeof data.billingProfile === 'object' ? data.billingProfile : undefined;
+      const billingProfile = bp
+        ? {
+            firstName: bp.firstName ? String(bp.firstName) : undefined,
+            lastName: bp.lastName ? String(bp.lastName) : undefined,
+            address1: bp.address1 ? String(bp.address1) : undefined,
+            city: bp.city ? String(bp.city) : undefined,
+            state: bp.state ? String(bp.state) : undefined,
+            cep: bp.cep ? String(bp.cep) : undefined,
+          }
+        : undefined;
+      const result = await openAssistedKocowaCheckout({ email, password, billingProfile });
       sendJson(res, result.success ? 200 : 400, result);
     } catch (e: any) {
       sendJson(res, 500, { success: false, message: e?.message || 'Erro ao abrir checkout Kocowa+' });
