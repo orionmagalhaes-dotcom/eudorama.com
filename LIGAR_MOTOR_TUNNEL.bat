@@ -2,6 +2,15 @@
 title MOTOR VIKI PATCHRIGHT + CLOUDFLARE TUNNEL
 setlocal
 
+rem Auto-eleva para Administrador se necessario, garantindo encerrar processos ocultos anteriores na porta 3000
+net session >nul 2>&1
+if %errorLevel% neq 0 (
+    echo Solicitando permissao de Administrador para reiniciar o motor com o codigo atualizado...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -WorkingDirectory '%~dp0' -Verb RunAs"
+    exit /b
+)
+
+cd /d "%~dp0"
 set "PORT=3000"
 set "TOKEN_FILE=%~dp0artifacts\last-motor-token.txt"
 set "VIKI_MOTOR_TOKEN="

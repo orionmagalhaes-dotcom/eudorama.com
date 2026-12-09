@@ -52,8 +52,67 @@ import {
 
 const supabase = getServerSupabase();
 const LEARNINGS_FILE = path.resolve(process.cwd(), 'artifacts/admin-ai-learnings.json');
+const UNDO_STACK_FILE = path.resolve(process.cwd(), 'artifacts/admin-ai-undo.json');
 const SUPABASE_LEARNINGS_KEY = 'admin_ai_learnings_v1';
 let learningsSupabaseSynced = false;
+
+type ClientUndoSnapshot = {
+  id: string;
+  createdAt: string;
+  actionLabel: string;
+  clientId: string;
+  clientName: string;
+  phoneNumber: string;
+  previousRow: {
+    client_name: string | null;
+    phone_number: string | null;
+    subscriptions: any;
+    duration_months: number | null;
+    deleted: boolean;
+    manual_credentials: any;
+    game_progress: any;
+  };
+};
+
+function loadUndoSnapshots(): ClientUndoSnapshot[] {
+  try {
+    if (!fs.existsSync(UNDO_STACK_FILE)) return [];
+    const raw = JSON.parse(fs.readFileSync(UNDO_STACK_FILE, 'utf-8'));
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+function recordClientUndoSnapshot(client: any, actionLabel: string) {
+  if (!client?.id) return;
+  try {
+    const dir = path.dirname(UNDO_STACK_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const stack = loadUndoSnapshots();
+    stack.push({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      createdAt: new Date().toISOString(),
+      actionLabel,
+      clientId: String(client.id),
+      clientName: String(client.client_name || 'Sem nome'),
+      phoneNumber: String(client.phone_number || ''),
+      previousRow: {
+        client_name: client.client_name ?? null,
+        phone_number: client.phone_number ?? null,
+        subscriptions: Array.isArray(client.subscriptions) ? [...client.subscriptions] : client.subscriptions,
+        duration_months: client.duration_months ?? 1,
+        deleted: Boolean(client.deleted),
+        manual_credentials: client.manual_credentials ? JSON.parse(JSON.stringify(client.manual_credentials)) : {},
+        game_progress: client.game_progress ? JSON.parse(JSON.stringify(client.game_progress)) : {}
+      }
+    });
+    const trimmed = stack.slice(-25);
+    fs.writeFileSync(UNDO_STACK_FILE, JSON.stringify(trimmed, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('[Admin Self IA] Falha ao salvar snapshot de undo:', err);
+  }
+}
 
 type AdminLearningEntry = {
   id: string;
@@ -842,26 +901,128 @@ async function resolveSingleClientOrAsk(
 }
 
 function parseAdminTargetDate(rawDate: string | null | undefined, rawText: string): Date | null {
-  const src = String(rawDate || rawText || '').trim();
-  const isoMatch = src.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
-  if (isoMatch) {
-    const d = new Date(`${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}T12:00:00-03:00`);
-    if (!Number.isNaN(d.getTime())) return d;
-  }
-  const brMatch = src.match(/\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](20\d{2}|\d{2}))?\b/);
-  if (brMatch) {
-    const day = parseInt(brMatch[1], 10);
-    const month = parseInt(brMatch[2], 10);
-    let year = new Date().getFullYear();
-    if (brMatch[3]) {
-      year = brMatch[3].length === 2 ? 2000 + parseInt(brMatch[3], 10) : parseInt(brMatch[3], 10);
-    }
-    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-      const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
+  const candidates = [String(rawDate || '').trim(), String(rawText || '').trim()].filter(Boolean);
+  for (const src of candidates) {
+    const isoMatch = src.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
+    if (isoMatch) {
+      const d = new Date(`${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}T12:00:00-03:00`);
       if (!Number.isNaN(d.getTime())) return d;
+    }
+    // Prioriza barra DD/MM(/YYYY) para nunca confundir com hífen de telefone
+    const slashMatch = src.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(20\d{2}|\d{2}))?\b/);
+    if (slashMatch) {
+      const day = parseInt(slashMatch[1], 10);
+      const month = parseInt(slashMatch[2], 10);
+      let year = new Date().getFullYear();
+      if (slashMatch[3]) {
+        year = slashMatch[3].length === 2 ? 2000 + parseInt(slashMatch[3], 10) : parseInt(slashMatch[3], 10);
+      }
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
+        if (!Number.isNaN(d.getTime())) return d;
+      }
+    }
+    // Aceita hífen DD-MM-YYYY apenas quando houver ano explícito de 4 dígitos
+    const dashWithYear = src.match(/\b(\d{1,2})-(\d{1,2})-(20\d{2})\b/);
+    if (dashWithYear) {
+      const day = parseInt(dashWithYear[1], 10);
+      const month = parseInt(dashWithYear[2], 10);
+      const year = parseInt(dashWithYear[3], 10);
+      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
+        if (!Number.isNaN(d.getTime())) return d;
+      }
+    }
+    // Suporta "pro dia 20" / "para o dia 15" (usa o mês atual de Brasília)
+    const dayOnlyMatch = src.match(/\b(?:pro|para\s+o|no)\s+dia\s+(\d{1,2})\b(?!\s*[\/\-]\s*\d)/i);
+    if (dayOnlyMatch) {
+      const day = parseInt(dayOnlyMatch[1], 10);
+      const nowSp = new Date(Date.now() - 3 * 3600_000);
+      const year = nowSp.getUTCFullYear();
+      const month = nowSp.getUTCMonth() + 1;
+      if (day >= 1 && day <= 31) {
+        const d = new Date(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T12:00:00-03:00`);
+        if (!Number.isNaN(d.getTime())) return d;
+      }
     }
   }
   return null;
+}
+
+async function executeUndoLastMutation(
+  event: IncomingWhatsAppMessageEvent,
+  params: {
+    clientName: string | null;
+    phoneNumber: string | null;
+    phoneSuffix: string | null;
+    onlyMonthly: boolean;
+  }
+) {
+  const stack = loadUndoSnapshots();
+  if (stack.length === 0) {
+    await replySelf(event, '⚠️ Não encontrei nenhuma alteração recente feita por mim para reverter.');
+    return;
+  }
+
+  const wantedPhone = String(params.phoneNumber || params.phoneSuffix || '').replace(/\D/g, '');
+  const wantedName = String(params.clientName || '').trim().toLowerCase();
+
+  let targetIdx = -1;
+  for (let i = stack.length - 1; i >= 0; i--) {
+    const item = stack[i];
+    const itemDigits = item.phoneNumber.replace(/\D/g, '');
+    if (wantedPhone && itemDigits.endsWith(wantedPhone.slice(-8))) {
+      targetIdx = i;
+      break;
+    }
+    if (wantedName && item.clientName.toLowerCase().includes(wantedName)) {
+      targetIdx = i;
+      break;
+    }
+  }
+  if (targetIdx < 0) targetIdx = stack.length - 1;
+
+  const snap = stack[targetIdx];
+  const prevSubs = normalizeSubscriptions(snap.previousRow.subscriptions || [], snap.previousRow.duration_months || 1);
+  if (params.onlyMonthly && prevSubs.length > 0 && filterMonthlySubs(prevSubs, snap.previousRow.duration_months || 1).length === 0) {
+    await replySelf(event, 'Oi, Iohanna! 😊 Eu não tenho permissão para alterar contas não mensais/anuais.');
+    return;
+  }
+
+  const { error } = await supabase
+    .from('clients')
+    .update({
+      client_name: snap.previousRow.client_name,
+      phone_number: snap.previousRow.phone_number,
+      subscriptions: snap.previousRow.subscriptions,
+      duration_months: snap.previousRow.duration_months,
+      deleted: snap.previousRow.deleted,
+      manual_credentials: snap.previousRow.manual_credentials,
+      game_progress: snap.previousRow.game_progress
+    })
+    .eq('id', snap.clientId);
+
+  if (error) {
+    await replySelf(event, `❌ Erro ao reverter no Supabase: ${error.message}`);
+    return;
+  }
+
+  stack.splice(targetIdx, 1);
+  try {
+    fs.writeFileSync(UNDO_STACK_FILE, JSON.stringify(stack, null, 2), 'utf-8');
+  } catch { }
+
+  const restoredLines = prevSubs.map((s) => {
+    const p = s.split('|');
+    const dur = Math.max(1, parseInt(p[3] || '1') || 1);
+    const exp = calculateExpiry(p[1], dur);
+    return `• *${p[0]}*: vence em *${exp.toLocaleDateString('pt-BR')}*`;
+  });
+
+  await replySelf(
+    event,
+    `↩️ *Alteração revertida no banco de dados!*\nCliente: *${snap.clientName}* (${snap.phoneNumber})\nAção desfeita: _${snap.actionLabel}_\n\nEstado restaurado (${snap.previousRow.deleted ? 'Lixeira' : 'Ativa'}):\n${restoredLines.join('\n') || '• Sem assinaturas ativas'}`
+  );
 }
 
 async function executeUpdateSubscriptionDate(
@@ -911,7 +1072,8 @@ async function executeUpdateSubscriptionDate(
     const resultingExpiry = calculateExpiry(newStartIso, duration);
     const days = getDaysRemaining(resultingExpiry);
 
-    subs[i] = `${parts[0]}|${newStartIso}|${parts[2] || '0'}|${duration}|${parts[4] || ''}|${parts[5] || newStartIso}`;
+    // Atualiza parts[5] (paidAt) junto com newStartIso para que ajustes retroativos de data não contem como venda nova hoje
+    subs[i] = `${parts[0]}|${newStartIso}|${parts[2] || '0'}|${duration}|${parts[4] || ''}|${newStartIso}`;
     changed = true;
 
     updatedLines.push(
@@ -926,6 +1088,8 @@ async function executeUpdateSubscriptionDate(
     );
     return;
   }
+
+  recordClientUndoSnapshot(client, `Alteração de data (${targetDate.toLocaleDateString('pt-BR')})`);
 
   const progress = { ...(client.game_progress || {}) };
   const hasAnyActive = subs.some((s) => {
@@ -1048,6 +1212,8 @@ async function executeAdjustSubscriptionDays(
     );
     return;
   }
+
+  recordClientUndoSnapshot(client, `Ajuste de ${delta > 0 ? `+${delta}` : delta} dia(s)`);
 
   const progress = { ...(client.game_progress || {}) };
   const hasAnyActive = subs.some((s) => {
@@ -1305,6 +1471,7 @@ async function executeUpdateClientProfile(
     return;
   }
 
+  recordClientUndoSnapshot(client, 'Edição de cadastro/perfil');
   const { error } = await supabase.from('clients').update(updatePayload).eq('id', client.id);
   if (error) {
     await replySelf(event, `❌ Erro ao atualizar cadastro no Supabase: ${error.message}`);
@@ -1739,7 +1906,8 @@ async function executeAddOrRenewApps(
       const daysSince = -getDaysRemaining(curExpiry);
       const nextStart = daysSince > 15 ? now : curExpiry;
       const nextIso = nextStart.toISOString();
-      subs[existingIdx] = `${parts[0]}|${nextIso}|0|${months}||${nextIso}`;
+      const paidNowIso = now.toISOString();
+      subs[existingIdx] = `${parts[0]}|${nextIso}|0|${months}||${paidNowIso}`;
       newExpiry = calculateExpiry(nextIso, months);
       actionVerb = 'Renovado';
     } else if (existingIdx >= 0 && mode === 'add') {
@@ -1790,6 +1958,8 @@ async function executeAddOrRenewApps(
       : '\n   ⚠️ Nenhuma credencial visível cadastrada para este app.';
     summaryLines.push(`✅ *${serviceName}* (${actionVerb}) — vence em *${newExpiry.toLocaleDateString('pt-BR')}*${credTxt}`);
   }
+
+  recordClientUndoSnapshot(client, `${mode === 'renew' ? 'Renovação' : 'Adição'} de app (${apps.join(', ')})`);
 
   const { error } = await supabase
     .from('clients')
@@ -1849,6 +2019,8 @@ async function executeMoveToTrash(event: IncomingWhatsAppMessageEvent, client: a
     _deleted_at: new Date().toISOString()
   };
 
+  recordClientUndoSnapshot(client, 'Mover cliente para a lixeira');
+
   const { error } = await supabase
     .from('clients')
     .update({
@@ -1877,6 +2049,8 @@ async function executeRemoveApps(event: IncomingWhatsAppMessageEvent, client: an
     await replySelf(event, `A cliente *${client.client_name || client.phone_number}* não tinha nenhum desses apps cadastrados.`);
     return;
   }
+
+  recordClientUndoSnapshot(client, `Remoção de app (${apps.join(', ')})`);
 
   const { error } = await supabase
     .from('clients')
@@ -2245,8 +2419,11 @@ async function executeCalculateCommission(
   }
 
   if (appKeys.length === 0) {
+    if (!params.clientName && !params.phoneSuffix) {
+      return false;
+    }
     await replySelf(event, 'Quais aplicativos ela renovou para eu calcular a divisão de ganhos?');
-    return;
+    return true;
   }
 
   let totalGross = 0;
@@ -2273,8 +2450,216 @@ async function executeCalculateCommission(
   const header = clientLabel ? `Divisão para *${clientLabel}*:` : 'Cálculo da divisão de ganhos:';
   await replySelf(
     event,
-    `${header}\nRegra: ${params.isPromotional ? 'Promocional (70% Orion / 30% Iohanna)' : 'Padrão por app'}\n\n${lines.join('\n')}\n\n💰 *Total bruto:* ${fmtBrl(totalGross)}\n👤 *Orion:* *${fmtBrl(totalOrion)}*\n👤 *Iohanna:* *${fmtBrl(totalIohanna)}*`
+    `${header}\n\n${lines.join('\n')}\n\n💰 *Bruto Total:* ${fmtBrl(totalGross)}\n• *Orion:* *${fmtBrl(totalOrion)}*\n• *Iohanna:* *${fmtBrl(totalIohanna)}*`
   );
+  return true;
+}
+
+type VerifiedSaleItem = {
+  clientId: string;
+  clientName: string;
+  phoneNumber: string;
+  canonicalApp: string;
+  serviceName: string;
+  duration: number;
+  isNewClient: boolean;
+  gross: number;
+  orionGross: number;
+  iohannaGross: number;
+  dateKey: string;
+};
+
+function computeVerifiedSalesForRange(params: {
+  startDateKey: string;
+  endDateKey: string;
+  allClients: any[];
+  logs: any[];
+  totalAccountCosts: number;
+  orionMonthlyCosts: number;
+  iohannaMonthlyCosts: number;
+  onlyMonthly: boolean;
+}) {
+  const { startDateKey, endDateKey, allClients, logs, totalAccountCosts, orionMonthlyCosts, iohannaMonthlyCosts, onlyMonthly } = params;
+  const todayKey = getBrasiliaDateKey();
+  const isEndingToday = endDateKey >= todayKey;
+
+  const activeClients = allClients.filter((c: any) => !c.deleted);
+  const itemsByKey = new Map<string, VerifiedSaleItem>();
+
+  const isClientCreatedInRange = (c: any): boolean => {
+    const raw = c.created_at || c.purchase_date;
+    if (!raw || Number.isNaN(new Date(raw).getTime())) return false;
+    const k = getBrasiliaDateKey(new Date(raw));
+    return k >= startDateKey && k <= endDateKey;
+  };
+
+  // 1) Assinaturas ativas em clients (startDate ou paidAt dentro do intervalo)
+  for (const c of activeClients) {
+    const rawSubs = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
+    const subs = onlyMonthly ? filterMonthlySubs(rawSubs, c.duration_months || 1) : rawSubs;
+    if (onlyMonthly && rawSubs.length > 0 && subs.length === 0) continue;
+
+    for (const s of subs) {
+      const p = s.split('|');
+      const canonical = getCanonicalServiceKey(p[0]);
+      const sName = CANONICAL_TO_NAME[canonical] || p[0];
+      const dur = Math.max(1, parseInt(p[3] || String(c.duration_months || 1)) || 1);
+      if (dur !== 1) continue; // Vendas/renovações mensais recorrentes (consistente entre Orion, Iohanna e Painel)
+
+      const startKey = p[1] && !Number.isNaN(new Date(p[1]).getTime()) ? getBrasiliaDateKey(new Date(p[1])) : '';
+      const paidKey = p[5] && !Number.isNaN(new Date(p[5]).getTime()) ? getBrasiliaDateKey(new Date(p[5])) : '';
+      const inRangeStart = Boolean(startKey && startKey >= startDateKey && startKey <= endDateKey);
+      const inRangePaid = Boolean(paidKey && paidKey >= startDateKey && paidKey <= endDateKey);
+      if (!inRangeStart && !inRangePaid) continue;
+
+      const exp = calculateExpiry(p[1], dur);
+      const daysLeft = getDaysRemaining(exp);
+      // Ignora edições manuais retroativas (ex: vencimento ajustado para daqui a 2 dias)
+      if (isEndingToday && daysLeft < 15 && startKey !== endDateKey) continue;
+
+      const price = getServicePrice(sName, 1);
+      const promo3m = Boolean(c.game_progress?._promo_3m_plan);
+      const split = promo3m ? { orion: 0.7, iohanna: 0.3 } : getRevenueSplit(sName);
+      const oGross = Number((price * split.orion).toFixed(2));
+      const iGross = Number((price - oGross).toFixed(2));
+
+      itemsByKey.set(`${c.id}::${canonical}`, {
+        clientId: String(c.id),
+        clientName: c.client_name || 'Sem nome',
+        phoneNumber: c.phone_number || '',
+        canonicalApp: canonical,
+        serviceName: sName,
+        duration: 1,
+        isNewClient: isClientCreatedInRange(c),
+        gross: price,
+        orionGross: oGross,
+        iohannaGross: iGross,
+        dateKey: inRangePaid ? paidKey : startKey
+      });
+    }
+  }
+
+  // 2) Complementa com renovações antecipadas do history_logs (onde startDate ficou na data futura do ciclo),
+  // validando contra o cadastro ativo para eliminar duplicatas e cancelamentos do mesmo dia!
+  const findActiveClientFromLog = (det: string): any | null => {
+    const phoneMatch = det.match(/\(([^)]*\d{4}[^)]*)\)/);
+    if (phoneMatch) {
+      const digits = phoneMatch[1].replace(/\D/g, '').slice(-8);
+      if (digits.length >= 8) {
+        const byPhone = activeClients.find((c: any) => String(c.phone_number || '').replace(/\D/g, '').endsWith(digits));
+        if (byPhone) return byPhone;
+      }
+    }
+    const nameMatch = det.match(/^Cliente\s+(.+?)\s+(?:renovou|adquiriu|cancelou)/i) || det.match(/^([^(]+?)\s*\(/);
+    if (nameMatch) {
+      const nm = nameMatch[1].trim().toLowerCase();
+      const same = activeClients.filter((c: any) => String(c.client_name || '').trim().toLowerCase() === nm);
+      if (same.length === 1) return same[0];
+    }
+    return null;
+  };
+
+  for (const log of logs) {
+    if (!log?.created_at) continue;
+    const logKey = getBrasiliaDateKey(new Date(log.created_at));
+    if (logKey < startDateKey || logKey > endDateKey) continue;
+    const act = String(log.action || '');
+    if (!/Assinatura (Adicionada|Renovada)/i.test(act)) continue;
+    const det = String(log.details || '');
+    const c = findActiveClientFromLog(det);
+    if (!c) continue;
+
+    const rawSubs = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
+    const subs = onlyMonthly ? filterMonthlySubs(rawSubs, c.duration_months || 1) : rawSubs;
+    const appsInLog = ['viki', 'iqiyi', 'kocowa', 'wetv', 'dramabox', 'youku'].filter((a) => det.toLowerCase().includes(a));
+
+    for (const canonical of appsInLog) {
+      const activeSub = subs.find((s) => getCanonicalServiceKey(s.split('|')[0]) === canonical);
+      if (!activeSub) continue; // Foi removido/cancelado logo depois
+      const p = activeSub.split('|');
+      const dur = Math.max(1, parseInt(p[3] || '1') || 1);
+      if (dur !== 1) continue;
+      const exp = calculateExpiry(p[1], dur);
+      const daysLeft = getDaysRemaining(exp);
+      if (isEndingToday && daysLeft < 15) continue; // Foi apenas ajuste retroativo de data, não renovação real
+
+      const mapKey = `${c.id}::${canonical}`;
+      if (itemsByKey.has(mapKey)) continue;
+
+      const sName = CANONICAL_TO_NAME[canonical] || canonical;
+      const price = getServicePrice(sName, 1);
+      const promo3m = Boolean(c.game_progress?._promo_3m_plan);
+      const split = promo3m ? { orion: 0.7, iohanna: 0.3 } : getRevenueSplit(sName);
+      const oGross = Number((price * split.orion).toFixed(2));
+      const iGross = Number((price - oGross).toFixed(2));
+
+      itemsByKey.set(mapKey, {
+        clientId: String(c.id),
+        clientName: c.client_name || 'Sem nome',
+        phoneNumber: c.phone_number || '',
+        canonicalApp: canonical,
+        serviceName: sName,
+        duration: 1,
+        isNewClient: isClientCreatedInRange(c) || /Adicionada/i.test(act),
+        gross: price,
+        orionGross: oGross,
+        iohannaGross: iGross,
+        dateKey: logKey
+      });
+    }
+  }
+
+  const items = Array.from(itemsByKey.values());
+  const uniqueClientIds = new Set(items.map((i) => i.clientId));
+  const startMs = new Date(`${startDateKey}T00:00:00-03:00`).getTime();
+  const endMs = new Date(`${endDateKey}T00:00:00-03:00`).getTime();
+  const numDays = Math.max(1, Math.round((endMs - startMs) / 86400_000) + 1);
+
+  const totalGross = Number(items.reduce((acc, i) => acc + i.gross, 0).toFixed(2));
+  const orionGross = Number(items.reduce((acc, i) => acc + i.orionGross, 0).toFixed(2));
+  const iohannaGross = Number(items.reduce((acc, i) => acc + i.iohannaGross, 0).toFixed(2));
+
+  // Custo proporcional fixo das contas ativas no período (custo_mensal / 30 * numDays)
+  const periodCost = Number(((totalAccountCosts / 30) * numDays).toFixed(2));
+  const orionCost = Number(((orionMonthlyCosts / 30) * numDays).toFixed(2));
+  const iohannaCost = Number(((iohannaMonthlyCosts / 30) * numDays).toFixed(2));
+
+  const totalNet = Number((totalGross - periodCost).toFixed(2));
+  const orionNet = Number((orionGross - orionCost).toFixed(2));
+  const iohannaNet = Number((iohannaGross - iohannaCost).toFixed(2));
+
+  const appCounts: Record<string, number> = {};
+  for (const it of items) {
+    appCounts[it.serviceName] = (appCounts[it.serviceName] || 0) + 1;
+  }
+
+  // Novos clientes cadastrados no período
+  const newClientsInRange = activeClients.filter((c: any) => {
+    if (onlyMonthly) {
+      const raw = normalizeSubscriptions(c.subscriptions || [], c.duration_months || 1);
+      if (raw.length > 0 && filterMonthlySubs(raw, c.duration_months || 1).length === 0) return false;
+    }
+    return isClientCreatedInRange(c);
+  });
+
+  return {
+    numDays,
+    salesCount: items.length,
+    uniqueClientsCount: uniqueClientIds.size,
+    newClientsCount: newClientsInRange.length,
+    newClientsList: newClientsInRange,
+    appCounts,
+    items,
+    totalGross,
+    orionGross,
+    iohannaGross,
+    periodCost,
+    orionCost,
+    iohannaCost,
+    totalNet,
+    orionNet,
+    iohannaNet
+  };
 }
 
 async function buildLiveFinanceSnapshot(onlyMonthly = false) {
@@ -2376,50 +2761,44 @@ async function buildLiveFinanceSnapshot(onlyMonthly = false) {
       const duration = Math.max(1, parseInt(p[3] || String(client.duration_months || 1)) || 1);
 
       const startMs = new Date(startDate).getTime();
-      const fullPrice = getServicePrice(sName, duration);
-      const monthlyPrice = Number((fullPrice / duration).toFixed(2));
+      const price = getServicePrice(sName, 1);
       const expiry = calculateExpiry(startDate, duration);
       const daysLeft = getDaysRemaining(expiry);
       const promoActive = isPromo3mSub(client.game_progress, sName, duration, expiry);
       const split = promoActive ? { orion: 0.7, iohanna: 0.3 } : getRevenueSplit(sName);
 
-      if (!Number.isNaN(startMs)) {
-        if (startMs < earliestStartMs) earliestStartMs = startMs;
-        if (getBrasiliaDateKey(new Date(startMs)) === todayKey) {
-          soldTodayCount++;
-          soldTodayGross += fullPrice;
-          soldTodayOrion += Number((fullPrice * split.orion).toFixed(2));
-          soldTodayIohanna += Number((fullPrice * split.iohanna).toFixed(2));
+      if (!Number.isNaN(startMs) && startMs < earliestStartMs) {
+        earliestStartMs = startMs;
+      }
+
+      // Faturamento Mensal Recorrente 100% igual ao Painel Admin (apenas assinaturas mensais duration === 1)
+      if (duration === 1) {
+        if (!byApp[sName]) byApp[sName] = { count: 0, revenue: 0 };
+        if (daysLeft >= 0) {
+          grossRevenue += price;
+          activeSubCount++;
+          byApp[sName].count++;
+          byApp[sName].revenue += price;
+          orionRevenue += price * split.orion;
+          iohannaRevenue += price * split.iohanna;
+        } else {
+          pendingRevenue += price;
         }
-      }
 
-      if (!byApp[sName]) byApp[sName] = { count: 0, revenue: 0 };
-
-      if (daysLeft >= 0) {
-        grossRevenue += monthlyPrice;
-        activeSubCount++;
-        byApp[sName].count++;
-        byApp[sName].revenue += monthlyPrice;
-        orionRevenue += monthlyPrice * split.orion;
-        iohannaRevenue += monthlyPrice * split.iohanna;
-      } else {
-        pendingRevenue += fullPrice;
-      }
-
-      if (daysLeft >= -5 && daysLeft <= 30) {
-        const renewalPrice = getServicePrice(sName, duration);
-        const oVal = Number((renewalPrice * split.orion).toFixed(2));
-        const iVal = Number((renewalPrice - oVal).toFixed(2));
-        upcomingItems.push({
-          daysLeft,
-          expiryStr: expiry.toLocaleDateString('pt-BR'),
-          clientName: client.client_name || 'Sem nome',
-          phoneNumber: client.phone_number || '',
-          serviceName: sName,
-          gross: renewalPrice,
-          orion: oVal,
-          iohanna: iVal
-        });
+        if (daysLeft >= -5 && daysLeft <= 30) {
+          const oVal = Number((price * split.orion).toFixed(2));
+          const iVal = Number((price - oVal).toFixed(2));
+          upcomingItems.push({
+            daysLeft,
+            expiryStr: expiry.toLocaleDateString('pt-BR'),
+            clientName: client.client_name || 'Sem nome',
+            phoneNumber: client.phone_number || '',
+            serviceName: sName,
+            gross: price,
+            orion: oVal,
+            iohanna: iVal
+          });
+        }
       }
     }
 
@@ -2469,18 +2848,25 @@ async function buildLiveFinanceSnapshot(onlyMonthly = false) {
     }
   }
 
-  // Complementa vendas/exclusões registradas no history_logs hoje
-  let logsSalesToday = 0;
-  for (const log of logs) {
-    const logDate = new Date(log.created_at);
-    if (getBrasiliaDateKey(logDate) === todayKey) {
-      if (log.action === 'Assinatura Adicionada' || log.action === 'Assinatura Renovada') logsSalesToday++;
-    }
-  }
+  const todaySales = computeVerifiedSalesForRange({
+    startDateKey: todayKey,
+    endDateKey: todayKey,
+    allClients,
+    logs,
+    totalAccountCosts,
+    orionMonthlyCosts: orionCosts,
+    iohannaMonthlyCosts: iohannaCosts,
+    onlyMonthly
+  });
 
-  const netProfitNoAds = grossRevenue - totalAccountCosts;
-  const orionProfitNoAds = orionRevenue - orionCosts;
-  const iohannaProfitNoAds = iohannaRevenue - iohannaCosts;
+  soldTodayCount = todaySales.salesCount;
+  soldTodayGross = todaySales.totalGross;
+  soldTodayOrion = todaySales.orionGross;
+  soldTodayIohanna = todaySales.iohannaGross;
+
+  const netProfitNoAds = Number((grossRevenue - totalAccountCosts).toFixed(2));
+  const orionProfitNoAds = Number((orionRevenue - orionCosts).toFixed(2));
+  const iohannaProfitNoAds = Number((iohannaRevenue - iohannaCosts).toFixed(2));
   const avgTicket = activeSubCount > 0 ? grossRevenue / activeSubCount : 19.9;
   const netGrowth30d = newClients30d - autoTrashed30dCount;
   const monthlyGrowthRevenue = netGrowth30d * avgTicket;
@@ -2489,18 +2875,19 @@ async function buildLiveFinanceSnapshot(onlyMonthly = false) {
     activeClientsCount: allClients.filter((c) => !c.deleted).length,
     trashedClientsCount: allClients.filter((c) => c.deleted).length,
     activeSubCount,
-    grossRevenue,
-    pendingRevenue,
-    totalAccountCosts,
+    grossRevenue: Number(grossRevenue.toFixed(2)),
+    pendingRevenue: Number(pendingRevenue.toFixed(2)),
+    totalAccountCosts: Number(totalAccountCosts.toFixed(2)),
     netProfitNoAds,
-    orionRevenue,
-    orionCosts,
+    orionRevenue: Number(orionRevenue.toFixed(2)),
+    orionCosts: Number(orionCosts.toFixed(2)),
     orionProfitNoAds,
-    iohannaRevenue,
-    iohannaCosts,
+    iohannaRevenue: Number(iohannaRevenue.toFixed(2)),
+    iohannaCosts: Number(iohannaCosts.toFixed(2)),
     iohannaProfitNoAds,
     byApp,
-    soldTodayCount: Math.max(soldTodayCount, logsSalesToday),
+    todaySales,
+    soldTodayCount,
     soldTodayGross,
     soldTodayOrion,
     soldTodayIohanna,
@@ -2643,6 +3030,147 @@ async function getPaymentsSummaryForDate(targetDateKey: string, allClients: any[
     payersPreview: payersList.slice(0, 25).map((p) => `${p.name} (${p.phone}): ${Array.from(p.apps).join(', ')}`),
     matchingLogs: matchingLogs.slice(0, 20)
   };
+}
+
+function parseRequestedDateRange(question: string): { startDateKey: string; endDateKey: string; label: string } | null {
+  const q = question.toLowerCase();
+  const todayKey = getBrasiliaDateKey();
+  const todaySp = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  const currentYear = todaySp.getUTCFullYear();
+  const currentMonth = String(todaySp.getUTCMonth() + 1).padStart(2, '0');
+
+  // "do dia 3 pra cá", "desde o dia 03", "a partir do dia 5"
+  const sinceDayMatch = q.match(/\b(?:do\s+dia|desde\s+(?:o\s+)?dia|a\s+partir\s+do\s+dia)\s+(\d{1,2})(?:\/(\d{1,2})(?:\/(\d{2,4}))?)?/i);
+  if (sinceDayMatch) {
+    const dd = sinceDayMatch[1].padStart(2, '0');
+    const mm = sinceDayMatch[2] ? sinceDayMatch[2].padStart(2, '0') : currentMonth;
+    const yyyy = sinceDayMatch[3] ? (sinceDayMatch[3].length === 2 ? `20${sinceDayMatch[3]}` : sinceDayMatch[3]) : String(currentYear);
+    const startKey = `${yyyy}-${mm}-${dd}`;
+    return {
+      startDateKey: startKey,
+      endDateKey: todayKey,
+      label: `${dd}/${mm}/${yyyy} até hoje (${todayKey.slice(8, 10)}/${todayKey.slice(5, 7)})`
+    };
+  }
+
+  // "últimos X dias"
+  const lastDaysMatch = q.match(/\b[uú]ltimos?\s+(\d{1,2})\s*dias?\b/i);
+  if (lastDaysMatch) {
+    const days = Math.min(60, Math.max(1, parseInt(lastDaysMatch[1], 10)));
+    const startD = new Date(Date.now() - (days - 1) * 86400_000);
+    const startKey = getBrasiliaDateKey(startD);
+    return {
+      startDateKey: startKey,
+      endDateKey: todayKey,
+      label: `Últimos ${days} dias (${startKey.slice(8, 10)}/${startKey.slice(5, 7)} a ${todayKey.slice(8, 10)}/${todayKey.slice(5, 7)})`
+    };
+  }
+
+  const single = parseRequestedDateKey(question);
+  if (single) {
+    return { startDateKey: single.dateKey, endDateKey: single.dateKey, label: single.label };
+  }
+  return null;
+}
+
+async function tryDirectSimpleFinanceReply(
+  event: IncomingWhatsAppMessageEvent,
+  userQuestion: string,
+  historyText: string,
+  speakerName: 'Orion' | 'Iohanna'
+): Promise<boolean> {
+  const q = userQuestion.trim().toLowerCase();
+  const onlyMonthly = speakerName === 'Iohanna';
+
+  // Perguntas complexas/abertas (ex: "explique por que", "projeção", "lixeira", "credenciais", "comparar") vão para a análise completa
+  if (/\b(explique|por\s*qu[eê]|pq\b|lixeira|proje[cç][aã]o|credencia|capacidade|etiqueta|lead|ec2|gemini)\b/i.test(q)) {
+    return false;
+  }
+
+  const s = await buildLiveFinanceSnapshot(onlyMonthly);
+  const lastTurns = historyText.split('\n').slice(-4).join('\n').toLowerCase();
+
+  // 1) A RECEBER nos próximos X dias
+  const recMatch = q.match(/\b(?:a\s+receber|vencendo|vai\s+entrar|entradas?)\b.*?(?:pr[oó]ximos?\s+(\d{1,2})\s*dias?|\b(hoje)\b)/i);
+  if (recMatch) {
+    const days = recMatch[2] ? 0 : Math.min(30, Math.max(1, parseInt(recMatch[1] || '7', 10)));
+    const win = s.sumWindow(0, days);
+    const title = days === 0 ? 'A Receber Hoje' : `A Receber nos Próximos ${days} Dias`;
+    await replySelf(
+      event,
+      `📅 *${title}* (${win.count} assinatura(s) vencendo)\n\n• *Bruto Total:* *${fmtBrl(win.gross)}*\n• *Orion:* *${fmtBrl(win.orion)}*\n• *Iohanna:* *${fmtBrl(win.iohanna)}*`
+    );
+    return true;
+  }
+
+  // 2) VENDAS / RENOVAÇÕES / LUCRO DE UMA DATA OU PERÍODO ("hoje", "ontem", "dia 05/12", "do dia 3 pra cá", ou follow-up curto "os de hoje" / "e o bruto?" / "me dê o resultado")
+  let range = parseRequestedDateRange(userQuestion);
+  if (!range && q.length <= 45 && /\b(hoje|ontem|resultado|e\s+o\s+bruto|e\s+o\s+l[ií]quido|quais\s+contas|quem\s+pagou|quem\s+renovou)\b/i.test(q)) {
+    range = parseRequestedDateRange(lastTurns);
+  }
+
+  if (range) {
+    let logsForRange = s.logs;
+    const rangeStartMs = new Date(`${range.startDateKey}T00:00:00-03:00`).getTime();
+    if (!Number.isNaN(rangeStartMs) && Date.now() - rangeStartMs > 58 * 86400_000) {
+      const { data } = await supabase
+        .from('history_logs')
+        .select('action,details,created_at')
+        .gte('created_at', new Date(`${range.startDateKey}T00:00:00-03:00`).toISOString())
+        .lte('created_at', new Date(`${range.endDateKey}T23:59:59-03:00`).toISOString());
+      if (Array.isArray(data)) logsForRange = data;
+    }
+
+    const period = computeVerifiedSalesForRange({
+      startDateKey: range.startDateKey,
+      endDateKey: range.endDateKey,
+      allClients: s.allClients,
+      logs: logsForRange,
+      totalAccountCosts: s.totalAccountCosts,
+      orionMonthlyCosts: s.orionCosts,
+      iohannaMonthlyCosts: s.iohannaCosts,
+      onlyMonthly
+    });
+
+    const wantsClientList = /\b(quais|todas\s+as\s+contas|quem\s+(?:pagou|renovou|comprou)|lista|nomes|detalh)\b/i.test(q);
+    const wantsNewClients = /\b(clientes?\s+nov[oa]s?|nov[oa]s?\s+clientes?|entraram)\b/i.test(q);
+
+    const header = `📊 *Financeiro — ${range.label}*\n• Vendas/Renovações: *${period.salesCount}* (${period.uniqueClientsCount} cliente(s))${wantsNewClients || period.newClientsCount > 0 ? ` | Novos cadastros: *${period.newClientsCount}*` : ''}`;
+
+    const summaryBlock = [
+      `💰 *Total Geral:* Bruto *${fmtBrl(period.totalGross)}* | Líquido *${fmtBrl(period.totalNet)}*`,
+      `• *Orion:* Bruto *${fmtBrl(period.orionGross)}* | Líquido *${fmtBrl(period.orionNet)}*`,
+      `• *Iohanna:* Bruto *${fmtBrl(period.iohannaGross)}* | Líquido *${fmtBrl(period.iohannaNet)}*`,
+      `_(Custo das contas no período: ${fmtBrl(period.periodCost)} — Orion ${fmtBrl(period.orionCost)} / Iohanna ${fmtBrl(period.iohannaCost)})_`
+    ].join('\n');
+
+    if (wantsClientList && period.items.length > 0) {
+      const listLines = period.items.map(
+        (it, idx) => `${idx + 1}. *${it.clientName}* (${it.phoneNumber}) — ${it.serviceName} (${fmtBrl(it.gross)})`
+      );
+      await replySelfChunked(event, `${header}\n\n${summaryBlock}\n\n📋 *Contas vendidas/renovadas:*\n${listLines.join('\n')}`);
+      return true;
+    }
+
+    await replySelf(event, `${header}\n\n${summaryBlock}`);
+    return true;
+  }
+
+  // 3) RESUMO MENSAL ATUAL (renda mensal, lucro líquido mensal, bruto/líquido meu e da Iohanna)
+  if (/\b(renda|lucro|faturamento|receita|financeiro|valores?\s+l[ií]quidos?|bruto|resumo|mensal|resultado)\b/i.test(q)) {
+    const msg = [
+      `📊 *Financeiro Mensal Atual* (${s.activeSubCount} assinaturas mensais ativas)`,
+      ``,
+      `💰 *Total Geral:* Bruto *${fmtBrl(s.grossRevenue)}* | Custos *${fmtBrl(s.totalAccountCosts)}* | Líquido *${fmtBrl(s.netProfitNoAds)}*`,
+      ``,
+      `• *Orion:* Bruto *${fmtBrl(s.orionRevenue)}* | Custos *${fmtBrl(s.orionCosts)}* | Líquido *${fmtBrl(s.orionProfitNoAds)}*`,
+      `• *Iohanna:* Bruto *${fmtBrl(s.iohannaRevenue)}* | Custos *${fmtBrl(s.iohannaCosts)}* | Líquido *${fmtBrl(s.iohannaProfitNoAds)}*`
+    ].join('\n');
+    await replySelf(event, msg);
+    return true;
+  }
+
+  return false;
 }
 
 async function executeDeepTriangulatedQuery(
@@ -2852,7 +3380,7 @@ ${EUDORAMA_SYSTEM_KNOWLEDGE}
 - Custo mensal das contas: ${fmtBrl(s.totalAccountCosts)}
 - Lucro Líquido Mensal Atual (sem anúncios): ${fmtBrl(s.netProfitNoAds)} | Orion: ${fmtBrl(s.orionProfitNoAds)} (rec ${fmtBrl(s.orionRevenue)} - custo ${fmtBrl(s.orionCosts)}) | Iohanna: ${fmtBrl(s.iohannaProfitNoAds)} (rec ${fmtBrl(s.iohannaRevenue)} - custo ${fmtBrl(s.iohannaCosts)})
 - Por app:\n${appBreakdownText}
-- Vendas/Renovações hoje: ${s.soldTodayCount} | Bruto: ${fmtBrl(s.soldTodayGross)} | Orion: ${fmtBrl(s.soldTodayOrion)} | Iohanna: ${fmtBrl(s.soldTodayIohanna)}
+- Vendas/Renovações VERIFICADAS hoje (deduplicadas): ${s.todaySales.salesCount} (${s.todaySales.uniqueClientsCount} clientes) | Bruto Geral: ${fmtBrl(s.todaySales.totalGross)} (Orion Bruto: ${fmtBrl(s.todaySales.orionGross)} | Iohanna Bruto: ${fmtBrl(s.todaySales.iohannaGross)}) | Custo diário contas: ${fmtBrl(s.todaySales.periodCost)} (Orion ${fmtBrl(s.todaySales.orionCost)} | Iohanna ${fmtBrl(s.todaySales.iohannaCost)}) | Líquido Hoje: ${fmtBrl(s.todaySales.totalNet)} (Orion Líquido: ${fmtBrl(s.todaySales.orionNet)} | Iohanna Líquido: ${fmtBrl(s.todaySales.iohannaNet)})
 - Novos clientes: Hoje=${s.newClientsToday} | 7d=${s.newClients7d} | 30d=${s.newClients30d}
 - A RECEBER: Hoje=${s.recToday.count} (Bruto ${fmtBrl(s.recToday.gross)} | Orion ${fmtBrl(s.recToday.orion)}) | 7d=${s.rec7d.count} (Bruto ${fmtBrl(s.rec7d.gross)} | Orion ${fmtBrl(s.rec7d.orion)} | Iohanna ${fmtBrl(s.rec7d.iohanna)}) | 15d=${s.rec15d.count} (Bruto ${fmtBrl(s.rec15d.gross)} | Orion ${fmtBrl(s.rec15d.orion)}) | 30d=${s.rec30d.count} (Bruto ${fmtBrl(s.rec30d.gross)} | Orion ${fmtBrl(s.rec30d.orion)}) | Vencidos -5d..-1d=${s.recOverdue.count} (Bruto ${fmtBrl(s.recOverdue.gross)} | Orion ${fmtBrl(s.recOverdue.orion)})${customWin ? ` | Janela ${customDays}d=${customWin.count} (Bruto ${fmtBrl(customWin.gross)} | Orion ${fmtBrl(customWin.orion)})` : ''}
 - Lixeira automática: Hoje=${s.autoTrashedToday.length} | 7d=${s.autoTrashed7d.length} | 30d=${s.autoTrashed30dCount}
@@ -2895,7 +3423,7 @@ ${historyText}
 
 Pergunta atual de ${speakerName}:
 "${userQuestion}"
-${conversational ? '\nMODO CONVERSA LIVRE: responda como uma parceira de confiança — natural, inteligente, proativa e descontraída, sem formato robótico; use os dados e o manual acima sempre que ajudarem, dê opinião/sugestões práticas quando fizer sentido e aplique os ensinamentos do admin.\n' : ''}
+${conversational ? '\nMODO CONVERSA LIVRE (SOMENTE LEITURA): responda como uma parceira de confiança — natural, inteligente, proativa e objetiva. PROIBIDO dizer que você alterou, atualizou ou reverteu qualquer dado no Supabase neste modo (este modo não grava no banco!).\n' : '\nREGRA DE SIMPLICIDADE FINANCEIRA: em perguntas financeiras, seja DIRETA, CURTA e SIMPLES (sem textos longos ou confusos). Mostre sempre Bruto e Líquido (Geral, Orion e Iohanna) usando EXATAMENTE os números oficiais pré-calculados acima, sem inventar fórmulas alternativas.\n'}
 Responda APENAS JSON válido: {"replyText": string}`;
 
   const res = await callGeminiWithFallback({
@@ -3090,7 +3618,8 @@ Escolha EXATAMENTE uma action:
 - "read_chat": ler e resumir o contexto da conversa do WhatsApp Business (texto, áudios e imagens) de UM contato/cliente específico triangulando com etiquetas e Supabase.
 - "create_client": criar/cadastrar uma nova cliente no sistema (com ou sem aplicativo junto, ex: "crie a cliente Maria 88999998888 e adicione Viki", "cadastre o numero 85988887777 com iqiyi", "crie o perfil da cliente Ana").
 - "adjust_subscription_days": adicionar (+N) ou remover (-N) dias específicos do vencimento de um ou mais apps de uma cliente (ex: "adicione 7 dias no Viki da Maria", "remova 4 dias do IQIYI da cliente 1875").
-- "update_subscription_date": alterar/definir a data de vencimento OU a data de compra/início de um aplicativo específico de uma cliente (ex: "mude a data de vencimento do Viki da cliente +55 51 9454-1875 para 20/12", "altere a data de compra da Maria para 10/11/2026", ou correção "Não. 20/12/2026").
+- "update_subscription_date": alterar/definir a data de vencimento OU a data de compra/início de um ou todos os aplicativos de uma cliente (ex: "coloque todos os vencimentos dos apps da cliente +55 35 9710-7624 pro dia 10/12/2026", "mude a data de vencimento do Viki para 20/12", "altere a data de compra da Maria para 10/11/2026", ou correção "Não. 20/12/2026"). Se disser "todos os apps/vencimentos", envie "apps": []!
+- "undo_last_change": reverter/desfazer no banco de dados a última alteração feita pela IA em uma cliente (ex: "reverta essas atualizações", "desfaça isso", "não era pra atualizar, volte como estava").
 - "update_client_profile": editar perfil/cadastro de uma cliente: renomear cliente, trocar telefone, definir/remover data de tolerância, alterar duração em meses (ex: mudar para 3 meses), adicionar/remover observação, restaurar cliente da lixeira, ou trocar/vincular credencial de um app na cliente.
 - "send_to_client": enviar credenciais (e-mail e senha separados fáceis de copiar e colar) OU enviar uma mensagem personalizada diretamente no WhatsApp de uma cliente/número.
 - "manage_system_credential": criar nova credencial no pool do sistema, alterar a senha de uma credencial no banco, ocultar/exibir (is_visible), renovar data do ciclo (published_at) ou excluir credencial.
@@ -3116,7 +3645,7 @@ Sempre que o Orion expressar qualquer preferência de estilo/tom, correção, re
 
 Responda APENAS JSON válido:
 {
-  "action": "acompanhar_review" | "acompanhar_send" | "read_chat" | "create_client" | "adjust_subscription_days" | "update_subscription_date" | "update_client_profile" | "send_to_client" | "manage_system_credential" | "manage_chat_label" | "update_scheduler_config" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_app_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "free_chat",
+  "action": "acompanhar_review" | "acompanhar_send" | "read_chat" | "create_client" | "adjust_subscription_days" | "update_subscription_date" | "undo_last_change" | "update_client_profile" | "send_to_client" | "manage_system_credential" | "manage_chat_label" | "update_scheduler_config" | "add_app" | "renew_app" | "remove_app" | "move_to_trash" | "get_credential" | "get_app_credential" | "get_expiry" | "connect_tv" | "calculate_commission" | "finance_query" | "system_knowledge" | "learn_note" | "clarify" | "free_chat",
   "clientName": string | null,
   "phoneNumber": string | null,
   "phoneSuffix": string | null,
@@ -3180,10 +3709,47 @@ Responda APENAS JSON válido:
     return;
   }
 
-  const apps: string[] = Array.isArray(parsed.apps) ? parsed.apps : [];
+  let apps: string[] = Array.isArray(parsed.apps) ? parsed.apps : [];
   const clientName = parsed.clientName || null;
   const phoneNumber = parsed.phoneNumber || null;
   const phoneSuffix = parsed.phoneSuffix || null;
+
+  // Blindagens determinísticas de roteamento para comandos críticos (datas e reversão)
+  const isRevertIntent =
+    /\b(revert[ae]|reverter|desfa[cç][ae]|desfazer|volte?\s+como\s+estava|n[aã]o\s+era\s+pr[ao]\s+(?:atualizar|renovar|alterar|mudar))\b/i.test(
+      effectiveRawText
+    );
+  if (isRevertIntent && (parsed.action === 'free_chat' || parsed.action === 'clarify')) {
+    parsed.action = 'undo_last_change';
+  }
+
+  const isFinanceOrQueryIntent =
+    /\b(quem|quantas?|quantos?|vendas?|lucro|receita|bruto|l[ií]quido|relat[oó]rio|pagaram|renovaram|fale\s+as\s+datas|quando\s+vence)\b/i.test(
+      effectiveRawText
+    );
+  const explicitDateFound = parseAdminTargetDate(parsed.targetDate, effectiveRawText);
+  const isDateMutationPhrase =
+    /\b(vencimentos?|vencer|data\s+de\s+(?:vencimento|compra|in[ií]cio)|(?:coloque|mude|altere|passe|bote|defina|jogue)\b.*\b(?:pro?\s+dia|para\s+o?\s*dia|para\s+\d{1,2}\/\d{1,2}))/i.test(
+      effectiveRawText
+    );
+  if (
+    !isFinanceOrQueryIntent &&
+    !/\btoler[aâ]ncia\b/i.test(effectiveRawText) &&
+    explicitDateFound &&
+    isDateMutationPhrase &&
+    (parsed.action === 'renew_app' || parsed.action === 'add_app' || parsed.action === 'free_chat')
+  ) {
+    parsed.action = 'update_subscription_date';
+    parsed.dateType = /\bdata\s+de\s+compra\b/i.test(effectiveRawText) ? 'purchase' : 'expiry';
+  }
+
+  if (
+    (parsed.action === 'update_subscription_date' || parsed.action === 'adjust_subscription_days') &&
+    /\btodos?\s+(?:os\s+)?(?:apps?|aplicativos?|vencimentos?|planos?)\b/i.test(effectiveRawText) &&
+    !/\b(viki|iqiyi|iqyi|wetv|kocowa|dramabox|youku)\b/i.test(effectiveRawText)
+  ) {
+    apps = [];
+  }
 
   if (onlyMonthly && Number(parsed.durationMonths || 1) > 1) {
     await replySelf(
@@ -3214,6 +3780,15 @@ Responda APENAS JSON válido:
 
   try {
     switch (parsed.action) {
+      case 'undo_last_change': {
+        await executeUndoLastMutation(event, {
+          clientName,
+          phoneNumber,
+          phoneSuffix,
+          onlyMonthly
+        });
+        return;
+      }
       case 'adjust_subscription_days': {
         const client = chosenFromDisambiguation || (await resolveSingleClientOrAsk(event, clientName, phoneSuffix, phoneNumber));
         if (!client) return;
@@ -3362,7 +3937,12 @@ Responda APENAS JSON válido:
       await executeDeepTriangulatedQuery(event, cleanText, historyText, speakerName, true);
       return;
     }
-    case 'finance_query':
+    case 'finance_query': {
+      const handledSimple = await tryDirectSimpleFinanceReply(event, cleanText, historyText, speakerName);
+      if (handledSimple) return;
+      await executeDeepTriangulatedQuery(event, cleanText, historyText, speakerName);
+      return;
+    }
     case 'system_knowledge': {
       await executeDeepTriangulatedQuery(event, cleanText, historyText, speakerName);
       return;
@@ -3372,7 +3952,7 @@ Responda APENAS JSON válido:
       return;
     }
     case 'calculate_commission': {
-      await executeCalculateCommission(event, {
+      const handled = await executeCalculateCommission(event, {
         clientName,
         phoneSuffix,
         apps,
@@ -3380,6 +3960,12 @@ Responda APENAS JSON válido:
         splitPrimary: parsed.splitPrimary,
         splitSecondary: parsed.splitSecondary
       });
+      if (!handled) {
+        const handledSimple = await tryDirectSimpleFinanceReply(event, cleanText, historyText, speakerName);
+        if (!handledSimple) {
+          await executeDeepTriangulatedQuery(event, cleanText, historyText, speakerName);
+        }
+      }
       return;
     }
     case 'connect_tv': {
