@@ -13,6 +13,7 @@ import {
     autoAssignClientCredentials,
     CREDENTIAL_EXIT_HISTORY_KEY,
     getCredentialVersionKey,
+    getLastCredentialRebalanceResult,
     safeDateMs
 } from '../services/credentialService';
 import {
@@ -2812,9 +2813,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             }
         }
         await saveCredential({ ...(credForm as AppCredential), publishedAt });
+        const rebalance = getLastCredentialRebalanceResult();
         setCredModalOpen(false);
-        loadData();
+        await loadData();
         setLoading(false);
+        if (rebalance && (rebalance.movedCount > 0 || rebalance.assignedUnassignedCount > 0)) {
+            alert(
+                `✅ Conta salva e clientes remanejados automaticamente!\n\n` +
+                `• ${rebalance.movedCount} cliente(s) transferido(s) de contas lotadas/superlotadas\n` +
+                `• ${rebalance.assignedUnassignedCount} cliente(s) sem conta vinculados\n` +
+                `• Média atual em ${rebalance.service}: ${rebalance.averageTarget} cliente(s) ativo(s) por conta`
+            );
+        }
     };
 
     const handleRenewSmart = async (client: ClientDBRow, subIndex: number) => {

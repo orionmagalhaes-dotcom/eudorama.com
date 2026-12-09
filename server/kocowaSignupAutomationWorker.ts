@@ -7,6 +7,7 @@ import {
   type TempMailProvider,
 } from './tempMailClient.ts';
 import { getServerSupabase } from './supabaseServer.ts';
+import { rebalanceOverloadedCredentialsWithClient } from '../services/credentialRebalance.ts';
 
 export type KocowaSignupStepStatus = 'pending' | 'running' | 'success' | 'failed' | 'skipped';
 
@@ -276,6 +277,12 @@ const selectKocowaDropdown = async (
 const saveKocowaCredentialToSupabase = async (email: string, password: string): Promise<string | null> => {
   try {
     const supabase = getServerSupabase();
+    const { data: existing } = await supabase
+      .from('credentials')
+      .select('id,is_visible')
+      .ilike('email', email.trim())
+      .maybeSingle();
+
     const { data, error } = await supabase
       .from('credentials')
       .upsert({
@@ -292,7 +299,18 @@ const saveKocowaCredentialToSupabase = async (email: string, password: string): 
       console.error('[KocowaSignup] Erro ao salvar no Supabase credentials:', error.message);
       return null;
     }
-    return data?.id ? String(data.id) : null;
+    const savedId = data?.id ? String(data.id) : null;
+    if (savedId && (!existing?.id || !existing.is_visible)) {
+      const rebalance = await rebalanceOverloadedCredentialsWithClient(supabase, 'Kocowa+', {
+        preferredCredId: savedId,
+      }).catch(() => null);
+      if (rebalance && (rebalance.movedCount > 0 || rebalance.assignedUnassignedCount > 0)) {
+        console.log(
+          `[KocowaSignup] Remanejamento automático: ${rebalance.movedCount} movido(s), ${rebalance.assignedUnassignedCount} alocado(s) (média: ${rebalance.averageTarget})`
+        );
+      }
+    }
+    return savedId;
   } catch (err: any) {
     console.error('[KocowaSignup] Excecao ao salvar no Supabase credentials:', err?.message || err);
     return null;

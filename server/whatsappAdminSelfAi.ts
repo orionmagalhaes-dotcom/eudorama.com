@@ -27,6 +27,7 @@ import {
   getCostSplit,
   getRevenueSplit
 } from '../services/financeConfig.ts';
+import { rebalanceOverloadedCredentialsWithClient } from '../services/credentialRebalance.ts';
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import {
@@ -3284,15 +3285,19 @@ async function executeAdminToolCall(
         const { data: existing } = await supabase.from('credentials').select('id,email,service').ilike('email', email).maybeSingle();
         if (existing) return { ok: false, error: 'ALREADY_EXISTS', message: `Já existe credencial para ${existing.email}.` };
 
-        const { error } = await supabase.from('credentials').insert({
+        const isVisible = typeof args.isVisible === 'boolean' ? args.isVisible : true;
+        const { data: insertedCred, error } = await supabase.from('credentials').insert({
           service: serviceName,
           email,
           password: String(args.newPassword).trim(),
           published_at: new Date().toISOString(),
-          is_visible: typeof args.isVisible === 'boolean' ? args.isVisible : true
-        });
+          is_visible: isVisible
+        }).select('id').single();
         if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
-        return { ok: true, mode: 'create', service: serviceName, email };
+        const rebalance = isVisible && insertedCred?.id && !email.toLowerCase().includes('demo')
+          ? await rebalanceOverloadedCredentialsWithClient(supabase, serviceName, { preferredCredId: String(insertedCred.id) }).catch(() => null)
+          : null;
+        return { ok: true, mode: 'create', service: serviceName, email, rebalance };
       }
 
       const { data: cred } = await supabase
@@ -3320,7 +3325,11 @@ async function executeAdminToolCall(
       }
       const { error } = await supabase.from('credentials').update(updateFields).eq('id', cred.id);
       if (error) return { ok: false, error: 'DB_ERROR', message: error.message };
-      return { ok: true, mode, email: cred.email, service: cred.service, updated: updateFields };
+      const turnedVisible = !cred.is_visible && updateFields.is_visible === true && !String(cred.email || '').toLowerCase().includes('demo');
+      const rebalance = turnedVisible
+        ? await rebalanceOverloadedCredentialsWithClient(supabase, cred.service, { preferredCredId: String(cred.id) }).catch(() => null)
+        : null;
+      return { ok: true, mode, email: cred.email, service: cred.service, updated: updateFields, ...(rebalance ? { rebalance } : {}) };
     }
 
     case 'update_scheduler_config': {

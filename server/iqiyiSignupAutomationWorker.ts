@@ -7,6 +7,7 @@ import {
   type TempMailProvider,
 } from './tempMailClient.ts';
 import { getServerSupabase } from './supabaseServer.ts';
+import { rebalanceOverloadedCredentialsWithClient } from '../services/credentialRebalance.ts';
 
 export type IqiyiSignupStepStatus = 'pending' | 'running' | 'success' | 'failed' | 'skipped';
 
@@ -277,6 +278,12 @@ const selectIqiyiPickerOption = async (
 const saveIqiyiCredentialToSupabase = async (email: string, password: string): Promise<string | null> => {
   try {
     const supabase = getServerSupabase();
+    const { data: existing } = await supabase
+      .from('credentials')
+      .select('id,is_visible')
+      .ilike('email', email.trim())
+      .maybeSingle();
+
     const { data, error } = await supabase
       .from('credentials')
       .upsert({
@@ -293,7 +300,18 @@ const saveIqiyiCredentialToSupabase = async (email: string, password: string): P
       console.error('[IqiyiSignup] Erro ao salvar no Supabase credentials:', error.message);
       return null;
     }
-    return data?.id ? String(data.id) : null;
+    const savedId = data?.id ? String(data.id) : null;
+    if (savedId && (!existing?.id || !existing.is_visible)) {
+      const rebalance = await rebalanceOverloadedCredentialsWithClient(supabase, 'IQIYI', {
+        preferredCredId: savedId,
+      }).catch(() => null);
+      if (rebalance && (rebalance.movedCount > 0 || rebalance.assignedUnassignedCount > 0)) {
+        console.log(
+          `[IqiyiSignup] Remanejamento automático: ${rebalance.movedCount} movido(s), ${rebalance.assignedUnassignedCount} alocado(s) (média: ${rebalance.averageTarget})`
+        );
+      }
+    }
+    return savedId;
   } catch (err: any) {
     console.error('[IqiyiSignup] Excecao ao salvar no Supabase credentials:', err?.message || err);
     return null;
