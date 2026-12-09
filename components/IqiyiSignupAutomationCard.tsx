@@ -402,10 +402,10 @@ export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps>
                             type="button"
                             onClick={() => handleOpenVipCheckout(acc.email, acc.password)}
                             disabled={vipLoading}
-                            className="px-2.5 py-1.5 rounded-lg bg-teal-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
+                            className="px-2.5 py-1.5 rounded-lg bg-indigo-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
                           >
                             <CreditCard size={12} />
-                            Aderir VIP (PC)
+                            Abrir Checkout (PC)
                           </button>
                           <a
                             href="https://www.iq.com/brLogin#"
@@ -566,10 +566,10 @@ export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps>
                         type="button"
                         onClick={() => handleOpenVipCheckout(item.email, item.password)}
                         disabled={vipLoading}
-                        className="px-2.5 py-1 rounded-lg bg-teal-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
+                        className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-black uppercase flex items-center gap-1 disabled:opacity-60"
                       >
                         <CreditCard size={12} />
-                        Aderir VIP (PC)
+                        Abrir Checkout (PC)
                       </button>
                       <a
                         href="https://www.iq.com/brLogin#"

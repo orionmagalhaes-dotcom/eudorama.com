@@ -41,6 +41,9 @@ import {
     verifyAndRenewVikiPaymentRequest,
     closeVikiPaymentUpdateRequest,
     type VikiPaymentUpdateResponse,
+    openAssistedIqiyiVipCheckoutRequest,
+    closeAssistedIqiyiVipCheckoutRequest,
+    verifyIqiyiAccountVipRequest,
     supabase
 } from '../services/clientService';
 import {
@@ -713,6 +716,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         error?: string;
     }>>({});
     const vikiPayPollRef = useRef<Record<string, number>>({});
+    const [iqiyiPayById, setIqiyiPayById] = useState<Record<string, {
+        loading: boolean;
+        sessionId?: string;
+        url?: string;
+        vipText?: string;
+        activated?: boolean;
+        message?: string;
+        error?: string;
+    }>>({});
 
     const [clientForm, setClientForm] = useState<Partial<ClientDBRow>>({
         phone_number: '', client_name: '', subscriptions: [], duration_months: 1, is_debtor: false, purchase_date: toLocalInput(new Date().toISOString()), client_password: '', observation: ''
@@ -1284,6 +1296,75 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             await closeVikiPaymentUpdateRequest(current.sessionId);
         }
         setVikiPayUpdateById(prev => {
+            const copy = { ...prev };
+            delete copy[cred.id];
+            return copy;
+        });
+    };
+
+    const handleOpenIqiyiVipCheckout = async (cred: AppCredential) => {
+        setIqiyiPayById(prev => ({
+            ...prev,
+            [cred.id]: { loading: true, message: 'Abrindo Aderir a VIP no navegador...' }
+        }));
+        try {
+            const res = await openAssistedIqiyiVipCheckoutRequest({ email: cred.email, password: cred.password });
+            setIqiyiPayById(prev => ({
+                ...prev,
+                [cred.id]: {
+                    loading: false,
+                    sessionId: res.sessionId,
+                    url: res.url,
+                    message: res.message,
+                    error: res.success ? undefined : res.message
+                }
+            }));
+        } catch (err: any) {
+            setIqiyiPayById(prev => ({
+                ...prev,
+                [cred.id]: { loading: false, error: err?.message || 'Erro ao abrir checkout iQIYI.' }
+            }));
+        }
+    };
+
+    const handleVerifyAndRenewIqiyiVip = async (cred: AppCredential) => {
+        setIqiyiPayById(prev => ({
+            ...prev,
+            [cred.id]: { ...prev[cred.id], loading: true, error: undefined }
+        }));
+        try {
+            const res = await verifyIqiyiAccountVipRequest({ email: cred.email, password: cred.password });
+            if (res.success && res.activated) {
+                const renewedAt = new Date().toISOString();
+                await saveCredential({ ...cred, publishedAt: renewedAt });
+                setCredentials(prev => prev.map(item => (item.id === cred.id ? { ...item, publishedAt: renewedAt } : item)));
+                await loadData();
+            }
+            setIqiyiPayById(prev => ({
+                ...prev,
+                [cred.id]: {
+                    ...prev[cred.id],
+                    loading: false,
+                    activated: res.activated,
+                    vipText: res.vipText,
+                    message: res.activated ? 'VIP ativo! Conta renovada automaticamente no painel.' : res.message,
+                    error: res.success ? undefined : res.message
+                }
+            }));
+        } catch (err: any) {
+            setIqiyiPayById(prev => ({
+                ...prev,
+                [cred.id]: { ...prev[cred.id], loading: false, error: err?.message || 'Erro ao verificar VIP.' }
+            }));
+        }
+    };
+
+    const handleCloseIqiyiVipCheckout = async (cred: AppCredential) => {
+        const cur = iqiyiPayById[cred.id];
+        if (cur?.sessionId) {
+            await closeAssistedIqiyiVipCheckoutRequest(cur.sessionId);
+        }
+        setIqiyiPayById(prev => {
             const copy = { ...prev };
             delete copy[cred.id];
             return copy;
@@ -4503,6 +4584,57 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                                                     Fechar
                                                                                 </button>
                                                                             </div>
+                                                                        )}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        );
+                                                    })()}
+                                                    {c.service.toLowerCase().includes('iqiyi') && (() => {
+                                                        const iqPay = iqiyiPayById[c.id];
+                                                        return (
+                                                            <div className="mt-3 space-y-2">
+                                                                <div className="flex flex-wrap items-center gap-2">
+                                                                    <button
+                                                                        type="button"
+                                                                        disabled={Boolean(iqPay?.loading)}
+                                                                        onClick={() => handleOpenIqiyiVipCheckout(c)}
+                                                                        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black uppercase flex items-center gap-1.5 shadow-sm disabled:opacity-50 transition-all"
+                                                                    >
+                                                                        {iqPay?.loading ? <Loader2 size={12} className="animate-spin" /> : <CreditCard size={12} />}
+                                                                        Abrir Checkout VIP (PC)
+                                                                    </button>
+                                                                    <a
+                                                                        href="https://www.iq.com/brLogin#"
+                                                                        target="_blank"
+                                                                        rel="noreferrer"
+                                                                        className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-emerald-200 dark:border-slate-700 text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5"
+                                                                    >
+                                                                        <ExternalLink size={12} />
+                                                                        Abrir iQIYI (Celular)
+                                                                    </a>
+                                                                    <button
+                                                                        type="button"
+                                                                        disabled={Boolean(iqPay?.loading)}
+                                                                        onClick={() => handleVerifyAndRenewIqiyiVip(c)}
+                                                                        className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-black uppercase flex items-center gap-1.5 border border-indigo-200 dark:border-indigo-800 disabled:opacity-50 transition-all"
+                                                                    >
+                                                                        <ShieldCheck size={12} />
+                                                                        Verificar VIP e Renovar
+                                                                    </button>
+                                                                </div>
+                                                                {iqPay && (
+                                                                    <div className={`rounded-2xl p-3 border text-[11px] space-y-1.5 ${iqPay.activated ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : iqPay.error ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-teal-50/70 border-teal-200 text-teal-900 dark:bg-slate-800/70 dark:border-slate-700 dark:text-teal-200'}`}>
+                                                                        <p className="font-bold">{iqPay.error || iqPay.message}</p>
+                                                                        {iqPay.vipText && <p className="text-[10px] font-semibold opacity-90 whitespace-pre-line">{iqPay.vipText}</p>}
+                                                                        {iqPay.sessionId && (
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => handleCloseIqiyiVipCheckout(c)}
+                                                                                className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 text-[10px] font-black uppercase text-gray-700 dark:text-gray-200"
+                                                                            >
+                                                                                Fechar navegador
+                                                                            </button>
                                                                         )}
                                                                     </div>
                                                                 )}
