@@ -1999,3 +1999,98 @@ export const verifyKocowaAccountPlanRequest = async (params: {
   };
 };
 
+export interface IqiyiSignupStep {
+  key: string;
+  label: string;
+  status: 'pending' | 'running' | 'success' | 'failed' | 'skipped';
+  details?: string;
+  updatedAt?: string;
+}
+
+export interface IqiyiSignupAccountResult {
+  index: number;
+  status: 'queued' | 'running' | 'success' | 'failed';
+  email: string;
+  password: string;
+  provider?: 'mail.tm' | 'guerrillamail';
+  emailVerified: boolean;
+  verificationNote?: string;
+  savedToCredentials: boolean;
+  credentialId?: string | null;
+  message: string;
+  steps: IqiyiSignupStep[];
+  createdAt: string;
+  finishedAt?: string;
+  screenshotPath?: string;
+}
+
+export interface IqiyiSignupBatchJob {
+  jobId: string;
+  status: 'queued' | 'running' | 'completed' | 'partial' | 'failed';
+  password: string;
+  quantity: number;
+  saveToCredentials: boolean;
+  completedCount: number;
+  successCount: number;
+  failedCount: number;
+  message: string;
+  accounts: IqiyiSignupAccountResult[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IqiyiSignupHistoryRecord {
+  id: string;
+  jobId: string;
+  email: string;
+  password: string;
+  provider?: 'mail.tm' | 'guerrillamail';
+  emailVerified: boolean;
+  verificationNote?: string;
+  savedToCredentials: boolean;
+  credentialId?: string | null;
+  createdAt: string;
+}
+
+export const startIqiyiSignupBatch = async (params: {
+  password: string;
+  quantity: number;
+  saveToCredentials?: boolean;
+}): Promise<{ success: boolean; jobId?: string; job?: IqiyiSignupBatchJob; message?: string }> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/iqiyi-signup/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, message: data?.message || `HTTP ${res.status}` };
+  }
+  return data;
+};
+
+export const getIqiyiSignupBatchStatus = async (
+  jobId: string
+): Promise<{ success: boolean; job?: IqiyiSignupBatchJob; message?: string }> => {
+  const base = resolveWhatsappMotorBaseUrl();
+  const res = await fetch(`${base}/api/whatsapp/iqiyi-signup/status?jobId=${encodeURIComponent(jobId)}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    return { success: false, message: data?.message || `HTTP ${res.status}` };
+  }
+  return data;
+};
+
+export const fetchIqiyiSignupHistory = async (): Promise<IqiyiSignupHistoryRecord[]> => {
+  try {
+    const base = resolveWhatsappMotorBaseUrl();
+    const res = await fetch(`${base}/api/whatsapp/iqiyi-signup/history`);
+    if (!res.ok) return [];
+    const data = await res.json().catch(() => ({}));
+    return Array.isArray(data?.accounts) ? data.accounts : [];
+  } catch {
+    return [];
+  }
+};
+

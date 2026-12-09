@@ -76,6 +76,13 @@ import {
   verifyKocowaAccountPlan,
   type KocowaSignupBatchJob
 } from './server/kocowaSignupAutomationWorker.ts';
+import {
+  createIqiyiSignupBatchJob,
+  runIqiyiSignupBatchJob,
+  getIqiyiSignupHistory,
+  validateIqiyiPassword,
+  type IqiyiSignupBatchJob
+} from './server/iqiyiSignupAutomationWorker.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const MOTOR_TOKEN = String(
@@ -89,6 +96,7 @@ const tvJobs = new Map<string, VikiTvAutomationJobStatus>();
 const iqiyiTvJobs = new Map<string, IqiyiTvAutomationJobStatus>();
 const passwordJobs = new Map<string, VikiPasswordAutomationJobStatus>();
 const kocowaSignupJobs = new Map<string, KocowaSignupBatchJob>();
+const iqiyiSignupJobs = new Map<string, IqiyiSignupBatchJob>();
 const MAX_CACHED_JOBS = 200;
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
 
@@ -775,6 +783,68 @@ const server = createServer(async (req, res) => {
       sendJson(res, result.success ? 200 : 400, result);
     } catch (e: any) {
       sendJson(res, 500, { success: false, message: e?.message || 'Erro ao verificar plano Kocowa+' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/iqiyi-signup/start') {
+    try {
+      const data = await readJsonBody(req);
+      const password = String(data.password || '').trim();
+      const quantity = Math.max(1, Math.min(20, Math.floor(Number(data.quantity) || 1)));
+      const saveToCredentials = Boolean(data.saveToCredentials);
+
+      const pwErr = validateIqiyiPassword(password);
+      if (pwErr) {
+        sendJson(res, 400, { success: false, message: pwErr });
+        return;
+      }
+
+      const job = createIqiyiSignupBatchJob({ password, quantity, saveToCredentials });
+      iqiyiSignupJobs.set(job.jobId, job);
+      pruneJobMap(iqiyiSignupJobs);
+
+      void runIqiyiSignupBatchJob(job, (updated) => {
+        iqiyiSignupJobs.set(job.jobId, updated);
+      }).catch((err: any) => {
+        console.error('[IqiyiSignup] Erro fatal no lote:', err?.message || err);
+        const current = iqiyiSignupJobs.get(job.jobId);
+        if (current) {
+          current.status = 'failed';
+          current.message = err?.message || 'Erro interno no worker iQIYI';
+          current.updatedAt = new Date().toISOString();
+          iqiyiSignupJobs.set(job.jobId, { ...current });
+        }
+      });
+
+      sendJson(res, 200, { success: true, jobId: job.jobId, job });
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao iniciar automação iQIYI' });
+    }
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/whatsapp/iqiyi-signup/status') {
+    const jobId = String(parsedUrl.query?.jobId || '').trim();
+    if (!jobId) {
+      sendJson(res, 400, { success: false, message: 'jobId é obrigatório.' });
+      return;
+    }
+    const job = iqiyiSignupJobs.get(jobId);
+    if (!job) {
+      sendJson(res, 404, { success: false, message: 'Job iQIYI não encontrado.' });
+      return;
+    }
+    sendJson(res, 200, { success: true, job });
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/whatsapp/iqiyi-signup/history') {
+    try {
+      const accounts = getIqiyiSignupHistory();
+      sendJson(res, 200, { success: true, accounts });
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao carregar histórico iQIYI' });
     }
     return;
   }
