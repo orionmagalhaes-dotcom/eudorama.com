@@ -11,7 +11,13 @@ import {
   runVikiPasswordAutomationJob,
   type VikiPasswordAutomationJobStatus
 } from './server/vikiPasswordAutomationWorker.ts';
-import { checkVikiSubscriptionStatus } from './server/vikiSubscriptionCheckWorker.ts';
+import {
+  checkVikiSubscriptionStatus,
+  openVikiPaymentUpdateSession,
+  getVikiPaymentUpdateSessionStatus,
+  verifyAndRenewVikiPaymentSession,
+  closeVikiPaymentUpdateSession
+} from './server/vikiSubscriptionCheckWorker.ts';
 import {
   createInitialIqiyiJobStatus,
   runIqiyiTvAutomationJob,
@@ -638,6 +644,63 @@ const server = createServer(async (req, res) => {
       sendJson(res, 200, result);
     } catch (e: any) {
       sendJson(res, 500, { success: false, active: false, error: e?.message || 'Erro ao verificar assinatura Viki' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/viki-payment-update/open') {
+    try {
+      const data = await readJsonBody(req);
+      const credentialId = data.credentialId ? String(data.credentialId) : undefined;
+      const email = String(data.email || '').trim();
+      const password = String(data.password || '');
+      const result = await openVikiPaymentUpdateSession({ credentialId, email, password });
+      sendJson(res, result.success ? 200 : 400, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, status: 'error', message: e?.message || 'Erro ao abrir atualização de pagamento Viki' });
+    }
+    return;
+  }
+
+  if (method === 'GET' && path === '/api/whatsapp/viki-payment-update/status') {
+    const sessionId = String(parsedUrl.query?.sessionId || '').trim();
+    if (!sessionId) {
+      sendJson(res, 400, { success: false, status: 'error', message: 'sessionId é obrigatório.' });
+      return;
+    }
+    const result = await getVikiPaymentUpdateSessionStatus(sessionId);
+    sendJson(res, result.success ? 200 : 404, result);
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/viki-payment-update/verify-renew') {
+    try {
+      const data = await readJsonBody(req);
+      const sessionId = String(data.sessionId || '').trim();
+      if (!sessionId) {
+        sendJson(res, 400, { success: false, status: 'error', message: 'sessionId é obrigatório.' });
+        return;
+      }
+      const result = await verifyAndRenewVikiPaymentSession(sessionId);
+      sendJson(res, result.success ? 200 : 400, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, status: 'error', message: e?.message || 'Erro ao verificar atualização Viki' });
+    }
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/viki-payment-update/close') {
+    try {
+      const data = await readJsonBody(req);
+      const sessionId = String(data.sessionId || '').trim();
+      if (!sessionId) {
+        sendJson(res, 400, { success: false, message: 'sessionId é obrigatório.' });
+        return;
+      }
+      const result = await closeVikiPaymentUpdateSession(sessionId);
+      sendJson(res, 200, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, message: e?.message || 'Erro ao fechar sessão Viki' });
     }
     return;
   }
