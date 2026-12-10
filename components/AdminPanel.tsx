@@ -24,6 +24,8 @@ import {
     hardDeleteAllClients,
     getHistoryLogs,
     clearHistoryLogs,
+    verifyAdminLogin,
+    updateAdminPassword,
     updateHistorySetting,
     getHistorySettings,
     enforceHistoryRetention,
@@ -654,6 +656,49 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
     const [orionPeriod, setOrionPeriod] = useState(0);
     const [hasConsulted, setHasConsulted] = useState(false);
     const [showIndividualAccounts, setShowIndividualAccounts] = useState(false);
+    const [showAdminPassModal, setShowAdminPassModal] = useState(false);
+    const [adminPassForm, setAdminPassForm] = useState({ currentPass: '', newPass: '', confirmPass: '' });
+    const [adminPassState, setAdminPassState] = useState<{ loading: boolean; error?: string; success?: string }>({ loading: false });
+
+    const openAdminPassModal = () => {
+        setAdminPassForm({ currentPass: '', newPass: '', confirmPass: '' });
+        setAdminPassState({ loading: false });
+        setShowAdminPassModal(true);
+    };
+
+    const handleChangeAdminAccessPassword = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!adminPassForm.currentPass.trim()) {
+            setAdminPassState({ loading: false, error: 'Informe a senha atual.' });
+            return;
+        }
+        if (adminPassForm.newPass.trim().length < 4) {
+            setAdminPassState({ loading: false, error: 'A nova senha deve ter pelo menos 4 caracteres.' });
+            return;
+        }
+        if (adminPassForm.newPass !== adminPassForm.confirmPass) {
+            setAdminPassState({ loading: false, error: 'A confirmação da nova senha não confere.' });
+            return;
+        }
+
+        setAdminPassState({ loading: true });
+        try {
+            const validCurrent = await verifyAdminLogin('admin', adminPassForm.currentPass);
+            if (!validCurrent) {
+                setAdminPassState({ loading: false, error: 'Senha atual incorreta.' });
+                return;
+            }
+            const ok = await updateAdminPassword(adminPassForm.newPass.trim());
+            if (!ok) {
+                setAdminPassState({ loading: false, error: 'Falha ao atualizar a senha no banco de dados.' });
+                return;
+            }
+            setAdminPassForm({ currentPass: '', newPass: '', confirmPass: '' });
+            setAdminPassState({ loading: false, success: 'Senha de acesso alterada com sucesso! Use a nova senha no próximo login.' });
+        } catch (err: any) {
+            setAdminPassState({ loading: false, error: err?.message || 'Erro ao alterar a senha.' });
+        }
+    };
 
     const [projectionMonths, setProjectionMonths] = useState<number>(1);
     const [statsReferenceDate, setStatsReferenceDate] = useState<number>(() => {
@@ -3027,6 +3072,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                     </div>
                 </div>
                 <div className="flex items-center gap-2">
+                    <button
+                        type="button"
+                        onClick={openAdminPassModal}
+                        className="flex items-center gap-1.5 text-indigo-600 dark:text-indigo-300 bg-indigo-50 dark:bg-slate-800 hover:bg-indigo-100 px-3 py-2.5 rounded-xl font-bold text-xs uppercase transition-all"
+                        title="Alterar senha de acesso ao Painel Administrativo"
+                    >
+                        <Key size={15} />
+                        <span className="hidden sm:inline">Senha Admin</span>
+                    </button>
                     <button onClick={() => setDarkMode(!darkMode)} className="p-2.5 rounded-xl bg-indigo-50 dark:bg-slate-800 text-indigo-600">
                         {darkMode ? <Sun size={20} /> : <Moon size={20} />}
                     </button>
@@ -4770,6 +4824,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                         <div className="w-full max-w-sm space-y-4 pb-32">
                             <h2 className="text-2xl font-black text-red-600">Zona de Segurança</h2>
 
+                            {/* Senha de Acesso Admin */}
+                            <div className="bg-white dark:bg-slate-800 p-6 rounded-3xl space-y-3 text-left border border-indigo-100 dark:border-slate-700 shadow-sm">
+                                <p className="text-xs font-black uppercase text-indigo-600 tracking-widest">Acesso Administrativo</p>
+                                <p className="text-xs text-gray-500 dark:text-gray-400">Altere a senha usada para entrar no Painel Admin (usuário <span className="font-mono font-bold">admin</span>).</p>
+                                <button
+                                    type="button"
+                                    onClick={openAdminPassModal}
+                                    className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-black py-3 rounded-2xl text-xs uppercase shadow-md transition-all flex items-center justify-center gap-2"
+                                >
+                                    <Key size={15} />
+                                    Trocar Senha do Painel Admin
+                                </button>
+                            </div>
+
                             {/* Demo Credential Update Section */}
                             <div className="bg-indigo-50 dark:bg-slate-800 p-6 rounded-3xl space-y-4 text-left border border-indigo-100">
                                 <p className="text-xs font-black uppercase text-indigo-600 tracking-widest">Credenciais Demo (6789)</p>
@@ -4966,6 +5034,93 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                 )}
 
             </main>
+
+            {showAdminPassModal && (
+                <div className="fixed inset-0 z-[115] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
+                    <div className="bg-white dark:bg-slate-900 w-full max-w-sm rounded-[2rem] p-6 shadow-2xl space-y-4 border border-indigo-100 dark:border-slate-700">
+                        <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-2.5">
+                                <div className="p-2.5 rounded-2xl bg-indigo-50 dark:bg-indigo-900/40 text-indigo-600 dark:text-indigo-300">
+                                    <Key size={18} />
+                                </div>
+                                <div>
+                                    <h3 className="text-base font-black text-gray-900 dark:text-white leading-none">Trocar Senha Admin</h3>
+                                    <p className="text-[11px] font-bold text-gray-400 mt-1">Login: admin</p>
+                                </div>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowAdminPassModal(false)}
+                                className="p-2 hover:bg-gray-100 dark:hover:bg-slate-800 rounded-full transition-colors"
+                            >
+                                <X size={18} className="text-gray-400" />
+                            </button>
+                        </div>
+
+                        <form onSubmit={handleChangeAdminAccessPassword} className="space-y-3">
+                            <div>
+                                <label className="text-[10px] font-black uppercase text-gray-400 ml-1">Senha Atual</label>
+                                <input
+                                    type="password"
+                                    value={adminPassForm.currentPass}
+                                    onChange={(e) => setAdminPassForm(prev => ({ ...prev, currentPass: e.target.value }))}
+                                    placeholder="Digite a senha atual"
+                                    className="w-full mt-1 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl px-4 py-2.5 text-sm font-bold text-gray-900 dark:text-white outline-none focus:border-indigo-500"
+                                />
+                            </div>
+                            <div>
+                                <label className="text-[10px] font-black uppercase text-gray-400 ml-1">Nova Senha</label>
+                                <input
+                                    type="password"
+                                    value={adminPassForm.newPass}
+                                    onChange={(e) => setAdminPassForm(prev => ({ ...prev, newPass: e.target.value }))}
+                                    placeholder="Mínimo 4 caracteres"
+                                    className="w-full mt-1 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl px-4 py-2.5 text-sm font-bold text-gray-900 dark:text-white outline-none focus:border-indigo-500"
+                                />
+                            </div>
+                            <div>
+                                <label className="text-[10px] font-black uppercase text-gray-400 ml-1">Confirmar Nova Senha</label>
+                                <input
+                                    type="password"
+                                    value={adminPassForm.confirmPass}
+                                    onChange={(e) => setAdminPassForm(prev => ({ ...prev, confirmPass: e.target.value }))}
+                                    placeholder="Repita a nova senha"
+                                    className="w-full mt-1 bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 rounded-xl px-4 py-2.5 text-sm font-bold text-gray-900 dark:text-white outline-none focus:border-indigo-500"
+                                />
+                            </div>
+
+                            {adminPassState.error && (
+                                <div className="p-3 rounded-xl bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-xs font-bold">
+                                    {adminPassState.error}
+                                </div>
+                            )}
+                            {adminPassState.success && (
+                                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-bold">
+                                    {adminPassState.success}
+                                </div>
+                            )}
+
+                            <div className="flex gap-2 pt-2">
+                                <button
+                                    type="button"
+                                    onClick={() => setShowAdminPassModal(false)}
+                                    className="flex-1 py-2.5 rounded-xl bg-gray-100 dark:bg-slate-800 text-gray-600 dark:text-gray-300 text-xs font-black uppercase"
+                                >
+                                    Fechar
+                                </button>
+                                <button
+                                    type="submit"
+                                    disabled={adminPassState.loading}
+                                    className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black uppercase flex items-center justify-center gap-1.5 disabled:opacity-50"
+                                >
+                                    {adminPassState.loading ? <Loader2 size={14} className="animate-spin" /> : <Key size={14} />}
+                                    {adminPassState.loading ? 'Salvando...' : 'Salvar Senha'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
 
             {showAdminVikiTvModal && adminVikiTvTarget && (
                 <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
