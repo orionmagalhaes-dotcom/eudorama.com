@@ -3014,17 +3014,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                 : 'Dorameira';
         const formattedDate = expiryDate.toLocaleDateString('pt-BR');
 
+        const pixCpfNote = '\n\n💡 *Lembrete:* Só para te avisar com carinho que agora a nossa chave Pix é o CPF: 02446198325 💜';
         let message = '';
         if (daysLeft < 0) {
             const diasVencido = Math.abs(daysLeft);
             const textoDias = diasVencido === 1 ? 'ontem' : `há ${diasVencido} dias`;
-            message = `Olá, ${displayName}! Tudo bem? Passando com carinho para lembrar que sua assinatura do *${service}* encerrou (${textoDias}, dia ${formattedDate}). Sabemos como a rotina é corrida! Se você quiser renovar para continuar assistindo seus doramas favoritos sem interrupções, estamos à disposição por aqui. Se já realizou o pagamento, por favor desconsidere este aviso! 🌸✨`;
+            message = `Olá, ${displayName}! Tudo bem? Passando com carinho para lembrar que sua assinatura do *${service}* encerrou (${textoDias}, dia ${formattedDate}). Sabemos como a rotina é corrida! Se você quiser renovar para continuar assistindo seus doramas favoritos sem interrupções, estamos à disposição por aqui. Se já realizou o pagamento, por favor desconsidere este aviso! 🌸✨${pixCpfNote}`;
         } else if (daysLeft === 0) {
-            message = `Olá, ${displayName}! Tudo bem? Passando para te lembrar que a sua assinatura do *${service}* vence hoje (${formattedDate}). Quer renovar hoje para manter seu acesso ativo e não perder seus episódios favoritos? Se já efetuou o pagamento, pode desconsiderar esta mensagem. Se precisar de ajuda, estou por aqui! 🍿✨`;
+            message = `Olá, ${displayName}! Tudo bem? Passando para te lembrar que a sua assinatura do *${service}* vence hoje (${formattedDate}). Quer renovar hoje para manter seu acesso ativo e não perder seus episódios favoritos? Se já efetuou o pagamento, pode desconsiderar esta mensagem. Se precisar de ajuda, estou por aqui! 🍿✨${pixCpfNote}`;
         } else if (daysLeft === 1) {
-            message = `Olá, ${displayName}! Tudo bem com você? ✨ Passando com carinho para lembrar que a sua assinatura do *${service}* vence amanhã, dia ${formattedDate}. É apenas um lembrete para você poder se programar com calma! Se precisar de qualquer informação ou tiver alguma dúvida, estamos à disposição por aqui. Tenha um ótimo dia e bons doramas! 🌸✨`;
+            message = `Olá, ${displayName}! Tudo bem com você? ✨ Passando com carinho para lembrar que a sua assinatura do *${service}* vence amanhã, dia ${formattedDate}. É apenas um lembrete para você poder se programar com calma! Se precisar de qualquer informação ou tiver alguma dúvida, estamos à disposição por aqui. Tenha um ótimo dia e bons doramas! 🌸✨${pixCpfNote}`;
         } else {
-            message = `Olá, ${displayName}! Tudo bem com você? ✨ Passando apenas para te avisar com carinho que a sua assinatura do *${service}* vence no dia ${formattedDate} (daqui a ${daysLeft} dias). É apenas um lembrete para você poder se organizar com calma! Se tiver qualquer dúvida ou precisar de algo, estamos sempre à disposição por aqui. Tenha um ótimo dia e aproveite seus doramas! 🌸🍿`;
+            message = `Olá, ${displayName}! Tudo bem com você? ✨ Passando apenas para te avisar com carinho que a sua assinatura do *${service}* vence no dia ${formattedDate} (daqui a ${daysLeft} dias). É apenas um lembrete para você poder se organizar com calma! Se tiver qualquer dúvida ou precisar de algo, estamos sempre à disposição por aqui. Tenha um ótimo dia e aproveite seus doramas! 🌸🍿${pixCpfNote}`;
         }
 
         window.open(`https://wa.me/55${cleanPhone}?text=${encodeURIComponent(message)}`, '_blank');
