@@ -465,11 +465,9 @@ async function finalizePaymentReplyAndNotify(
   await replyPrivate(event, buildFriendlyThankYou(client, renewedItems, amount));
 
   const recipientLabel = recipientName
-    ? /iohanna/i.test(recipientName)
-      ? 'Iohanna Brena'
-      : /orion/i.test(recipientName)
-        ? 'Orion Saimon'
-        : recipientName
+    ? /orion/i.test(recipientName)
+      ? 'Orion Saimon'
+      : recipientName
     : null;
 
   try {
@@ -686,8 +684,8 @@ async function handleReceiptMedia(event: IncomingWhatsAppMessageEvent, client: a
   if (processedReceiptKeys.has(mediaKey)) return true;
 
   const prompt = `Analise este arquivo (imagem/print ou PDF) enviado no WhatsApp.
-1. "isValidReceipt": true SOMENTE se for comprovante de pagamento/PIX/transferência concluído E o recebedor/favorecido for "Orion Saimon Magalhães Costa" (ou Orion Saimon/Magalhaes) ou "Iohanna Brena" (ou Iohanna).
-2. "recipientName": indique exatamente "Orion Saimon" ou "Iohanna Brena" conforme quem recebeu o valor no comprovante (ou o nome completo exibido no campo recebedor/favorecido).
+1. "isValidReceipt": true SOMENTE se for comprovante de pagamento/PIX/transferência concluído E o recebedor/favorecido for "Orion Saimon Magalhães Costa" (ou Orion Saimon/Magalhaes).
+2. "recipientName": indique exatamente "Orion Saimon" conforme quem recebeu o valor no comprovante (ou o nome completo exibido no campo recebedor/favorecido).
 3. "amount": valor numérico pago em reais (ex: 24.90).
 4. "payerName": nome do pagador/remetente, se visível.
 JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": string|null, "amount": number|null}`;

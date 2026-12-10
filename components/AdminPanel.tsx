@@ -646,15 +646,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
     const [periodCosts, setPeriodCosts] = useState<{
         accounts: number;
         orionAccounts: number;
-        iohannaAccounts: number;
         adSpend: number;
         orionAdSpend: number;
-        iohannaAdSpend: number;
         days: number;
-    }>({ accounts: 0, orionAccounts: 0, iohannaAccounts: 0, adSpend: 0, orionAdSpend: 0, iohannaAdSpend: 0, days: 0 });
+    }>({ accounts: 0, orionAccounts: 0, adSpend: 0, orionAdSpend: 0, days: 0 });
     const [totalPeriod, setTotalPeriod] = useState(0);
     const [orionPeriod, setOrionPeriod] = useState(0);
-    const [iohannaPeriod, setIohannaPeriod] = useState(0);
     const [hasConsulted, setHasConsulted] = useState(false);
     const [showIndividualAccounts, setShowIndividualAccounts] = useState(false);
 
@@ -916,7 +913,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         const allExpiringAccounts: any[] = [];
         let globalSum = 0;
         let orionPeriodRevenue = 0;
-        let iohannaPeriodRevenue = 0;
 
         activeClients.forEach(client => {
             const subs = normalizeSubscriptions(client.subscriptions, client.duration_months);
@@ -934,7 +930,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                     const price = getServicePrice(sName, duration);
                     const split = getRevenueSplit(sName);
                     const orionShare = price * split.orion;
-                    const iohannaShare = price * split.iohanna;
                     const daysLeft = getDaysRemaining(new Date(expiry));
 
                     // Credencial vinculada
@@ -958,7 +953,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                         daysRemaining: daysLeft,
                         price,
                         orionRevenue: orionShare,
-                        iohannaRevenue: iohannaShare,
                         isMonthly: duration === 1,
                         assignedCredentialEmail: assignedEmail,
                         clientRef: client
@@ -989,7 +983,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                     clientMap[client.phone_number].totalUser += price;
                     globalSum += price;
                     orionPeriodRevenue += orionShare;
-                    iohannaPeriodRevenue += iohannaShare;
                 }
             });
         });
@@ -998,7 +991,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         const expiringAccounts: any[] = [];
         let totalAccCost = 0;
         let orionAccCost = 0;
-        let iohannaAccCost = 0;
 
         credentials.forEach(cred => {
             if (!cred.isVisible) return;
@@ -1008,7 +1000,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                 const cost = getAccountCost(cred.service);
                 const split = getCostSplit(cred.service);
                 const orionShare = cost * split.orion;
-                const iohannaShare = cost * split.iohanna;
 
                 expiringAccounts.push({
                     id: cred.id,
@@ -1017,22 +1008,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                     expiryDate: expiry,
                     daysRemaining: getAccountDaysRemaining(cred.publishedAt, cred.service),
                     cost,
-                    orionCost: orionShare,
-                    iohannaCost: iohannaShare
+                    orionCost: orionShare
                 });
 
                 totalAccCost += cost;
                 orionAccCost += orionShare;
-                iohannaAccCost += iohannaShare;
             }
         });
 
-        // 3. Gastos com anúncios proporcionais aos dias do período
+        // 3. Gastos com anúncios proporcionais aos dias do período (100% Orion)
         const diffMs = end.getTime() - start.getTime();
         const periodDays = Math.max(1, Math.round(diffMs / (1000 * 60 * 60 * 24)));
         const periodAdSpend = adSpendEnabled ? (adSpendPerDay * periodDays) : 0;
-        const orionAdSpendPeriod = periodAdSpend * 0.70;
-        const iohannaAdSpendPeriod = periodAdSpend * 0.30;
+        const orionAdSpendPeriod = periodAdSpend;
 
         // Ordenações
         allExpiringAccounts.sort((a, b) => a.expiry.getTime() - b.expiry.getTime());
@@ -1044,14 +1032,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         setPeriodAccounts(expiringAccounts);
         setTotalPeriod(globalSum);
         setOrionPeriod(orionPeriodRevenue);
-        setIohannaPeriod(iohannaPeriodRevenue);
         setPeriodCosts({
             accounts: totalAccCost,
             orionAccounts: orionAccCost,
-            iohannaAccounts: iohannaAccCost,
             adSpend: periodAdSpend,
             orionAdSpend: orionAdSpendPeriod,
-            iohannaAdSpend: iohannaAdSpendPeriod,
             days: periodDays
         });
         setHasConsulted(true);
@@ -1473,9 +1458,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
 
         SERVICES.forEach(s => serviceBreakdown[s] = { count: 0, monthlyCount: 0, revenue: 0, pending: 0 });
 
-        // Admin revenue tracking
+        // Admin revenue tracking (100% Orion)
         let orionRevenue = 0;
-        let iohannaRevenue = 0;
 
         // Count active monthly subscriptions for revenue
         activeClients.forEach(client => {
@@ -1500,10 +1484,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                         grossRevenue += price;
                         serviceBreakdown[sName].revenue += price;
 
-                        // Calculate admin revenue split
+                        // 100% Orion
                         const split = getRevenueSplit(sName);
                         orionRevenue += price * split.orion;
-                        iohannaRevenue += price * split.iohanna;
                     } else {
                         pendingRevenue += price;
                         serviceBreakdown[sName].pending += price;
@@ -1519,7 +1502,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         const accountCosts: Record<string, { count: number, cycleCost: number, cycleDays: number, monthlyCostPerAccount: number, totalCost: number }> = {};
         let totalAccountCosts = 0;
         let orionCosts = 0;
-        let iohannaCosts = 0;
 
         credentials.forEach(cred => {
             if (!cred.isVisible) return;
@@ -1536,22 +1518,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                 accountCosts[serviceName].totalCost += monthlyCost;
                 totalAccountCosts += monthlyCost;
 
-                // Calculate cost split per admin
                 const split = getCostSplit(serviceName);
                 orionCosts += monthlyCost * split.orion;
-                iohannaCosts += monthlyCost * split.iohanna;
             }
         });
 
-        // --- AD SPEND ---
+        // --- AD SPEND (100% Orion) ---
         const monthlyAdSpend = adSpendEnabled ? adSpendPerDay * DAYS_IN_MONTH : 0;
-        // Ad spend split: Orion 70%, Iohanna 30%
-        const orionAdSpend = monthlyAdSpend * 0.70;
-        const iohannaAdSpend = monthlyAdSpend * 0.30;
+        const orionAdSpend = monthlyAdSpend;
 
         // --- NET PROFIT ---
         const orionProfit = orionRevenue - orionCosts - orionAdSpend;
-        const iohannaProfit = iohannaRevenue - iohannaCosts - iohannaAdSpend;
         const totalProfit = grossRevenue - totalAccountCosts - monthlyAdSpend;
 
         // Count new and lost subscriptions from HISTORY LOGS since reset date
@@ -1592,7 +1569,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             serviceBreakdown,
             projection,
             averageTicket: avgTicket,
-            // NEW: Costs and Admin splits
+            // Costs & Orion 100%
             accountCosts,
             totalAccountCosts,
             monthlyAdSpend,
@@ -1602,12 +1579,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                 costs: orionCosts,
                 adSpend: orionAdSpend,
                 profit: orionProfit
-            },
-            iohanna: {
-                revenue: iohannaRevenue,
-                costs: iohannaCosts,
-                adSpend: iohannaAdSpend,
-                profit: iohannaProfit
             }
         };
     }, [clients, projectionMonths, statsReferenceDate, historyLogs, credentials, adSpendEnabled, adSpendPerDay]);
@@ -3333,16 +3304,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                             </div>
                                         </div>
 
-                                        {/* ADMIN SPLIT - PERÍODO */}
-                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
-                                            {/* ORION */}
+                                        {/* ORION 100% - PERÍODO */}
+                                        <div className="pt-2">
                                             <div className="bg-white/10 rounded-2xl p-4 space-y-2">
                                                 <div className="flex items-center justify-between">
                                                     <div className="flex items-center gap-2">
                                                         <div className="w-8 h-8 bg-blue-500 rounded-xl flex items-center justify-center text-white font-black text-sm">O</div>
                                                         <span className="font-black text-sm">Orion</span>
                                                     </div>
-                                                    <span className="text-[9px] font-bold uppercase text-indigo-200">70% Viki, Kocowa, IQIYI, DramaBox | Paga IQIYI (100%) + Viki (70%)</span>
+                                                    <span className="text-[9px] font-bold uppercase text-indigo-200">100% das receitas e 100% dos gastos</span>
                                                 </div>
                                                 <div className="grid grid-cols-3 gap-2 text-center">
                                                     <div>
@@ -3356,31 +3326,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                     <div className="bg-white/10 rounded-xl py-1">
                                                         <p className="text-[8px] font-bold text-emerald-200 uppercase">Líquido</p>
                                                         <p className="font-black text-sm text-emerald-300">R$ {formatCurrency(orionPeriod - periodCosts.orionAccounts - periodCosts.orionAdSpend)}</p>
-                                                    </div>
-                                                </div>
-                                            </div>
-
-                                            {/* IOHANNA */}
-                                            <div className="bg-white/10 rounded-2xl p-4 space-y-2">
-                                                <div className="flex items-center justify-between">
-                                                    <div className="flex items-center gap-2">
-                                                        <div className="w-8 h-8 bg-pink-500 rounded-xl flex items-center justify-center text-white font-black text-sm">I</div>
-                                                        <span className="font-black text-sm">Iohanna</span>
-                                                    </div>
-                                                    <span className="text-[9px] font-bold uppercase text-pink-200">70% WeTV, Youku | Paga Viki (30%)</span>
-                                                </div>
-                                                <div className="grid grid-cols-3 gap-2 text-center">
-                                                    <div>
-                                                        <p className="text-[8px] font-bold text-indigo-200 uppercase">Receita</p>
-                                                        <p className="font-bold text-sm">R$ {formatCurrency(iohannaPeriod)}</p>
-                                                    </div>
-                                                    <div>
-                                                        <p className="text-[8px] font-bold text-indigo-200 uppercase">Custos</p>
-                                                        <p className="font-bold text-sm text-red-300">- R$ {formatCurrency(periodCosts.iohannaAccounts + periodCosts.iohannaAdSpend)}</p>
-                                                    </div>
-                                                    <div className="bg-white/10 rounded-xl py-1">
-                                                        <p className="text-[8px] font-bold text-emerald-200 uppercase">Líquido</p>
-                                                        <p className="font-black text-sm text-emerald-300">R$ {formatCurrency(iohannaPeriod - periodCosts.iohannaAccounts - periodCosts.iohannaAdSpend)}</p>
                                                     </div>
                                                 </div>
                                             </div>
@@ -3492,7 +3437,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                                 <th className="px-3 py-3">Aplicativo</th>
                                                                 <th className="px-3 py-3">Cliente / Contato</th>
                                                                 <th className="px-3 py-3 text-right">Valor</th>
-                                                                <th className="px-3 py-3 text-center">Divisão</th>
                                                                 <th className="px-3 py-3 text-right">Ação</th>
                                                             </tr>
                                                         </thead>
@@ -3563,15 +3507,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                                             <span className="font-black text-sm text-indigo-600 dark:text-indigo-400">
                                                                                 R$ {formatCurrency(acc.price)}
                                                                             </span>
-                                                                        </td>
-
-                                                                        {/* DIVISÃO */}
-                                                                        <td className="px-3 py-3 text-center whitespace-nowrap">
-                                                                            <div className="inline-flex items-center gap-1.5 text-[10px] font-bold bg-gray-50 dark:bg-slate-800 px-2 py-1 rounded-xl">
-                                                                                <span className="text-blue-600">O: R$ {formatCurrency(acc.orionRevenue)}</span>
-                                                                                <span className="text-gray-300">|</span>
-                                                                                <span className="text-pink-600">I: R$ {formatCurrency(acc.iohannaRevenue)}</span>
-                                                                            </div>
                                                                         </td>
 
                                                                         {/* AÇÕES */}
@@ -3729,7 +3664,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                                 <th className="px-3 py-2">Status</th>
                                                                 <th className="px-3 py-2 text-right">Custo Total</th>
                                                                 <th className="px-3 py-2 text-right">Orion</th>
-                                                                <th className="px-3 py-2 text-right">Iohanna</th>
                                                             </tr>
                                                         </thead>
                                                         <tbody className="divide-y divide-gray-100 dark:divide-slate-800">
@@ -3766,9 +3700,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                                     </td>
                                                                     <td className="px-3 py-3 text-right font-bold text-blue-600 text-xs">
                                                                         R$ {formatCurrency(acc.orionCost)}
-                                                                    </td>
-                                                                    <td className="px-3 py-3 text-right font-bold text-pink-600 text-xs">
-                                                                        R$ {formatCurrency(acc.iohannaCost)}
                                                                     </td>
                                                                 </tr>
                                                             ))}
@@ -3884,7 +3815,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                     <div className="flex flex-col gap-1">
                                         <h3 className="text-xl font-black text-gray-900 dark:text-white">💰 Custos das Contas</h3>
                                         <p className="text-xs font-bold text-red-400 uppercase tracking-widest">
-                                            Gastos com apps: IQIYI (R$ 10 Orion) e Viki Pass (R$ 40 - 70% Orion / 30% Iohanna)
+                                            Gastos com apps: IQIYI (R$ 10 Orion 100%) e Viki Pass (R$ 40 Orion 100%)
                                         </p>
                                     </div>
                                     <button
@@ -3991,11 +3922,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                                         {cost > 0 ? `R$ ${formatCurrency(cost)}` : 'R$ 0,00'}
                                                                     </td>
                                                                     <td className="px-3 py-2.5 text-right text-xs font-bold text-gray-500">
-                                                                        {cost === 0
-                                                                            ? '-'
-                                                                            : split.orion === 1
-                                                                            ? 'Orion 100%'
-                                                                            : `Orion ${(split.orion * 100).toFixed(0)}% / Iohanna ${(split.iohanna * 100).toFixed(0)}%`}
+                                                                        {cost === 0 ? '-' : 'Orion 100%'}
                                                                     </td>
                                                                 </tr>
                                                             );
@@ -4041,75 +3968,45 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                     <p className="text-2xl font-black text-amber-700 dark:text-amber-300">R$ {formatCurrency(financeStats.monthlyAdSpend)}</p>
                                 </div>
                                 <div className="bg-gray-50 dark:bg-slate-800 p-5 rounded-2xl flex flex-col justify-center">
-                                    <p className="text-[10px] font-black uppercase text-gray-400">Divisão por Admin</p>
+                                    <p className="text-[10px] font-black uppercase text-gray-400">Responsável (100%)</p>
                                     <p className="text-sm font-bold text-gray-600">Orion: R$ {formatCurrency(financeStats.orion.adSpend)}</p>
-                                    <p className="text-sm font-bold text-gray-600">Iohanna: R$ {formatCurrency(financeStats.iohanna.adSpend)}</p>
                                 </div>
                             </div>
                         </div>
 
-                        {/* DIVISÃO POR ADMINISTRADOR */}
+                        {/* RESULTADO ORION (100%) */}
                         <div className="bg-white dark:bg-slate-900 p-8 rounded-[2.5rem] border border-emerald-100 dark:border-emerald-900/20 shadow-sm space-y-6">
                             <div className="flex flex-col gap-1">
-                                <h3 className="text-xl font-black text-gray-900 dark:text-white">👥 Divisão por Administrador</h3>
-                                <p className="text-xs font-bold text-emerald-400 uppercase tracking-widest">Receitas, custos e lucro líquido de cada sócio</p>
+                                <h3 className="text-xl font-black text-gray-900 dark:text-white">💼 Resultado Financeiro (Orion)</h3>
+                                <p className="text-xs font-bold text-emerald-400 uppercase tracking-widest">100% das receitas e 100% dos gastos</p>
                             </div>
 
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                            <div className="grid grid-cols-1 gap-6">
                                 {/* ORION */}
                                 <div className="bg-gradient-to-br from-blue-50 to-indigo-50 dark:from-blue-900/20 dark:to-indigo-900/20 p-6 rounded-3xl border border-blue-100 dark:border-blue-800 space-y-4">
                                     <div className="flex items-center gap-3">
                                         <div className="w-12 h-12 bg-blue-600 rounded-2xl flex items-center justify-center text-white font-black text-lg shadow-lg">O</div>
                                         <div>
                                             <h4 className="font-black text-blue-900 dark:text-blue-100">Orion</h4>
-                                            <p className="text-[10px] font-bold text-blue-400 uppercase">70% Viki, Kocowa, IQIYI, DramaBox</p>
+                                            <p className="text-[10px] font-bold text-blue-400 uppercase">100% Receitas • 100% Custos e Anúncios</p>
                                         </div>
                                     </div>
                                     <div className="space-y-2">
                                         <div className="flex justify-between items-center p-3 bg-white/50 dark:bg-slate-800/50 rounded-xl">
-                                            <span className="text-xs font-bold text-gray-500">Receita</span>
+                                            <span className="text-xs font-bold text-gray-500">Receita (100%)</span>
                                             <span className="font-black text-emerald-600">+ R$ {formatCurrency(financeStats.orion.revenue)}</span>
                                         </div>
                                         <div className="flex justify-between items-center p-3 bg-white/50 dark:bg-slate-800/50 rounded-xl">
-                                            <span className="text-xs font-bold text-gray-500">Custos Contas (IQIYI 100% + Viki 70%)</span>
+                                            <span className="text-xs font-bold text-gray-500">Custos Contas (100%)</span>
                                             <span className="font-black text-red-500">- R$ {formatCurrency(financeStats.orion.costs)}</span>
                                         </div>
                                         <div className="flex justify-between items-center p-3 bg-white/50 dark:bg-slate-800/50 rounded-xl">
-                                            <span className="text-xs font-bold text-gray-500">Anúncios</span>
+                                            <span className="text-xs font-bold text-gray-500">Anúncios (100%)</span>
                                             <span className="font-black text-amber-500">- R$ {formatCurrency(financeStats.orion.adSpend)}</span>
                                         </div>
                                         <div className={`flex justify-between items-center p-4 rounded-xl ${financeStats.orion.profit >= 0 ? 'bg-emerald-100 dark:bg-emerald-900/30' : 'bg-red-100 dark:bg-red-900/30'}`}>
                                             <span className="text-xs font-black uppercase text-gray-600">Lucro Líquido</span>
                                             <span className={`font-black text-xl ${financeStats.orion.profit >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>R$ {formatCurrency(financeStats.orion.profit)}</span>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                {/* IOHANNA */}
-                                <div className="bg-gradient-to-br from-pink-50 to-purple-50 dark:from-pink-900/20 dark:to-purple-900/20 p-6 rounded-3xl border border-pink-100 dark:border-pink-800 space-y-4">
-                                    <div className="flex items-center gap-3">
-                                        <div className="w-12 h-12 bg-pink-600 rounded-2xl flex items-center justify-center text-white font-black text-lg shadow-lg">I</div>
-                                        <div>
-                                            <h4 className="font-black text-pink-900 dark:text-pink-100">Iohanna</h4>
-                                            <p className="text-[10px] font-bold text-pink-400 uppercase">70% Youku, WeTV</p>
-                                        </div>
-                                    </div>
-                                    <div className="space-y-2">
-                                        <div className="flex justify-between items-center p-3 bg-white/50 dark:bg-slate-800/50 rounded-xl">
-                                            <span className="text-xs font-bold text-gray-500">Receita</span>
-                                            <span className="font-black text-emerald-600">+ R$ {formatCurrency(financeStats.iohanna.revenue)}</span>
-                                        </div>
-                                        <div className="flex justify-between items-center p-3 bg-white/50 dark:bg-slate-800/50 rounded-xl">
-                                            <span className="text-xs font-bold text-gray-500">Custos Contas (Viki 30%)</span>
-                                            <span className="font-black text-red-500">- R$ {formatCurrency(financeStats.iohanna.costs)}</span>
-                                        </div>
-                                        <div className="flex justify-between items-center p-3 bg-white/50 dark:bg-slate-800/50 rounded-xl">
-                                            <span className="text-xs font-bold text-gray-500">Anúncios</span>
-                                            <span className="font-black text-amber-500">- R$ {formatCurrency(financeStats.iohanna.adSpend)}</span>
-                                        </div>
-                                        <div className={`flex justify-between items-center p-4 rounded-xl ${financeStats.iohanna.profit >= 0 ? 'bg-emerald-100 dark:bg-emerald-900/30' : 'bg-red-100 dark:bg-red-900/30'}`}>
-                                            <span className="text-xs font-black uppercase text-gray-600">Lucro Líquido</span>
-                                            <span className={`font-black text-xl ${financeStats.iohanna.profit >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>R$ {formatCurrency(financeStats.iohanna.profit)}</span>
                                         </div>
                                     </div>
                                 </div>
