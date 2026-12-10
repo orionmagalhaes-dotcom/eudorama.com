@@ -24,40 +24,14 @@ export const ACCOUNT_CYCLE_DAYS: Record<string, number> = {
     'Youku': 30,
 };
 
-// --- DIVISÃO DE CUSTOS (quem paga o quê) ---
-// O IQIYI custa 10 reais sendo todos pagos pelo Orion (100% Orion, 0% Iohanna)
-// O VIKI PASS custa 40 reais sendo 70% desse valor pago pelo Orion (70% Orion, 30% Iohanna)
-export const getCostSplit = (serviceName: string) => {
-    const s = serviceName.toLowerCase();
-    if (s.includes('iqiyi') || s.includes('iqyi')) {
-        return { orion: 1.0, iohanna: 0.0 };
-    }
-    if (s.includes('viki')) {
-        return { orion: 0.70, iohanna: 0.30 };
-    }
-    // Demais apps sem custos de assinatura de conta
-    return { orion: 0.50, iohanna: 0.50 };
+// --- DIVISÃO DE CUSTOS (100% Orion) ---
+export const getCostSplit = (_serviceName: string) => {
+    return { orion: 1.0, iohanna: 0.0 };
 };
 
-// --- DIVISÃO DE RECEITAS ---
-// Orion recebe 70% de: Viki Pass, Kocowa, IQIYI, DramaBox (Iohanna 30%)
-// Iohanna recebe 70% de: WeTV, Youku (Orion 30%)
-const ORION_70_REVENUE_SERVICES = ['viki', 'kocowa', 'iqiyi', 'iqyi', 'dramabox'];
-const IOHANNA_70_REVENUE_SERVICES = ['youku', 'wetv'];
-
-export const getRevenueSplit = (serviceName: string) => {
-    const s = serviceName.toLowerCase();
-
-    if (ORION_70_REVENUE_SERVICES.some(svc => s.includes(svc))) {
-        return { orion: 0.70, iohanna: 0.30 };
-    }
-
-    if (IOHANNA_70_REVENUE_SERVICES.some(svc => s.includes(svc))) {
-        return { orion: 0.30, iohanna: 0.70 };
-    }
-
-    // Default 50/50 para serviços não listados
-    return { orion: 0.50, iohanna: 0.50 };
+// --- DIVISÃO DE RECEITAS (100% Orion) ---
+export const getRevenueSplit = (_serviceName: string) => {
+    return { orion: 1.0, iohanna: 0.0 };
 };
 
 // --- GASTOS COM ANÚNCIOS ---

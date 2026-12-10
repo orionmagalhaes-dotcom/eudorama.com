@@ -38,9 +38,7 @@ import {
 } from './geminiClient.ts';
 import {
   getAdminSpeakerName,
-  IOHANNA_NOTIFY_PHONE,
   isAuthorizedAdminPhone,
-  mentionsNonMonthlyPlan,
   ORION_NOTIFY_PHONE
 } from './adminAccess.ts';
 import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
@@ -283,7 +281,7 @@ async function syncAdminHistoryFromSupabase(): Promise<void> {
 function getHistoryKeyForEvent(event: IncomingWhatsAppMessageEvent): string {
   const speaker = getAdminSpeakerName(event.phoneDigits, event.fromMe);
   if (speaker === 'Orion' || event.fromMe) return 'orion';
-  return String(event.phoneDigits || event.jid || 'iohanna');
+  return String(event.phoneDigits || event.jid || 'orion');
 }
 
 function getSenderHistory(event: IncomingWhatsAppMessageEvent): SelfChatTurn[] {
@@ -454,51 +452,22 @@ export async function notifyAdminPaymentSplit(params: {
     const myPhone = String(status.userPhone || '').replace(/\D/g, '');
     if (status.state !== 'connected' || !myPhone) return;
 
-    const { clientName, phoneNumber, amount, isNewClient, isPromotional, recipientName, durationMonths = 1, items } = params;
+    const { clientName, phoneNumber, amount, isNewClient, isPromotional, recipientName, items } = params;
     const recipientLabel = recipientName
-      ? /iohanna/i.test(recipientName)
-        ? 'Iohanna Brena'
-        : /orion/i.test(recipientName)
-          ? 'Orion Saimon'
-          : recipientName
+      ? /orion/i.test(recipientName)
+        ? 'Orion Saimon'
+        : recipientName
       : 'Não identificado no comprovante';
-    const totalExpected = items.reduce((acc, i) => acc + (i.expectedPrice || getServicePrice(i.serviceName, 1)), 0);
-
-    let orionTotal = 0;
-    let iohannaTotal = 0;
-    const itemLines: string[] = [];
-
-    for (const item of items) {
-      const basePrice = item.expectedPrice || getServicePrice(item.serviceName, 1);
-      const itemAmount = totalExpected > 0 ? Number(((basePrice / totalExpected) * amount).toFixed(2)) : Number((amount / Math.max(1, items.length)).toFixed(2));
-      const split = isPromotional ? { orion: 0.7, iohanna: 0.3 } : getRevenueSplit(item.serviceName);
-      const oVal = Number((itemAmount * split.orion).toFixed(2));
-      const iVal = Number((itemAmount - oVal).toFixed(2));
-      orionTotal += oVal;
-      iohannaTotal += iVal;
-      const pctLabel = `${Math.round(split.orion * 100)}%/${Math.round(split.iohanna * 100)}%`;
-      itemLines.push(`• *${item.serviceName}* (${pctLabel}): Orion ${fmtBrl(oVal)} | Iohanna ${fmtBrl(iVal)}`);
-    }
-
-    const repasseLine = /iohanna/i.test(recipientName || '')
-      ? `💸 *Repasse:* Iohanna deve enviar *${fmtBrl(orionTotal)}* para Orion.`
-      : /orion/i.test(recipientName || '')
-        ? `💸 *Repasse:* Orion deve enviar *${fmtBrl(iohannaTotal)}* para Iohanna.`
-        : '';
+    const appNames = items.map((item) => `• *${item.serviceName}*`);
 
     const msg = [
       `💰 *Pagamento Confirmado!* (${isNewClient ? 'Cliente Novo' : 'Renovação'})`,
       `👤 *Cliente:* ${clientName || 'Sem nome'} (${phoneNumber})`,
-      `💵 *Valor pago:* *${fmtBrl(amount)}*`,
+      `💵 *Valor pago:* *${fmtBrl(amount)}* (100% Orion)`,
       `🏦 *Recebido por:* *${recipientLabel}*`,
-      `🏷️ *Regra:* ${isPromotional ? 'Promocional (70% Orion / 30% Iohanna)' : 'Padrão por app'}`,
+      ...(isPromotional ? [`🏷️ *Tipo:* Promocional`] : []),
       ``,
-      ...itemLines,
-      ``,
-      `📊 *Resumo da Divisão:*`,
-      `• *Orion:* *${fmtBrl(orionTotal)}*`,
-      `• *Iohanna:* *${fmtBrl(iohannaTotal)}*`,
-      ...(repasseLine ? [repasseLine] : [])
+      ...appNames
     ].join('\n');
 
     registerSentSelfText(msg);
@@ -506,22 +475,8 @@ export async function notifyAdminPaymentSplit(params: {
     if (sendRes.messageId) {
       registerSentSelfText(msg, sendRes.messageId);
     }
-
-    // Envia também para a Iohanna (respeitando a restrição de contas apenas mensais)
-    const isSameAsMyPhone = getPhoneDigitsVariants(myPhone).some((v) =>
-      getPhoneDigitsVariants(IOHANNA_NOTIFY_PHONE).includes(v)
-    );
-    if (durationMonths <= 1 && !isSameAsMyPhone) {
-      const iohannaRes = await sendWhatsAppTextMessage(IOHANNA_NOTIFY_PHONE, msg);
-      if (iohannaRes.messageId) {
-        registerSentSelfText(msg, iohannaRes.messageId);
-      }
-      if (!iohannaRes.success) {
-        console.warn(`[Admin Self IA] ⚠️ Falha ao notificar Iohanna (${IOHANNA_NOTIFY_PHONE}): ${iohannaRes.error || 'erro'}`);
-      }
-    }
   } catch (err: any) {
-    console.warn('[Admin Self IA] Falha ao notificar divisão de pagamento:', err?.message || err);
+    console.warn('[Admin Self IA] Falha ao notificar pagamento:', err?.message || err);
   }
 }
 
@@ -951,8 +906,9 @@ function computeVerifiedSalesForRange(params: {
       if (isEndingToday && daysLeft < 15 && startKey !== endDateKey) continue;
 
       const price = getServicePrice(sName, 1);
-      const promo3m = Boolean(c.game_progress?._promo_3m_plan);
-      const split = promo3m ? { orion: 0.7, iohanna: 0.3 } : getRevenueSplit(sName);
+      const promo3m = false;
+      const split = getRevenueSplit(sName);
+      void promo3m;
       const oGross = Number((price * split.orion).toFixed(2));
       const iGross = Number((price - oGross).toFixed(2));
 
@@ -1021,8 +977,9 @@ function computeVerifiedSalesForRange(params: {
 
       const sName = CANONICAL_TO_NAME[canonical] || canonical;
       const price = getServicePrice(sName, 1);
-      const promo3m = Boolean(c.game_progress?._promo_3m_plan);
-      const split = promo3m ? { orion: 0.7, iohanna: 0.3 } : getRevenueSplit(sName);
+      const promo3m = false;
+      const split = getRevenueSplit(sName);
+      void promo3m;
       const oGross = Number((price * split.orion).toFixed(2));
       const iGross = Number((price - oGross).toFixed(2));
 
@@ -1197,8 +1154,7 @@ async function buildLiveFinanceSnapshot(onlyMonthly = false) {
       const price = getServicePrice(sName, 1);
       const expiry = calculateExpiry(startDate, duration);
       const daysLeft = getDaysRemaining(expiry);
-      const promoActive = isPromo3mSub(client.game_progress, sName, duration, expiry);
-      const split = promoActive ? { orion: 0.7, iohanna: 0.3 } : getRevenueSplit(sName);
+      const split = getRevenueSplit(sName);
 
       if (!Number.isNaN(startMs) && startMs < earliestStartMs) {
         earliestStartMs = startMs;
@@ -1508,7 +1464,7 @@ function parseRequestedDateRange(question: string): { startDateKey: string; endD
 
 type AdminToolCtx = {
   event: IncomingWhatsAppMessageEvent;
-  speakerName: 'Orion' | 'Iohanna';
+  speakerName: 'Orion';
   onlyMonthly: boolean;
 };
 
@@ -1637,7 +1593,7 @@ async function resolveClientForTool(params: {
   return { ok: true, client };
 }
 
-function buildAdminToolDeclarations(speakerName: 'Orion' | 'Iohanna'): GeminiFunctionDeclaration[] {
+function buildAdminToolDeclarations(speakerName: 'Orion'): GeminiFunctionDeclaration[] {
   const appsEnum = ['viki', 'iqiyi', 'wetv', 'kocowa', 'dramabox', 'youku'];
   const baseTools: GeminiFunctionDeclaration[] = [
     {
@@ -1856,7 +1812,7 @@ function buildAdminToolDeclarations(speakerName: 'Orion' | 'Iohanna'): GeminiFun
     },
     {
       name: 'get_finance_report',
-      description: 'Calcula e retorna dados financeiros oficiais e exatos: faturamento mensal atual, vendas/renovações de hoje/ontem/data ou período, valores a receber nos próximos X dias, e cálculo de comissão Orion/Iohanna.',
+      description: 'Calcula e retorna dados financeiros oficiais e exatos: faturamento mensal atual, vendas/renovações de hoje/ontem/data ou período, e valores a receber nos próximos X dias (100% Orion).',
       parameters: {
         type: 'OBJECT',
         properties: {
@@ -2963,26 +2919,15 @@ async function executeAdminToolCall(
 
       if (mode === 'commission') {
         const appKeys = (Array.isArray(args.apps) ? args.apps : []).map((a) => getCanonicalServiceKey(a)).filter(Boolean);
-        if (appKeys.length === 0) return { ok: false, error: 'MISSING_APPS', message: 'Informe os apps para calcular a divisão.' };
+        if (appKeys.length === 0) return { ok: false, error: 'MISSING_APPS', message: 'Informe os apps para calcular os valores.' };
         let totalGross = 0;
-        let totalOrion = 0;
-        let totalIohanna = 0;
         const breakdown = appKeys.map((k) => {
           const name = CANONICAL_TO_NAME[k] || k;
           const price = getServicePrice(name, 1);
-          const split = args.splitPrimary
-            ? { orion: Number(args.splitPrimary) / 100, iohanna: Number(args.splitSecondary || 100 - Number(args.splitPrimary)) / 100 }
-            : args.isPromotional
-              ? { orion: 0.7, iohanna: 0.3 }
-              : getRevenueSplit(name);
-          const oVal = Number((price * split.orion).toFixed(2));
-          const iVal = Number((price - oVal).toFixed(2));
           totalGross += price;
-          totalOrion += oVal;
-          totalIohanna += iVal;
-          return { service: name, price, orion: oVal, iohanna: iVal };
+          return { service: name, price, orion: price };
         });
-        return { ok: true, mode, breakdown, totalGross: Number(totalGross.toFixed(2)), totalOrion: Number(totalOrion.toFixed(2)), totalIohanna: Number(totalIohanna.toFixed(2)) };
+        return { ok: true, mode, breakdown, totalGross: Number(totalGross.toFixed(2)), totalOrion: Number(totalGross.toFixed(2)) };
       }
 
       if (mode === 'receivables') {
@@ -2994,8 +2939,7 @@ async function executeAdminToolCall(
           days,
           count: win.count,
           gross: win.gross,
-          orion: win.orion,
-          iohanna: win.iohanna,
+          orion: win.gross,
           items: args.includeClientList ? win.items.slice(0, 40) : undefined
         };
       }
@@ -3023,8 +2967,8 @@ async function executeAdminToolCall(
           allClients: s.allClients,
           logs: logsForRange,
           totalAccountCosts: s.totalAccountCosts,
-          orionMonthlyCosts: s.orionCosts,
-          iohannaMonthlyCosts: s.iohannaCosts,
+          orionMonthlyCosts: s.totalAccountCosts,
+          iohannaMonthlyCosts: 0,
           onlyMonthly
         });
         return {
@@ -3037,13 +2981,10 @@ async function executeAdminToolCall(
           appCounts: period.appCounts,
           totalGross: period.totalGross,
           totalNet: period.totalNet,
-          orionGross: period.orionGross,
-          orionNet: period.orionNet,
-          iohannaGross: period.iohannaGross,
-          iohannaNet: period.iohannaNet,
+          orionGross: period.totalGross,
+          orionNet: period.totalNet,
           periodCost: period.periodCost,
-          orionCost: period.orionCost,
-          iohannaCost: period.iohannaCost,
+          orionCost: period.periodCost,
           items: args.includeClientList ? period.items.slice(0, 60) : undefined,
           newClients: args.includeClientList
             ? period.newClientsList.slice(0, 30).map((c: any) => ({ name: c.client_name, phone: c.phone_number }))
@@ -3061,12 +3002,9 @@ async function executeAdminToolCall(
         pendingRevenue: s.pendingRevenue,
         totalAccountCosts: s.totalAccountCosts,
         netProfitNoAds: s.netProfitNoAds,
-        orionGross: s.orionRevenue,
-        orionCosts: s.orionCosts,
-        orionNet: s.orionProfitNoAds,
-        iohannaGross: s.iohannaRevenue,
-        iohannaCosts: s.iohannaCosts,
-        iohannaNet: s.iohannaProfitNoAds,
+        orionGross: s.grossRevenue,
+        orionCosts: s.totalAccountCosts,
+        orionNet: s.netProfitNoAds,
         byApp: s.byApp,
         autoTrashed30dCount: s.autoTrashed30dCount,
         newClients30d: s.newClients30d,
@@ -3386,8 +3324,7 @@ async function executeAdminToolCall(
   }
 }
 
-function buildAdminSystemInstruction(speakerName: 'Orion' | 'Iohanna'): string {
-  const onlyMonthly = speakerName === 'Iohanna';
+function buildAdminSystemInstruction(speakerName: 'Orion'): string {
   const pendingAcomp = getLatestAcompanharPlan(speakerName);
   const pendingAcompTxt =
     pendingAcomp && pendingAcomp.toSend.length > 0
@@ -3396,7 +3333,6 @@ function buildAdminSystemInstruction(speakerName: 'Orion' | 'Iohanna'): string {
 
   return `Você é a inteligência administrativa central da EuDorama (eudorama.com) falando neste momento com *${speakerName}* no WhatsApp.
 Hoje é ${getBrasiliaDateKey()} (Brasília).
-${onlyMonthly ? 'RESTRIÇÃO OBRIGATÓRIA DE SEGURANÇA (IOHANNA): Iohanna tem permissão EXCLUSIVAMENTE sobre planos mensais (1 mês). NUNCA cite, consulte ou altere contas não mensais/anuais.' : ''}
 
 ${EUDORAMA_SYSTEM_KNOWLEDGE}
 
@@ -3408,7 +3344,7 @@ ${pendingAcompTxt}
 2. ENCADEIE ferramentas naturalmente quando a tarefa exigir múltiplos passos (ex.: "veja quem vence hoje e adicione 3 dias" → chame \`search_clients\` e depois \`adjust_subscription_days\` para cada cliente; "mude o vencimento e mande no WhatsApp dela" → \`update_subscription_date\` e depois \`send_to_client\`).
 3. NUNCA use \`add_or_renew_apps\` quando o admin pedir para definir uma **data específica** ou **somar/remover dias específicos**: use \`update_subscription_date\` (para data fixa) ou \`adjust_subscription_days\` (para +/- N dias).
 4. Se \`search_clients\` ou outra ferramenta retornar \`MULTIPLE_CLIENTS\` com \`choices\`, liste as opções numeradas (1, 2...) com nome e telefone e peça para ${speakerName} escolher antes de alterar qualquer dado. Quando responderem "1" ou "2", use o telefone/ID exato correspondente!
-5. FINANCEIRO SIMPLES E DIRETO: em perguntas financeiras, chame \`get_finance_report\` e responda de forma **curta, simples e objetiva**, mostrando sempre **Bruto e Líquido** (Geral, **Orion** e **Iohanna**) com os números exatos retornados pela ferramenta.
+5. FINANCEIRO SIMPLES E DIRETO: em perguntas financeiras, chame \`get_finance_report\` e responda de forma **curta, simples e objetiva**, mostrando sempre **Bruto, Custos e Líquido** (100% Orion) com os números exatos retornados pela ferramenta.
 6. APRENDIZADO CONTÍNUO (Orion): sempre que o Orion ensinar uma nova regra, preferência de estilo ou correção (mesmo junto com outro pedido), chame \`manage_admin_learnings(mode="add", text=...)\` para gravar na memória permanente.
 7. Se \`acompanhar_review\` retornar \`formattedReport\`, repasse o relatório completo mantendo exatamente os números e rascunhos retornados.
 8. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
@@ -3446,10 +3382,10 @@ function buildAdminHistoryContents(history: SelfChatTurn[], currentCleanText: st
 async function runAdminToolAgentLoop(
   event: IncomingWhatsAppMessageEvent,
   cleanText: string,
-  speakerName: 'Orion' | 'Iohanna',
+  speakerName: 'Orion',
   history: SelfChatTurn[]
 ): Promise<void> {
-  const onlyMonthly = speakerName === 'Iohanna';
+  const onlyMonthly = false;
   const tools = buildAdminToolDeclarations(speakerName);
   const systemInstruction = buildAdminSystemInstruction(speakerName);
   const contents = buildAdminHistoryContents(history, cleanText);
@@ -3590,18 +3526,9 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
   if (!cleanText) return;
 
   const speakerName = getAdminSpeakerName(event.phoneDigits, event.fromMe);
-  const onlyMonthly = speakerName === 'Iohanna';
   console.log(
     `[Admin Self IA] 📩 Mensagem de ${speakerName} | phone=${event.phoneDigits} | fromMe=${event.fromMe} | jid=${event.jid} | texto="${cleanText.slice(0, 60)}"`
   );
-
-  if (onlyMonthly && mentionsNonMonthlyPlan(cleanText)) {
-    await replySelf(
-      event,
-      `Oi, Iohanna! 😊 Eu não tenho permissão para compartilhar informações sobre contas anuais/não mensais — posso te ajudar apenas com as contas mensais!`
-    );
-    return;
-  }
 
   const history = getSenderHistory(event);
   const cutoff = Date.now() - 6 * 60 * 60 * 1000;

@@ -21,17 +21,14 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
   * Youku: R$ 16,90/mês | Sem limite rígido | Ciclo da conta: 30 dias
 - Planos multimês (duration > 1): são pré-pagos e não geram cobrança mensal recorrente.
 
-3. REGRAS FINANCEIRAS, CUSTOS E DIVISÃO ORION / IOHANNA
-- Divisão de Receitas (padrão por app):
-  * 70% Orion / 30% Iohanna: Viki Pass, Kocowa+, IQIYI, DramaBox.
-  * 30% Orion / 70% Iohanna: WeTV, Youku.
-  * REGRA PROMOCIONAL (exceção obrigatória): qualquer pagamento promocional (combo 3 meses, promoção cliente ou valor com desconto) é SEMPRE 70% Orion / 30% Iohanna.
-- Custos das Contas (únicos apps com custo mensal):
-  * Viki Pass: R$ 40,00 por ciclo de 35 dias (~R$ 34,29/mês) → 70% Orion / 30% Iohanna.
-  * IQIYI: R$ 10,00 por ciclo de 30 dias → 100% Orion / 0% Iohanna.
+3. REGRAS FINANCEIRAS E CUSTOS (100% ORION)
+- Receitas: Orion recebe 100% de todas as vendas e assinaturas de todos os apps (inclusive promoções e combos).
+- Custos das Contas (únicos apps com custo mensal, 100% pagos pelo Orion):
+  * Viki Pass: R$ 40,00 por ciclo de 37 dias (~R$ 32,43/mês) → 100% Orion.
+  * IQIYI: R$ 10,00 por ciclo de 30 dias → 100% Orion.
   * Demais apps (Kocowa+, WeTV, DramaBox, Youku): custo R$ 0,00.
-- Gastos com anúncios (padrão R$ 10,00/dia no painel) ficam salvos localmente no navegador do painel admin; no cálculo do servidor considera-se Receita menos Custos das Contas.
-- Sempre que um pagamento é confirmado automaticamente via WhatsApp, o sistema envia uma notificação ao Orion E à Iohanna (558586294793, apenas para planos mensais) informando: cliente novo ou renovação, cliente/telefone, valor pago, quem recebeu o PIX, divisão por app, totais de cada um e a linha de repasse (quem deve enviar quanto para quem).
+- Gastos com anúncios (padrão R$ 10,00/dia no painel) são 100% custeados pelo Orion e ficam salvos localmente no navegador do painel admin; no cálculo do servidor considera-se Receita menos Custos das Contas.
+- Sempre que um pagamento é confirmado automaticamente via WhatsApp, o sistema envia uma notificação apenas para o WhatsApp Business / Orion informando: cliente novo ou renovação, cliente/telefone, valor pago, recebedor do PIX e apps renovados.
 
 4. CADASTRO DE CLIENTES, CREDENCIAIS E LIXEIRA
 - Clientes ficam na tabela "clients" do Supabase: client_name, phone_number (padrão +55 DD XXXXX-XXXX), subscriptions (array no formato "App|startDate|...|duration|tolerance|paidAt"), manual_credentials (mapa app → id da credencial), deleted (boolean), game_progress (metadados como _manual_deleted, _deleted_at, _promo_3m_plan, _client_promo_plan, _charge_whatsapp_entries).
@@ -47,7 +44,7 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
   * Exclusão Definitiva (no painel, dentro da lixeira): apaga o registro permanentemente do Supabase. Se esse número mandar mensagem novamente no WhatsApp (e não estiver em leads), volta a ser tratado como cliente novo.
 
 5. PAGAMENTOS E COMPROVANTES PIX AUTOMÁTICOS (IA)
-- Reconhece comprovantes enviados como imagem/print ou PDF no WhatsApp privado (recebedor válido: Orion Saimon Magalhães Costa ou Iohanna Brena).
+- Reconhece comprovantes enviados como imagem/print ou PDF no WhatsApp privado (recebedor válido: Orion Saimon Magalhães Costa).
 - Regras automáticas por valor:
   * R$ 24,00 a R$ 26,00 → ativa/renova Viki Pass.
   * R$ 19,00 a R$ 21,00 → ativa/renova IQIYI.
@@ -95,7 +92,7 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 - Gerenciar credenciais globais do sistema (exclusivo Orion): cadastrar nova credencial no pool, alterar senha no Supabase, ocultar/exibir conta (is_visible), renovar data de ciclo (published_at) ou excluir credencial; além de consultar credencial aleatória ou com menos clientes conectados de qualquer app.
 - Gerenciar etiquetas e agendador: aplicar ou remover qualquer etiqueta do WhatsApp Business (ACOMPANHAR, Cobrança, Atenção, Promoção etc.) em clientes/contatos; ativar/pausar cobranças, reativação ou promoção cliente, e alterar limites diários ou preços promocionais do agendador (exclusivo Orion).
 - Consultar clientes: ver e-mail/senha de credenciais, consultar vencimentos e data/modo de envio para a lixeira, conectar TV (Viki Samsung/LG/Android ou iQIYI).
-- Financeiro completo: receita bruta, lucro líquido, divisão Orion/Iohanna, vendas de hoje, clientes novos, lixeira automática, quanto o Orion/Iohanna tem a receber hoje ou nos próximos X dias (ex.: 7 dias), projeção futura (1, 3, 6 meses), cálculo de comissão.
+- Financeiro completo: receita bruta, lucro líquido (100% Orion), vendas de hoje, clientes novos, lixeira automática, quanto tem a receber hoje ou nos próximos X dias (ex.: 7 dias), projeção futura (1, 3, 6 meses).
 - Operação e infraestrutura: consultar consumo real da EC2 e Gemini (%), status do WhatsApp, fila de cobranças, leads pendentes, contas de credenciais vencendo ou próximas do limite de capacidade, e tirar qualquer dúvida sobre como o sistema funciona.
 - Criar clientes novas (nome + WhatsApp, com ou sem app) e consultar vencimento, data de envio para a lixeira, expiração e histórico de uma cliente.
 - Credencial por app sem cliente: pedir uma credencial aleatória ou a com menos clientes conectados de Viki, IQIYI, WeTV etc.
@@ -105,8 +102,7 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 9. MEMÓRIA, TOOL LOOP E APRENDIZADO DA IA ADMINISTRATIVA
 - Loop agêntico de até 8 etapas por mensagem: lê o banco ao vivo, executa edições com snapshot de segurança (admin-ai-undo.json) e só confirma alterações após retorno real ok: true do Supabase/WhatsApp.
 - Regras e preferências ensinadas pelo Orion (comando aprenda que..., lembre que... ou diretrizes ditas no meio de um pedido) são salvas em artifacts/admin-ai-learnings.json e no Supabase (admin_ai_history_v1 guarda o histórico de conversa; admin_ai_learnings_v1 guarda as regras), valem para todas as respostas.
-- O histórico de conversa do Orion (número pessoal + 88994875029 + 88988136527, todos tratados como Orion com acesso total) é único e dura 6 horas.
-- Iohanna (859888294793 / 558586294793) tem acesso apenas a contas mensais; Neta (88994850344) usa uma IA de estudos separada, sem dados da EuDorama.
+- Apenas o Orion (número pessoal + 88994875029 + 88988136527) possui acesso administrativo total; Neta (88994850344) usa uma IA de estudos separada, sem dados da EuDorama.
 - Histórico das conversas dos clientes (últimas 30 mensagens por chat) fica em artifacts/whatsapp-chat-history.json e no Supabase (whatsapp_chat_transcripts_v1), com transcrição automática de áudios e descrição de imagens/PDFs.
 
 10. COMO O ORION QUER QUE EU ME COMPORTE

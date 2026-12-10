@@ -211,15 +211,6 @@ export async function reviewAcompanharContacts(options?: {
       return getPhoneDigitsVariants(cd).some((v) => variants.has(v));
     });
 
-    if (onlyMonthly && client) {
-      const rawSubs = normalizeSubs(client.subscriptions, client.duration_months || 1);
-      const hasAnyMonthly = rawSubs.some((s) => (parseInt(s.split('|')[3] || String(client.duration_months || 1)) || 1) === 1);
-      const hasNonMonthly = rawSubs.some((s) => (parseInt(s.split('|')[3] || String(client.duration_months || 1)) || 1) > 1);
-      if (hasNonMonthly && !hasAnyMonthly) {
-        continue; // Restrição da Iohanna: oculta contas exclusivamente não mensais/anuais
-      }
-    }
-
     const gp = (client?.game_progress || {}) as Record<string, any>;
 
     // Tenta puxar histórico sob demanda se tivermos poucas mensagens salvas
