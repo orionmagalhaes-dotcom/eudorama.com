@@ -18,7 +18,7 @@ export const DAYS_IN_MONTH = 30;
 export const ACCOUNT_CYCLE_DAYS: Record<string, number> = {
     'Viki Pass': 37, // Último pagamento + 37 dias (atualização devida no 38º dia)
     'IQIYI': 30,
-    'Kocowa+': 25,
+    'Kocowa+': 15,
     'WeTV': 30,
     'DramaBox': 30,
     'Youku': 30,

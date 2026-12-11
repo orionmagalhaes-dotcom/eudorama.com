@@ -15,7 +15,7 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 - Preços mensais oficiais (vigentes desde 01/03/2026):
   * Viki Pass: R$ 24,90/mês | Limite de capacidade: 8 clientes por conta | Ciclo da conta: 35 dias
   * IQIYI: R$ 19,90/mês | Limite de capacidade: 15 clientes por conta | Ciclo da conta: 30 dias
-  * Kocowa+: R$ 16,90/mês | Limite de capacidade: 7 clientes por conta | Ciclo da conta: 25 dias
+  * Kocowa+: R$ 16,90/mês | Limite de capacidade: 7 clientes por conta | Ciclo da conta: 15 dias
   * WeTV: R$ 16,90/mês | Sem limite rígido | Ciclo da conta: 30 dias
   * DramaBox: R$ 16,90/mês | Sem limite rígido | Ciclo da conta: 30 dias
   * Youku: R$ 16,90/mês | Sem limite rígido | Ciclo da conta: 30 dias
