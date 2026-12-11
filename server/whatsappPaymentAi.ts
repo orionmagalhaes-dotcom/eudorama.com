@@ -110,6 +110,7 @@ type PendingPaymentSelection = {
   phoneDigits: string;
   amount: number;
   recipientName?: string | null;
+  paidToWrongRecipient?: boolean;
   receiptMessageId?: string;
   options: ClientSubItem[];
   createdAtMs: number;
@@ -234,7 +235,7 @@ async function callGeminiJson(parts: any[]): Promise<any | null> {
     feature: 'privado_pix',
     parts,
     temperature: 0.1,
-    maxOutputTokens: 400,
+    maxOutputTokens: 800,
     jsonMode: true
   });
   return res.ok ? res.json ?? null : null;
@@ -402,7 +403,19 @@ async function renewClientSubscriptions(
   return renewedItems;
 }
 
-function buildFriendlyThankYou(client: any, renewedItems: RenewedSubWithCred[], amount: number): string {
+function buildWrongRecipientNotice(paidToWrongRecipient?: boolean, recipientName?: string | null): string {
+  if (!paidToWrongRecipient) return '';
+  const who = recipientName ? ` (*${recipientName}*)` : '';
+  return `\n\n📌 *Aviso importante:* Identificamos que este pagamento caiu em outro nome${who}. Sua conta será renovada normalmente desta vez, mas pedimos com carinho que nos *próximos pagamentos* utilize a nossa chave Pix oficial: *CPF 02446198325* no nome de *Orion Saimon Magalhães*! 💜`;
+}
+
+function buildFriendlyThankYou(
+  client: any,
+  renewedItems: RenewedSubWithCred[],
+  amount: number,
+  paidToWrongRecipient?: boolean,
+  recipientName?: string | null
+): string {
   const firstName = String(client.client_name || 'Dorameira').trim().split(' ')[0];
   const amountFmt = `R$ ${amount.toFixed(2).replace('.', ',')}`;
   const lines = renewedItems.map((item) => {
@@ -424,8 +437,9 @@ function buildFriendlyThankYou(client: any, renewedItems: RenewedSubWithCred[], 
           .map((a) => `• ${a.serviceName} — R$ ${getServicePrice(a.serviceName, 1).toFixed(2).replace('.', ',')}/mês`)
           .join('\n')}`
       : '';
+  const wrongRecipientNotice = buildWrongRecipientNotice(paidToWrongRecipient, recipientName);
 
-  return `Pagamento de *${amountFmt}* confirmado com sucesso, ${firstName}! 🎉💜\n\nSua conta já foi atualizada automaticamente e aqui estão seus dados de acesso:\n\n${lines.join('\n\n')}\n\nMuito obrigado pela confiança e preferência de sempre! Qualquer coisa é só me chamar por aqui. Bom dorama! 🌸🍿✨${subtleUpsell}`;
+  return `Pagamento de *${amountFmt}* confirmado com sucesso, ${firstName}! 🎉💜\n\nSua conta já foi atualizada automaticamente e aqui estão seus dados de acesso:\n\n${lines.join('\n\n')}${wrongRecipientNotice}\n\nMuito obrigado pela confiança e preferência de sempre! Qualquer coisa é só me chamar por aqui. Bom dorama! 🌸🍿✨${subtleUpsell}`;
 }
 
 function isPromotionalPayment(client: any, renewedItems: RenewedSubWithCred[], amount: number): boolean {
@@ -442,7 +456,8 @@ async function finalizePaymentReplyAndNotify(
   renewedItems: RenewedSubWithCred[],
   amount: number,
   isNewClient: boolean,
-  recipientName?: string | null
+  recipientName?: string | null,
+  paidToWrongRecipient?: boolean
 ) {
   const isPromotional = isPromotionalPayment(client, renewedItems, amount);
   const gp = client?.game_progress || {};
@@ -462,13 +477,15 @@ async function finalizePaymentReplyAndNotify(
     }
   }
 
-  await replyPrivate(event, buildFriendlyThankYou(client, renewedItems, amount));
+  await replyPrivate(event, buildFriendlyThankYou(client, renewedItems, amount, paidToWrongRecipient, recipientName));
 
   const recipientLabel = recipientName
-    ? /orion/i.test(recipientName)
+    ? /orion/i.test(recipientName) && !/iohanna/i.test(recipientName)
       ? 'Orion Saimon'
       : recipientName
-    : null;
+    : paidToWrongRecipient
+      ? 'Outro recebedor (não Orion)'
+      : null;
 
   try {
     const appList = renewedItems.map((r) => r.serviceName).join(', ');
@@ -660,7 +677,15 @@ Responda APENAS JSON válido: {"matched": boolean, "selectedNumbers": number[]}`
   if (!targetClient) return false;
 
   const renewed = await renewClientSubscriptions(targetClient, chosen, pending.receiptMessageId, event.jid);
-  await finalizePaymentReplyAndNotify(event, targetClient, renewed, pending.amount, Boolean(pending.isNewClient), pending.recipientName);
+  await finalizePaymentReplyAndNotify(
+    event,
+    targetClient,
+    renewed,
+    pending.amount,
+    Boolean(pending.isNewClient),
+    pending.recipientName,
+    pending.paidToWrongRecipient
+  );
   console.log(`[Pagamento IA] ✅ Ativado/renovado após confirmação de ${targetClient.client_name}: ${renewed.map((r) => r.serviceName).join(', ')}`);
   return true;
 }
@@ -684,11 +709,13 @@ async function handleReceiptMedia(event: IncomingWhatsAppMessageEvent, client: a
   if (processedReceiptKeys.has(mediaKey)) return true;
 
   const prompt = `Analise este arquivo (imagem/print ou PDF) enviado no WhatsApp.
-1. "isValidReceipt": true SOMENTE se for comprovante de pagamento/PIX/transferência concluído E o recebedor/favorecido for "Orion Saimon Magalhães Costa" (ou Orion Saimon/Magalhaes).
-2. "recipientName": indique exatamente "Orion Saimon" conforme quem recebeu o valor no comprovante (ou o nome completo exibido no campo recebedor/favorecido).
-3. "amount": valor numérico pago em reais (ex: 24.90).
-4. "payerName": nome do pagador/remetente, se visível.
-JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": string|null, "amount": number|null}`;
+1. "isValidReceipt": true se for um comprovante de pagamento/PIX/transferência concluído/efetivado (mesmo que o recebedor seja outra pessoa, incluindo Iohanna).
+2. "recipientName": nome completo de quem RECEBEU o valor (recebedor/favorecido/destinatário) exatamente como consta no comprovante, ou null se não aparecer.
+3. "recipientCpf": CPF/CNPJ ou chave do recebedor visível no comprovante, se houver, ou null.
+4. "isOrionRecipient": true SOMENTE se o recebedor/favorecido for claramente "Orion Saimon Magalhães" / "Orion Saimon Magalhães Costa" ou chave/CPF 02446198325. false se for outra pessoa (ex: Iohanna ou terceiros).
+5. "amount": valor numérico pago em reais (ex: 24.90).
+6. "payerName": nome do pagador/remetente, se visível.
+JSON: {"isValidReceipt": boolean, "recipientName": string|null, "recipientCpf": string|null, "isOrionRecipient": boolean, "payerName": string|null, "amount": number|null}`;
 
   const mediaPart = hasPdf
     ? { inline_data: { mime_type: 'application/pdf', data: event.documentBase64 } }
@@ -696,6 +723,9 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
 
   const parsed = await callGeminiJson([{ text: prompt }, mediaPart]);
   if (!parsed?.isValidReceipt || typeof parsed?.amount !== 'number' || parsed.amount <= 0) {
+    if (hasPdf) {
+      console.warn(`[Pagamento IA] ⚠️ PDF não reconhecido como comprovante válido (${event.phoneDigits}): ${JSON.stringify(parsed)}`);
+    }
     return false;
   }
 
@@ -703,8 +733,17 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
   processedReceiptKeys.add(mediaKey);
   const amount = Number(parsed.amount);
   const recipientName = parsed.recipientName ? String(parsed.recipientName).trim() : null;
+  const recipientCpfDigits = String(parsed.recipientCpf || '').replace(/\D/g, '');
+  const isOrionRecipient =
+    Boolean(parsed.isOrionRecipient) ||
+    (/orion/i.test(recipientName || '') && !/iohanna/i.test(recipientName || '')) ||
+    recipientCpfDigits.includes('02446198325');
+  const paidToWrongRecipient = !isOrionRecipient && (Boolean(recipientName) || parsed.isOrionRecipient === false);
   const receiptMessageId = event.rawMessage?.key?.id || undefined;
   const now = new Date();
+  console.log(
+    `[Pagamento IA] 🧾 Comprovante (${hasPdf ? 'PDF' : 'IMG'}) | valor=R$${amount} | recebedor="${recipientName || '?'}" | orion=${isOrionRecipient} | wrongRecipient=${paidToWrongRecipient}`
+  );
 
   const makeNewSubItem = (serviceName: string, canonicalKey: string, expectedPrice: number): ClientSubItem => ({
     index: -1,
@@ -728,7 +767,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
       await removeChatLabelByName(event.jid, 'lead-1');
       await removeChatLabelByName(event.jid, 'lead-2');
       const renewed = await renewClientSubscriptions(created, items, receiptMessageId, event.jid);
-      await finalizePaymentReplyAndNotify(event, created, renewed, amount, true, recipientName);
+      await finalizePaymentReplyAndNotify(event, created, renewed, amount, true, recipientName, paidToWrongRecipient);
       console.log(`[Pagamento IA] 🆕✅ Cliente novo ativado (${created.phone_number}): ${renewed.map((r) => r.serviceName).join(', ')}`);
     };
 
@@ -764,6 +803,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
         phoneDigits: event.phoneDigits,
         amount,
         recipientName,
+        paidToWrongRecipient,
         receiptMessageId,
         options: candidates,
         createdAtMs: Date.now()
@@ -792,7 +832,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
     }
     await replyPrivate(
       event,
-      `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 🌸 Como esse valor está fora do padrão automático, já encaminhei para conferência e liberação manual rapidinho. Muito obrigado! 💜`
+      `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 🌸 Como esse valor está fora do padrão automático, já encaminhei para conferência e liberação manual rapidinho. Muito obrigado! 💜${buildWrongRecipientNotice(paidToWrongRecipient, recipientName)}`
     );
     console.log(`[Pagamento IA] 🆕⚠️ Novo contato ${event.phoneDigits} com valor fora da regra (R$ ${amount}) → etiqueta "Atenção".`);
     return true;
@@ -807,7 +847,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
   if (amount >= 24 && amount <= 26) {
     const vikiSub = subs.find((s) => s.canonicalKey === 'viki') || makeNewSubItem('Viki Pass', 'viki', 24.9);
     const renewed = await renewClientSubscriptions(client, [vikiSub], receiptMessageId, event.jid);
-    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName);
+    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName, paidToWrongRecipient);
     console.log(`[Pagamento IA] ✅ Viki renovado/adicionado (R$ ${amount}) para ${client.client_name}.`);
     return true;
   }
@@ -816,7 +856,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
   if (amount >= 19 && amount <= 21) {
     const iqiyiSub = subs.find((s) => s.canonicalKey === 'iqiyi') || makeNewSubItem('IQIYI', 'iqiyi', 19.9);
     const renewed = await renewClientSubscriptions(client, [iqiyiSub], receiptMessageId, event.jid);
-    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName);
+    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName, paidToWrongRecipient);
     console.log(`[Pagamento IA] ✅ iQIYI renovado/adicionado (R$ ${amount}) para ${client.client_name}.`);
     return true;
   }
@@ -829,7 +869,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
 
     if (tierApps.length === 1) {
       const renewed = await renewClientSubscriptions(client, [tierApps[0]], receiptMessageId, event.jid);
-      await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName);
+      await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName, paidToWrongRecipient);
       console.log(`[Pagamento IA] ✅ ${tierApps[0].serviceName} renovado (R$ ${amount}) para ${client.client_name}.`);
       return true;
     }
@@ -849,6 +889,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
       phoneDigits: event.phoneDigits,
       amount,
       recipientName,
+      paidToWrongRecipient,
       receiptMessageId,
       options: candidates,
       createdAtMs: Date.now()
@@ -880,7 +921,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
   if (matchingSubsets.length > 0) {
     const bestSubset = matchingSubsets[0];
     const renewed = await renewClientSubscriptions(client, bestSubset, receiptMessageId, event.jid);
-    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName);
+    await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName, paidToWrongRecipient);
     console.log(
       `[Pagamento IA] ✅ Combo/soma (R$ ${amount}) renovado para ${client.client_name}: ${renewed.map((r) => r.serviceName).join(', ')}`
     );
@@ -894,7 +935,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "payerName": str
   }
   await replyPrivate(
     event,
-    `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 🌸 Como esse valor está fora do padrão automático, já encaminhei para conferência e atualização manual rapidinho. Muito obrigado! 💜`
+    `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 🌸 Como esse valor está fora do padrão automático, já encaminhei para conferência e atualização manual rapidinho. Muito obrigado! 💜${buildWrongRecipientNotice(paidToWrongRecipient, recipientName)}`
   );
   console.log(`[Pagamento IA] ⚠️ Valor fora da regra (R$ ${amount}) para ${client.client_name} → etiqueta "Atenção" aplicada.`);
   return true;
