@@ -1,4 +1,4 @@
-const CACHE_NAME = 'eudorama-pwa-v2026-12-05';
+const CACHE_NAME = 'eudorama-pwa-v2026-12-11-1';
 const OFFLINE_FALLBACK_URL = '/';
 
 self.addEventListener('install', (event) => {
@@ -16,7 +16,13 @@ self.addEventListener('activate', (event) => {
           .filter((key) => key !== CACHE_NAME)
           .map((key) => caches.delete(key))
       )
-    ).then(() => self.clients.claim())
+    ).then(async () => {
+      await self.clients.claim();
+      const windowClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const client of windowClients) {
+        client.postMessage({ type: 'SW_FORCE_RELOAD', cacheName: CACHE_NAME });
+      }
+    })
   );
 });
 
