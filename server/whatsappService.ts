@@ -1451,44 +1451,52 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
               const docLen = Number(docMsg.fileLength || 0);
               const mime = String(docMsg.mimetype || '').toLowerCase();
               const fileName = String(docMsg.fileName || '');
-              const isPdf = mime.includes('pdf') || /\.pdf$/i.test(fileName);
-              const isImageDoc = mime.startsWith('image/') || /\.(jpe?g|png|webp|gif)$/i.test(fileName);
-              if (docLen <= MAX_MEDIA_BYTES && (isPdf || isImageDoc) && (shouldDownloadForHandlers || docLen <= 5 * 1024 * 1024)) {
+              const isPdfHint = mime.includes('pdf') || /\.pdf$/i.test(fileName);
+              const isImageDocHint = mime.startsWith('image/') || /\.(jpe?g|png|webp|gif)$/i.test(fileName);
+              const isGenericBinary = !mime || mime === 'application/octet-stream';
+              if (docLen <= MAX_MEDIA_BYTES && (isPdfHint || isImageDocHint || isGenericBinary) && (shouldDownloadForHandlers || docLen <= 5 * 1024 * 1024)) {
                 const targetMsg = msgContent?.documentWithCaptionMessage?.message
                   ? ({ ...msg, message: msgContent.documentWithCaptionMessage.message } as proto.IWebMessageInfo)
                   : msg;
                 const buf = await downloadMediaMessage(targetMsg, 'buffer', {}).catch(() => null);
                 if (buf && Buffer.isBuffer(buf)) {
-                  const b64 = buf.toString('base64');
-                  if (isPdf) {
-                    if (shouldDownloadForHandlers) {
-                      documentBase64 = b64;
-                      documentMimeType = 'application/pdf';
-                      documentFileName = fileName || 'documento.pdf';
-                    }
-                    if (chatHistKey && msgIdStr && !isOwnerSelfChat) {
-                      enqueueChatMediaUnderstanding({
-                        chatKey: chatHistKey,
-                        messageId: msgIdStr,
-                        kind: 'pdf',
-                        mimeType: 'application/pdf',
-                        base64: b64
-                      });
-                    }
+                  const isPdfBytes = buf.subarray(0, 5).toString('latin1') === '%PDF-';
+                  const isPdf = isPdfHint || isPdfBytes;
+                  const isImageDoc = !isPdf && isImageDocHint;
+                  if (!isPdf && !isImageDoc) {
+                    // Arquivo binário genérico que não é PDF nem imagem
                   } else {
-                    const imgMime = mime || 'image/jpeg';
-                    if (shouldDownloadForHandlers && !imageBase64) {
-                      imageBase64 = b64;
-                      imageMimeType = imgMime;
-                    }
-                    if (chatHistKey && msgIdStr && !isOwnerSelfChat) {
-                      enqueueChatMediaUnderstanding({
-                        chatKey: chatHistKey,
-                        messageId: msgIdStr,
-                        kind: 'image',
-                        mimeType: imgMime,
-                        base64: b64
-                      });
+                    const b64 = buf.toString('base64');
+                    if (isPdf) {
+                      if (shouldDownloadForHandlers) {
+                        documentBase64 = b64;
+                        documentMimeType = 'application/pdf';
+                        documentFileName = fileName || 'documento.pdf';
+                      }
+                      if (chatHistKey && msgIdStr && !isOwnerSelfChat) {
+                        enqueueChatMediaUnderstanding({
+                          chatKey: chatHistKey,
+                          messageId: msgIdStr,
+                          kind: 'pdf',
+                          mimeType: 'application/pdf',
+                          base64: b64
+                        });
+                      }
+                    } else {
+                      const imgMime = mime || 'image/jpeg';
+                      if (shouldDownloadForHandlers && !imageBase64) {
+                        imageBase64 = b64;
+                        imageMimeType = imgMime;
+                      }
+                      if (chatHistKey && msgIdStr && !isOwnerSelfChat) {
+                        enqueueChatMediaUnderstanding({
+                          chatKey: chatHistKey,
+                          messageId: msgIdStr,
+                          kind: 'image',
+                          mimeType: imgMime,
+                          base64: b64
+                        });
+                      }
                     }
                   }
                 }
