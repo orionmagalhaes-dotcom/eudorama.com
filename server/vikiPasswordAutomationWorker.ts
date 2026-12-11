@@ -295,16 +295,31 @@ async function syncPasswordToDatabase(email: string, newPassword: string): Promi
   try {
     const { getServerSupabase } = await import('./supabaseServer.ts');
     const supabase = getServerSupabase();
-    
+
+    const { data: existingCred } = await supabase
+      .from('credentials')
+      .select('id,service,password,is_visible')
+      .ilike('email', email.trim())
+      .maybeSingle();
+
     console.log(`[DB Sync] Atualizando supabase para a conta ${email}...`);
     const { error } = await supabase.from('credentials').update({
       password: newPassword
     }).eq('email', email);
-    
+
     if (error) {
        console.error('[DB Sync Error] Erro ao sincronizar nova senha:', error.message);
     } else {
        console.log(`[DB Sync] Senha da credencial ${email} atualizada com sucesso no banco para o painel.`);
+       if (existingCred?.id && existingCred.password !== newPassword && existingCred.is_visible !== false) {
+         const { notifyClientsOfCredentialChange } = await import('./whatsappCredentialNotify.ts');
+         void notifyClientsOfCredentialChange({
+           credentialId: String(existingCred.id),
+           service: String(existingCred.service || 'Viki Pass'),
+           email,
+           password: newPassword,
+         });
+       }
     }
   } catch (err: any) {
     console.error('[DB Sync Error] Exceção ao atualizar supabase:', err.message);

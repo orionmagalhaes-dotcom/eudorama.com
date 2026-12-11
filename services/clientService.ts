@@ -2332,3 +2332,27 @@ export const syncAllVikiBillingHistoryRequest = async (
   return data;
 };
 
+export const notifyCredentialChangedClientsRequest = async (params: {
+  credentialId?: string;
+  service: string;
+  email: string;
+  password: string;
+}): Promise<{ success: boolean; queuedCount: number; message: string }> => {
+  try {
+    const base = resolveWhatsappMotorBaseUrl();
+    const res = await fetch(`${base}/api/whatsapp/credential-changed/notify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    });
+    const data: any = await res.json().catch(() => ({}));
+    return {
+      success: Boolean(data?.success),
+      queuedCount: Number(data?.queuedCount || 0),
+      message: String(data?.message || (res.ok ? 'OK' : `HTTP ${res.status}`)),
+    };
+  } catch (err: any) {
+    return { success: false, queuedCount: 0, message: err?.message || 'Erro ao notificar clientes' };
+  }
+};
+

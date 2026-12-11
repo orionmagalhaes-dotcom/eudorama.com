@@ -28,6 +28,7 @@ import {
   getRevenueSplit
 } from '../services/financeConfig.ts';
 import { rebalanceOverloadedCredentialsWithClient } from '../services/credentialRebalance.ts';
+import { notifyClientsOfCredentialChange } from './whatsappCredentialNotify.ts';
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import {
@@ -3267,7 +3268,24 @@ async function executeAdminToolCall(
       const rebalance = turnedVisible
         ? await rebalanceOverloadedCredentialsWithClient(supabase, cred.service, { preferredCredId: String(cred.id) }).catch(() => null)
         : null;
-      return { ok: true, mode, email: cred.email, service: cred.service, updated: updateFields, ...(rebalance ? { rebalance } : {}) };
+      const passwordChanged = Boolean(updateFields.password && updateFields.password !== cred.password);
+      const notifyResult = passwordChanged
+        ? await notifyClientsOfCredentialChange({
+            credentialId: String(cred.id),
+            service: String(cred.service),
+            email: String(cred.email),
+            password: String(updateFields.password),
+          }).catch(() => null)
+        : null;
+      return {
+        ok: true,
+        mode,
+        email: cred.email,
+        service: cred.service,
+        updated: updateFields,
+        ...(rebalance ? { rebalance } : {}),
+        ...(notifyResult ? { notifyResult } : {}),
+      };
     }
 
     case 'update_scheduler_config': {
