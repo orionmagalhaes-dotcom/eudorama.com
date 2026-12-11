@@ -1733,6 +1733,36 @@ export const getUserDoramasFromDB = async (phoneNumber: string): Promise<{ watch
   } catch (e) { return { watching: [], favorites: [], completed: [] }; }
 };
 
+export const ADMIN_SESSION_TOKEN_KEY = 'eudorama_admin_session_token';
+const ADMIN_SESSION_VERSION_SETTING_KEY = 'admin_session_version';
+
+export const getAdminSessionVersion = async (): Promise<string | null> => {
+  try {
+    const { data, error } = await supabase
+      .from('history_settings')
+      .select('value')
+      .eq('key', ADMIN_SESSION_VERSION_SETTING_KEY)
+      .maybeSingle();
+    if (error || !data?.value) return null;
+    return String(data.value).trim() || null;
+  } catch {
+    return null;
+  }
+};
+
+export const rotateAdminSessionVersion = async (): Promise<string | null> => {
+  const newToken = `adm_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    const { error } = await supabase
+      .from('history_settings')
+      .upsert({ key: ADMIN_SESSION_VERSION_SETTING_KEY, value: newToken }, { onConflict: 'key' });
+    if (error) return null;
+    return newToken;
+  } catch {
+    return null;
+  }
+};
+
 export const verifyAdminLogin = async (login: string, pass: string): Promise<boolean> => {
   try {
     const { data, error } = await supabase.from('admin_users').select('*').eq('username', login.trim()).limit(1);
@@ -1743,7 +1773,9 @@ export const verifyAdminLogin = async (login: string, pass: string): Promise<boo
 
 export const updateAdminPassword = async (newPassword: string) => {
   const { error } = await supabase.from('admin_users').upsert({ username: 'admin', password: newPassword }, { onConflict: 'username' });
-  return !error;
+  if (error) return false;
+  await rotateAdminSessionVersion();
+  return true;
 };
 
 // --- HISTORY & LOGGING SERVICE ---
