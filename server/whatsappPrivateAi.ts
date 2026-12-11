@@ -13,6 +13,7 @@ import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWork
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
 import { callGeminiWithFallback } from './geminiClient.ts';
 import { type GeminiFeatureKey } from './usageTracker.ts';
+import { getServicePrice } from '../services/pricingConfig.ts';
 
 const supabase = getServerSupabase();
 
@@ -486,6 +487,17 @@ function detectAppFromText(text: string): 'viki' | 'iqiyi' | null {
   return null;
 }
 
+function detectAnyCanonicalAppFromText(text: string): string | null {
+  const lower = text.toLowerCase();
+  if (/\bviki\b/.test(lower)) return 'viki';
+  if (/\b(iqiyi|iqyi|iqi)\b/.test(lower)) return 'iqiyi';
+  if (/\bkocowa\b/.test(lower)) return 'kocowa';
+  if (/\bwetv\b/.test(lower)) return 'wetv';
+  if (/\bdramabox\b/.test(lower)) return 'dramabox';
+  if (/\byouku\b/.test(lower)) return 'youku';
+  return null;
+}
+
 function detectTvModelFromText(text: string): VikiTvModel | null {
   const lower = text.toLowerCase();
   if (/\bsamsung\b/.test(lower)) return 'samsung';
@@ -523,7 +535,7 @@ function shouldRunContextualClientAi(text: string, hasPendingTv: boolean): boole
   const hasExplicitTvCodeIntent =
     candidateCodes.length > 0 && /\b(c[oó]digo|cod|conectar|parear|ativar|viki\.com|iq\.com)\b/i.test(clean);
   const hasCredOrAccountQuestionSignal =
-    /\b(venc\w*|validade|expir\w*|quando|quais\s+(?:s[aã]o\s+)?(?:os\s+)?(?:meus?\s+)?(?:apps?|aplicativos?|planos?|assinaturas?)|qual\s+(?:[eé]\s+)?(?:o\s+|a\s+)?(?:meu|minha)|aplicativos?\s+que\s+tenho|meus?\s+apps?|minha\s+assinatura|est[aá]\s+em\s+dia|quantos?\s+dias\s+faltam|e-?mail|senha|login|meus?\s+acessos?|dados\s+de\s+acesso|credencia\w*|esqueci\s+a?\s*senha)\b/i.test(
+    /\b(venc\w*|validade|expir\w*|renova\w*|quando|quais\s+(?:s[aã]o\s+)?(?:os\s+)?(?:meus?\s+)?(?:apps?|aplicativos?|planos?|assinaturas?)|qual\s+(?:[eé]\s+)?(?:o\s+|a\s+)?(?:meu|minha|chave|pix|valor|pre[çc]o|meio|forma)|aplicativos?\s+que\s+tenho|meus?\s+apps?|minha\s+assinatura|est[aá]\s+em\s+dia|quantos?\s+dias\s+faltam|e-?mail|senha|login|meus?\s+acessos?|dados\s+(?:de\s+acesso|do\s+pix|para\s+pagar)|credencia\w*|esqueci\s+a?\s*senha|pix|meio\s+de\s+pagamento|forma\s+de\s+pagamento|como\s+pag\w*|valor\w*|pre[çc]o\w*|quanto\s+(?:custa|[eé]|fica|t[aá]|pago|seria|d[aá]))\b/i.test(
       clean
     );
 
@@ -577,6 +589,8 @@ async function handleUnifiedClientTextFlow(
     const paidBr = !Number.isNaN(new Date(s.paidAtStr).getTime())
       ? new Date(s.paidAtStr).toLocaleDateString('pt-BR')
       : '-';
+    const unitPrice = getServicePrice(s.serviceName, 1);
+    const priceBr = unitPrice.toFixed(2).replace('.', ',');
     const statusTxt =
       s.daysRemaining > 0
         ? `ativo (faltam ${s.daysRemaining} dia(s))`
@@ -584,7 +598,7 @@ async function handleUnifiedClientTextFlow(
           ? 'vence HOJE'
           : `vencido há ${Math.abs(s.daysRemaining)} dia(s)`;
     const tolTxt = s.toleranceStr ? ` | tolerância até ${new Date(s.toleranceStr).toLocaleDateString('pt-BR')}` : '';
-    return `- ${s.serviceName}: vence em ${expBr} (${statusTxt}, último pagamento em ${paidBr}${tolTxt})`;
+    return `- ${s.serviceName}: vence/renova em ${expBr} (${statusTxt}, valor mensal de renovação: R$ ${priceBr}, último pagamento em ${paidBr}${tolTxt})`;
   });
 
   const pendingBlock = pendingTv
@@ -605,10 +619,15 @@ Assinaturas mensais (${ownSubs.length}):
 ${subsLines.join('\n') || 'nenhuma'}
 Apps com credencial ativa disponível: ${creds.map((c) => c.serviceName).join(', ') || 'nenhum'}
 
+=== MEIO DE PAGAMENTO OFICIAL DA EUDORAMA (PIX) ===
+- Chave Pix: CPF 02446198325
+- Favorecido/Nome: Orion Saimon Magalhães
+- Após o pagamento, a cliente pode enviar o comprovante (imagem ou PDF) aqui mesmo no WhatsApp.
+
 SUA MISSÃO: entender o contexto real da conversa e escolher EXATAMENTE UMA ação abaixo. Na dúvida, escolha SEMPRE "none" (ficar em silêncio para o humano atender)!
 
 1. "none" (FICAR 100% EM SILÊNCIO — USE EM TODOS ESTES CASOS):
-   - Quando um ATENDENTE HUMANO está conversando ativamente com a cliente (ex: trocando áudios/mensagens nos últimos minutos, tirando dúvida técnica, negociando renovação/PIX/combo/promoção) e a mensagem da cliente faz parte desse diálogo humano;
+   - Quando um ATENDENTE HUMANO está conversando ativamente com a cliente (ex: trocando áudios/mensagens nos últimos minutos, tirando dúvida técnica, negociando promoção/combo específico fora do padrão) e a mensagem da cliente faz parte desse diálogo humano;
    - Quando a cliente está relatando um problema técnico, reclamando ou comentando algo sobre a TV/celular/app SEM enviar um código real de ativação (ex.: "minha smart TV da AOC Roku não tem mais o app IQIYI", "fica ruim assistir pelo celular", "a TV saiu da conta", "está travando", "não consigo baixar");
    - Quando a cliente apenas citou o nome de um aplicativo ("IQIYI", "Viki", "os dois") após mandar comprovante PIX ou respondendo cobrança/promoção;
    - Quando a resposta já foi enviada nas últimas mensagens acima (zero repetição!).
@@ -619,17 +638,21 @@ SUA MISSÃO: entender o contexto real da conversa e escolher EXATAMENTE UMA aç�
      (b) está respondendo diretamente ao ESTADO PENDENTE DE CONEXÃO DE TV acima informando o app ("viki" ou "iqiyi") ou a marca da TV ("samsung", "lg" ou "android").
 
 3. "send_credentials":
-   - SOMENTE quando a cliente pedir claramente o login / e-mail / senha de acesso dela agora (ex: "qual meu login e senha do Viki?", "esqueci minha senha", "me manda meus dados de acesso") e os acessos ainda não acabaram de ser enviados logo acima.
+   - Quando a cliente pedir o login / e-mail / senha / credencial de acesso de algum aplicativo que ela tenha ATIVO acima (ex: "qual meu login e senha do Viki?", "me manda a credencial do Kocowa", "esqueci minha senha", "me manda meus dados de acesso") e os acessos ainda não acabaram de ser enviados logo acima.
+   - Se ela pediu uma credencial de um app específico que NÃO está na lista "Apps com credencial ativa disponível", NÃO use "send_credentials" — use "answer_account_question" explicando de forma amigável que esse app não consta ativo na conta dela no momento.
 
 4. "answer_account_question":
-   - SOMENTE quando a cliente fizer uma pergunta objetiva e direta sobre os próprios dados cadastrais acima (ex: "quando vence meu Viki?", "quais aplicativos eu tenho ativos?", "quantos dias faltam pra vencer?") e não houver atendimento humano ativo tratando outro assunto.
-   - Se escolher esta ação, escreva "replyText" de forma CURTA, OBJETIVA, SIMPÁTICA E DIRETA AO PONTO (máximo 2 a 3 linhas curtas, respondendo somente o que ela perguntou, sem textos longos e sem citar dados de terceiros).
+   - Quando a cliente fizer uma pergunta amigável ou objetiva sobre:
+     (a) Data de renovação / vencimento dos apps dela ou quais apps possui ativos;
+     (b) Valores de renovação dos planos dela (use os valores exatos listados acima);
+     (c) Meio de pagamento / chave PIX (informe de forma super amigável que o pagamento é via Pix na chave CPF *02446198325* no nome de *Orion Saimon Magalhães*, e que basta enviar o comprovante aqui mesmo após pagar!).
+   - Escreva "replyText" de forma AMIGÁVEL, EDUCADA, OBJETIVA E DIRETA (máximo 3 a 4 linhas curtas, respondendo somente o que ela perguntou e sem citar dados de terceiros).
 
 Responda APENAS JSON válido:
 {
   "action": "none" | "connect_tv" | "send_credentials" | "answer_account_question",
   "tvCode": string | null,
-  "app": "viki" | "iqiyi" | null,
+  "app": "viki" | "iqiyi" | "kocowa" | "wetv" | "dramabox" | "youku" | null,
   "tvModel": "samsung" | "lg" | "android" | null,
   "replyText": string | null
 }`;
@@ -719,10 +742,13 @@ Responda APENAS JSON válido:
     if (Date.now() - lastAt < 60 * 1000) return false;
     if (creds.length === 0) return false;
 
-    const requestedApp = parsed.app || detectAppFromText(clean);
+    const requestedApp = parsed.app || detectAnyCanonicalAppFromText(clean);
     const filteredCreds = requestedApp
       ? creds.filter((c) => c.canonicalKey === requestedApp)
       : creds;
+    if (requestedApp && filteredCreds.length === 0) {
+      return false;
+    }
     const targetCreds = filteredCreds.length > 0 ? filteredCreds : creds;
 
     privateCredCooldowns.set(client.id, Date.now());
