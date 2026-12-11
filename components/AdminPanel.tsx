@@ -26,6 +26,8 @@ import {
     clearHistoryLogs,
     verifyAdminLogin,
     updateAdminPassword,
+    rotateAdminSessionVersion,
+    ADMIN_SESSION_TOKEN_KEY,
     updateHistorySetting,
     getHistorySettings,
     enforceHistoryRetention,
@@ -694,7 +696,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                 return;
             }
             setAdminPassForm({ currentPass: '', newPass: '', confirmPass: '' });
-            setAdminPassState({ loading: false, success: 'Senha de acesso alterada com sucesso! Use a nova senha no próximo login.' });
+            setAdminPassState({ loading: false, success: 'Senha alterada e sessões antigas desconectadas! Faça login com a nova senha.' });
+            setTimeout(() => {
+                setShowAdminPassModal(false);
+                onLogout();
+            }, 1200);
         } catch (err: any) {
             setAdminPassState({ loading: false, error: err?.message || 'Erro ao alterar a senha.' });
         }
@@ -4836,6 +4842,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                 >
                                     <Key size={15} />
                                     Trocar Senha do Painel Admin
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={async () => {
+                                        if (!confirm('Desconectar TODOS os dispositivos e navegadores do Painel Admin agora?')) return;
+                                        await rotateAdminSessionVersion();
+                                        localStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
+                                        sessionStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
+                                        alert('✅ Todos os aparelhos foram desconectados! Entre novamente com a senha atual.');
+                                        onLogout();
+                                    }}
+                                    className="w-full bg-red-600 hover:bg-red-700 text-white font-black py-3 rounded-2xl text-xs uppercase shadow-md transition-all flex items-center justify-center gap-2"
+                                >
+                                    <LogOut size={15} />
+                                    Desconectar Todos os Aparelhos
                                 </button>
                             </div>
 

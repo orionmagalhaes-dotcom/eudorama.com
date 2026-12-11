@@ -18,7 +18,10 @@ import {
   supabase,
   checkInfinityPayPaymentStatus,
   getInfinityPayOrderContext,
-  renewClientSubscriptionsAfterInfinityPayment
+  renewClientSubscriptionsAfterInfinityPayment,
+  ADMIN_SESSION_TOKEN_KEY,
+  getAdminSessionVersion,
+  rotateAdminSessionVersion
 } from './services/clientService';
 import { Heart, X, CheckCircle2, MessageCircle, Gift, Sparkles, Home, Tv2, Palette, LogOut, AlertTriangle } from 'lucide-react';
 
@@ -153,10 +156,54 @@ const App: React.FC = () => {
     const adminSessionLocal = localStorage.getItem('eudorama_admin_session');
     const adminSessionSession = sessionStorage.getItem('eudorama_admin_session');
     if (adminSessionLocal === 'true' || adminSessionSession === 'true') {
-      setIsAdminMode(true);
-      setIsAdminLoggedIn(true);
+      const localToken = localStorage.getItem(ADMIN_SESSION_TOKEN_KEY) || sessionStorage.getItem(ADMIN_SESSION_TOKEN_KEY);
+      void getAdminSessionVersion().then((serverToken) => {
+        if (serverToken && localToken !== serverToken) {
+          localStorage.removeItem('eudorama_admin_session');
+          sessionStorage.removeItem('eudorama_admin_session');
+          localStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
+          sessionStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
+          setIsAdminLoggedIn(false);
+          setIsAdminMode(true);
+        } else {
+          setIsAdminMode(true);
+          setIsAdminLoggedIn(true);
+        }
+      });
     }
   }, []);
+
+  useEffect(() => {
+    if (!isAdminLoggedIn) return;
+    let cancelled = false;
+    const checkSessionValid = async () => {
+      const serverToken = await getAdminSessionVersion();
+      if (cancelled || !serverToken) return;
+      const localToken = localStorage.getItem(ADMIN_SESSION_TOKEN_KEY) || sessionStorage.getItem(ADMIN_SESSION_TOKEN_KEY);
+      if (localToken !== serverToken) {
+        localStorage.removeItem('eudorama_admin_session');
+        sessionStorage.removeItem('eudorama_admin_session');
+        localStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
+        sessionStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
+        setIsAdminLoggedIn(false);
+        setIsAdminMode(true);
+      }
+    };
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') void checkSessionValid();
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    const intervalId = window.setInterval(() => {
+      void checkSessionValid();
+    }, 30_000);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.clearInterval(intervalId);
+    };
+  }, [isAdminLoggedIn]);
 
   useEffect(() => {
     const detectStandaloneMode = () => {
@@ -474,20 +521,42 @@ const App: React.FC = () => {
     setShowNameModal(false);
   };
 
-  const handleAdminClick = () => {
+  const handleAdminClick = async () => {
     setIsAdminMode(true);
     const hasSession = localStorage.getItem('eudorama_admin_session') === 'true' || sessionStorage.getItem('eudorama_admin_session') === 'true';
-    setIsAdminLoggedIn(hasSession);
+    if (!hasSession) {
+      setIsAdminLoggedIn(false);
+      return;
+    }
+    const serverToken = await getAdminSessionVersion();
+    const localToken = localStorage.getItem(ADMIN_SESSION_TOKEN_KEY) || sessionStorage.getItem(ADMIN_SESSION_TOKEN_KEY);
+    if (serverToken && localToken !== serverToken) {
+      localStorage.removeItem('eudorama_admin_session');
+      sessionStorage.removeItem('eudorama_admin_session');
+      localStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
+      sessionStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
+      setIsAdminLoggedIn(false);
+      return;
+    }
+    setIsAdminLoggedIn(true);
   };
 
-  const handleAdminSuccess = (remember: boolean) => {
+  const handleAdminSuccess = async (remember: boolean) => {
+    let token = await getAdminSessionVersion();
+    if (!token) {
+      token = await rotateAdminSessionVersion();
+    }
     setIsAdminLoggedIn(true);
     if (remember) {
       localStorage.setItem('eudorama_admin_session', 'true');
+      if (token) localStorage.setItem(ADMIN_SESSION_TOKEN_KEY, token);
       sessionStorage.removeItem('eudorama_admin_session');
+      sessionStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
     } else {
       sessionStorage.setItem('eudorama_admin_session', 'true');
+      if (token) sessionStorage.setItem(ADMIN_SESSION_TOKEN_KEY, token);
       localStorage.removeItem('eudorama_admin_session');
+      localStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
     }
   };
 
@@ -496,6 +565,8 @@ const App: React.FC = () => {
     setIsAdminMode(false);
     localStorage.removeItem('eudorama_admin_session');
     sessionStorage.removeItem('eudorama_admin_session');
+    localStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
+    sessionStorage.removeItem(ADMIN_SESSION_TOKEN_KEY);
   };
 
   const handleOpenCheckout = (type: 'renewal' | 'gift' | 'new_sub' | 'early_renewal', targetService?: string) => {
