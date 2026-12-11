@@ -1,5 +1,5 @@
 import { AppCredential, User, ClientDBRow } from '../types';
-import { supabase } from './clientService';
+import { notifyCredentialChangedClientsRequest, supabase } from './clientService';
 import { getAccountCycleDays } from './financeConfig';
 import {
     CREDENTIAL_EXIT_HISTORY_KEY,
@@ -190,23 +190,31 @@ export const saveCredential = async (cred: AppCredential): Promise<string | null
         const isExistingId = Boolean(cred.id && cred.id.trim() !== '');
         let wasVisibleBefore = false;
         let existedBefore = isExistingId;
+        let previousEmail = '';
+        let previousPassword = '';
 
         if (isExistingId) {
             const { data: prevById } = await supabase
                 .from('credentials')
-                .select('is_visible')
+                .select('email,password,is_visible')
                 .eq('id', cred.id.trim())
                 .maybeSingle();
-            wasVisibleBefore = Boolean(prevById?.is_visible);
+            if (prevById) {
+                wasVisibleBefore = Boolean(prevById.is_visible);
+                previousEmail = String(prevById.email || '').trim();
+                previousPassword = String(prevById.password || '').trim();
+            }
         } else if (cred.email) {
             const { data: prevByEmail } = await supabase
                 .from('credentials')
-                .select('id,is_visible')
+                .select('id,email,password,is_visible')
                 .ilike('email', cred.email.trim())
                 .maybeSingle();
             if (prevByEmail?.id) {
                 existedBefore = true;
                 wasVisibleBefore = Boolean(prevByEmail.is_visible);
+                previousEmail = String(prevByEmail.email || '').trim();
+                previousPassword = String(prevByEmail.password || '').trim();
             }
         }
 
@@ -244,6 +252,17 @@ export const saveCredential = async (cred: AppCredential): Promise<string | null
             } catch (rebalanceErr: any) {
                 console.warn('Falha ao remanejar clientes automaticamente apos nova conta:', rebalanceErr?.message || rebalanceErr);
             }
+        }
+
+        const emailChanged = existedBefore && previousEmail.toLowerCase() !== String(cred.email || '').trim().toLowerCase();
+        const passwordChanged = existedBefore && previousPassword !== String(cred.password || '').trim();
+        if ((emailChanged || passwordChanged) && Boolean(cred.isVisible) && isNonDemo && data?.id) {
+            void notifyCredentialChangedClientsRequest({
+                credentialId: String(data.id),
+                service: cred.service,
+                email: String(cred.email || '').trim(),
+                password: String(cred.password || '').trim(),
+            });
         }
 
         return data.id;

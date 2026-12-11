@@ -55,6 +55,7 @@ import {
   getPixBroadcastStatus,
   startPixBroadcastScheduler
 } from './server/whatsappPixBroadcast.ts';
+import { notifyClientsOfCredentialChange } from './server/whatsappCredentialNotify.ts';
 import {
   initWhatsAppLeadListener,
   runLeadAutomationCycle,
@@ -986,6 +987,22 @@ const server = createServer(async (req, res) => {
 
   if (method === 'GET' && path === '/api/whatsapp/pix-cpf-broadcast/status') {
     sendJson(res, 200, { success: true, ...getPixBroadcastStatus() });
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/whatsapp/credential-changed/notify') {
+    try {
+      const data = await readJsonBody(req);
+      const result = await notifyClientsOfCredentialChange({
+        credentialId: data.credentialId ? String(data.credentialId) : undefined,
+        service: String(data.service || '').trim(),
+        email: String(data.email || '').trim(),
+        password: String(data.password || '').trim(),
+      });
+      sendJson(res, result.success ? 200 : 400, result);
+    } catch (e: any) {
+      sendJson(res, 500, { success: false, queuedCount: 0, message: e?.message || 'Erro ao notificar clientes' });
+    }
     return;
   }
 
