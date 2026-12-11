@@ -52,6 +52,10 @@ import {
   sendSingleClientPromo
 } from './server/whatsappChargeScheduler.ts';
 import {
+  getPixBroadcastStatus,
+  startPixBroadcastScheduler
+} from './server/whatsappPixBroadcast.ts';
+import {
   initWhatsAppLeadListener,
   runLeadAutomationCycle,
   getLeadsNotPurchasedList,
@@ -980,6 +984,11 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  if (method === 'GET' && path === '/api/whatsapp/pix-cpf-broadcast/status') {
+    sendJson(res, 200, { success: true, ...getPixBroadcastStatus() });
+    return;
+  }
+
   // Rota de TESTE: envia mensagem de teste para um número específico com prefixo [TESTE]
   if (method === 'POST' && path === '/api/whatsapp/send-test') {
     try {
@@ -1063,6 +1072,7 @@ server.listen(PORT, '0.0.0.0', async () => {
 
   // Inicia o agendador de cobranças e a verificação diária de leads (1x por dia SOMENTE entre 15h e 20h Brasília)
   startDailyChargeScheduler();
+  startPixBroadcastScheduler();
   let lastLeadCycleDay = '';
   const checkDailyLeadCycle = () => {
     const brasilia = new Date(Date.now() - 3 * 60 * 60 * 1000);
