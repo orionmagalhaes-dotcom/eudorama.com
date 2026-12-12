@@ -23,10 +23,13 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 
 3. REGRAS FINANCEIRAS E CUSTOS (100% ORION)
 - Receitas: Orion recebe 100% de todas as vendas e assinaturas de todos os apps (inclusive promoções e combos).
-- Custos das Contas (únicos apps com custo mensal, 100% pagos pelo Orion):
-  * Viki Pass: R$ 40,00 por ciclo de 37 dias (~R$ 32,43/mês) → 100% Orion.
-  * IQIYI: R$ 10,00 por ciclo de 30 dias → 100% Orion.
-  * Demais apps (Kocowa+, WeTV, DramaBox, Youku): custo R$ 0,00.
+- Custos das Contas por ciclo (100% pagos pelo Orion):
+  * Viki Pass: R$ 38,99 por ciclo de 37 dias.
+  * IQIYI: R$ 9,99 por ciclo de 30 dias.
+  * WeTV: R$ 16,90 por ciclo de 30 dias.
+  * Youku: R$ 19,90 por ciclo de 30 dias.
+  * Demais apps (Kocowa+, DramaBox): custo R$ 0,00.
+- Para contabilizar lucro e despesa em um período específico, o sistema soma apenas os custos das credenciais que realmente necessitaram de atualização/renovação naquele período.
 - Gastos com anúncios (padrão R$ 10,00/dia no painel) são 100% custeados pelo Orion e ficam salvos localmente no navegador do painel admin; no cálculo do servidor considera-se Receita menos Custos das Contas.
 - Sempre que um pagamento é confirmado automaticamente via WhatsApp, o sistema envia uma notificação apenas para o WhatsApp Business / Orion informando: cliente novo ou renovação, cliente/telefone, valor pago, recebedor do PIX e apps renovados.
 

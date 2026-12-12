@@ -165,7 +165,8 @@ import {
     getCapacityLimit,
     getAccountExpiryDate,
     getAccountDaysRemaining,
-    getAccountStatus
+    getAccountStatus,
+    computeRealAccountExpensesForPeriod
 } from '../services/financeConfig';
 import { ChargeWhatsappAutomationPanel } from './ChargeWhatsappAutomationPanel';
 
@@ -1038,34 +1039,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             });
         });
 
-        // 2. Contas dos apps (credenciais) vencendo no período (Custos reais das contas)
-        const expiringAccounts: any[] = [];
-        let totalAccCost = 0;
-        let orionAccCost = 0;
-
-        credentials.forEach(cred => {
-            if (!cred.isVisible) return;
-            const expiry = getAccountExpiryDate(cred.publishedAt, cred.service);
-            const expForComparison = new Date(expiry.getFullYear(), expiry.getMonth(), expiry.getDate(), 12, 0, 0);
-            if (expForComparison >= start && expForComparison <= end) {
-                const cost = getAccountCost(cred.service);
-                const split = getCostSplit(cred.service);
-                const orionShare = cost * split.orion;
-
-                expiringAccounts.push({
-                    id: cred.id,
-                    service: cred.service,
-                    email: cred.email,
-                    expiryDate: expiry,
-                    daysRemaining: getAccountDaysRemaining(cred.publishedAt, cred.service),
-                    cost,
-                    orionCost: orionShare
-                });
-
-                totalAccCost += cost;
-                orionAccCost += orionShare;
-            }
-        });
+        // 2. Contas dos apps (credenciais) que realmente necessitaram de atualização/renovação no período
+        const realExpenses = computeRealAccountExpensesForPeriod(credentials, start, end);
+        const expiringAccounts = realExpenses.occurrences;
+        const totalAccCost = realExpenses.totalCost;
+        const orionAccCost = realExpenses.orionCost;
 
         // 3. Gastos com anúncios proporcionais aos dias do período (100% Orion)
         const diffMs = end.getTime() - start.getTime();
@@ -3876,7 +3854,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                     <div className="flex flex-col gap-1">
                                         <h3 className="text-xl font-black text-gray-900 dark:text-white">💰 Custos das Contas</h3>
                                         <p className="text-xs font-bold text-red-400 uppercase tracking-widest">
-                                            Gastos com apps: IQIYI (R$ 10 Orion 100%) e Viki Pass (R$ 40 Orion 100%)
+                                            Gastos por ciclo: Viki Pass (R$ 38,99), IQIYI (R$ 9,99), WeTV (R$ 16,90) e Youku (R$ 19,90) — 100% Orion
                                         </p>
                                     </div>
                                     <button

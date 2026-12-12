@@ -25,7 +25,8 @@ import {
   getAccountMonthlyCost,
   getCapacityLimit,
   getCostSplit,
-  getRevenueSplit
+  getRevenueSplit,
+  computeRealAccountExpensesForPeriod
 } from '../services/financeConfig.ts';
 import { rebalanceOverloadedCredentialsWithClient } from '../services/credentialRebalance.ts';
 import { notifyClientsOfCredentialChange } from './whatsappCredentialNotify.ts';
@@ -862,13 +863,14 @@ function computeVerifiedSalesForRange(params: {
   startDateKey: string;
   endDateKey: string;
   allClients: any[];
+  allCreds: any[];
   logs: any[];
   totalAccountCosts: number;
   orionMonthlyCosts: number;
   iohannaMonthlyCosts: number;
   onlyMonthly: boolean;
 }) {
-  const { startDateKey, endDateKey, allClients, logs, totalAccountCosts, orionMonthlyCosts, iohannaMonthlyCosts, onlyMonthly } = params;
+  const { startDateKey, endDateKey, allClients, allCreds, logs, onlyMonthly } = params;
   const todayKey = getBrasiliaDateKey();
   const isEndingToday = endDateKey >= todayKey;
 
@@ -1010,10 +1012,13 @@ function computeVerifiedSalesForRange(params: {
   const orionGross = Number(items.reduce((acc, i) => acc + i.orionGross, 0).toFixed(2));
   const iohannaGross = Number(items.reduce((acc, i) => acc + i.iohannaGross, 0).toFixed(2));
 
-  // Custo proporcional fixo das contas ativas no período (custo_mensal / 30 * numDays)
-  const periodCost = Number(((totalAccountCosts / 30) * numDays).toFixed(2));
-  const orionCost = Number(((orionMonthlyCosts / 30) * numDays).toFixed(2));
-  const iohannaCost = Number(((iohannaMonthlyCosts / 30) * numDays).toFixed(2));
+  // Custo real: contabiliza somente as contas que realmente necessitaram de atualização no período
+  const rangeStartDate = new Date(`${startDateKey}T12:00:00-03:00`);
+  const rangeEndDate = new Date(`${endDateKey}T12:00:00-03:00`);
+  const realExpenses = computeRealAccountExpensesForPeriod(allCreds, rangeStartDate, rangeEndDate);
+  const periodCost = realExpenses.totalCost;
+  const orionCost = realExpenses.orionCost;
+  const iohannaCost = 0;
 
   const totalNet = Number((totalGross - periodCost).toFixed(2));
   const orionNet = Number((orionGross - orionCost).toFixed(2));
@@ -1047,6 +1052,13 @@ function computeVerifiedSalesForRange(params: {
     periodCost,
     orionCost,
     iohannaCost,
+    renewedAccountsCount: realExpenses.occurrences.length,
+    renewedAccounts: realExpenses.occurrences.map((o) => ({
+      service: o.service,
+      email: o.email,
+      dueBr: o.expiryDate.toLocaleDateString('pt-BR'),
+      cost: o.cost
+    })),
     totalNet,
     orionNet,
     iohannaNet
@@ -1242,6 +1254,7 @@ async function buildLiveFinanceSnapshot(onlyMonthly = false) {
     startDateKey: todayKey,
     endDateKey: todayKey,
     allClients,
+    allCreds,
     logs,
     totalAccountCosts,
     orionMonthlyCosts: orionCosts,
@@ -2966,6 +2979,7 @@ async function executeAdminToolCall(
           startDateKey: range.startDateKey,
           endDateKey: range.endDateKey,
           allClients: s.allClients,
+          allCreds: s.allCreds,
           logs: logsForRange,
           totalAccountCosts: s.totalAccountCosts,
           orionMonthlyCosts: s.totalAccountCosts,
@@ -2986,6 +3000,8 @@ async function executeAdminToolCall(
           orionNet: period.totalNet,
           periodCost: period.periodCost,
           orionCost: period.periodCost,
+          renewedAccountsCount: period.renewedAccountsCount,
+          renewedAccounts: period.renewedAccounts,
           items: args.includeClientList ? period.items.slice(0, 60) : undefined,
           newClients: args.includeClientList
             ? period.newClientsList.slice(0, 30).map((c: any) => ({ name: c.client_name, phone: c.phone_number }))

@@ -3,14 +3,13 @@
  */
 
 // --- CUSTOS DAS CONTAS (por ciclo de cobrança, por conta) ---
-// Únicos gastos com apps: IQIYI (R$ 10,00) e VIKI PASS (R$ 40,00)
 export const ACCOUNT_COSTS: Record<string, number> = {
-    'Viki Pass': 40.00,
-    'IQIYI': 10.00,
-    'WeTV': 0,
+    'Viki Pass': 38.99,
+    'IQIYI': 9.99,
+    'WeTV': 16.90,
     'Kocowa+': 0,
     'DramaBox': 0,
-    'Youku': 0,
+    'Youku': 19.90,
 };
 
 export const DAYS_IN_MONTH = 30;
@@ -135,4 +134,87 @@ export const getCapacityLimit = (serviceName: string): number => {
     const s = serviceName.toLowerCase();
     const key = Object.keys(CAPACITY_LIMITS).find(k => s.includes(k) || k.includes(s));
     return key ? CAPACITY_LIMITS[key] : 10; // Default 10
+};
+
+export interface RealAccountExpenseOccurrence {
+    id: string;
+    service: string;
+    email: string;
+    expiryDate: Date;
+    daysRemaining: number;
+    cost: number;
+    orionCost: number;
+}
+
+/**
+ * Contabiliza exatamente quais credenciais realmente precisaram (ou precisam) de atualização/pagamento
+ * dentro do período [periodStart, periodEnd], considerando cada ciclo de renovação (publishedAt + k * cycleDays).
+ */
+export const computeRealAccountExpensesForPeriod = (
+    credentialsList: Array<{
+        id: string;
+        service: string;
+        email: string;
+        publishedAt?: string;
+        published_at?: string;
+        isVisible?: boolean;
+        is_visible?: boolean;
+    }>,
+    periodStart: Date,
+    periodEnd: Date
+): {
+    totalCost: number;
+    orionCost: number;
+    occurrences: RealAccountExpenseOccurrence[];
+} => {
+    const startNoon = new Date(periodStart.getFullYear(), periodStart.getMonth(), periodStart.getDate(), 12, 0, 0, 0);
+    const endNoon = new Date(periodEnd.getFullYear(), periodEnd.getMonth(), periodEnd.getDate(), 12, 0, 0, 0);
+    const occurrences: RealAccountExpenseOccurrence[] = [];
+    let totalCost = 0;
+    let orionCost = 0;
+
+    for (const cred of credentialsList || []) {
+        const visible = cred.isVisible !== undefined ? cred.isVisible : cred.is_visible;
+        if (!visible) continue;
+        const email = String(cred.email || '').trim();
+        if (!email || email.toLowerCase().includes('demo')) continue;
+
+        const pubRaw = cred.publishedAt || cred.published_at || '';
+        const pubDate = new Date(pubRaw);
+        if (Number.isNaN(pubDate.getTime())) continue;
+
+        const cost = getAccountCost(cred.service);
+        if (cost <= 0) continue;
+
+        const cycleDays = Math.max(1, getAccountCycleDays(cred.service));
+        const split = getCostSplit(cred.service);
+        const orionShare = Number((cost * split.orion).toFixed(2));
+
+        for (let k = 1; k <= 24; k++) {
+            const cycleExpiry = new Date(pubDate);
+            cycleExpiry.setDate(cycleExpiry.getDate() + k * cycleDays);
+            const expNoon = new Date(cycleExpiry.getFullYear(), cycleExpiry.getMonth(), cycleExpiry.getDate(), 12, 0, 0, 0);
+            if (expNoon > endNoon) break;
+            if (expNoon >= startNoon) {
+                occurrences.push({
+                    id: `${cred.id}::cycle-${k}`,
+                    service: cred.service,
+                    email,
+                    expiryDate: cycleExpiry,
+                    daysRemaining: getAccountDaysRemaining(pubRaw, cred.service),
+                    cost,
+                    orionCost: orionShare
+                });
+                totalCost += cost;
+                orionCost += orionShare;
+            }
+        }
+    }
+
+    occurrences.sort((a, b) => a.expiryDate.getTime() - b.expiryDate.getTime());
+    return {
+        totalCost: Number(totalCost.toFixed(2)),
+        orionCost: Number(orionCost.toFixed(2)),
+        occurrences
+    };
 };
