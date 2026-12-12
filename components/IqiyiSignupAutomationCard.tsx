@@ -57,6 +57,7 @@ const getStatusBadge = (status: 'queued' | 'running' | 'success' | 'failed' | 'p
 export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps> = ({
   onCredentialsChanged,
 }) => {
+  const [isExpanded, setIsExpanded] = useState(false);
   const [password, setPassword] = useState('Eudorama@2026');
   const [quantity, setQuantity] = useState<number>(1);
   const [saveToCredentials, setSaveToCredentials] = useState(false);
@@ -228,7 +229,10 @@ export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps>
   return (
     <div className="bg-white dark:bg-slate-900 p-6 rounded-3xl shadow-sm border border-emerald-100 dark:border-slate-800 space-y-4">
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
-        <div>
+        <div
+          onClick={() => setIsExpanded((v) => !v)}
+          className="cursor-pointer select-none"
+        >
           <h4 className="font-black text-gray-900 dark:text-white text-lg flex items-center gap-2">
             <Sparkles size={18} className="text-emerald-600" />
             Criador de Contas iQIYI (TempMail)
@@ -238,21 +242,41 @@ export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps>
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            const next = !showHistory;
-            setShowHistory(next);
-            if (next) loadHistory();
-          }}
-          className="px-3 py-2 rounded-xl text-[10px] font-black uppercase bg-emerald-50 text-emerald-700 border border-emerald-100 flex items-center gap-1.5 self-start md:self-auto"
-        >
-          <History size={14} />
-          Histórico ({history.length})
-          {showHistory ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-        </button>
+        <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+          {isRunning && !isExpanded && (
+            <span className="px-2.5 py-1 rounded-xl text-[10px] font-black uppercase bg-emerald-100 text-emerald-700 animate-pulse">
+              Executando
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              const next = !showHistory;
+              setShowHistory(next);
+              if (next) {
+                setIsExpanded(true);
+                loadHistory();
+              }
+            }}
+            className="px-3 py-2 rounded-xl text-[10px] font-black uppercase bg-emerald-50 text-emerald-700 border border-emerald-100 flex items-center gap-1.5"
+          >
+            <History size={14} />
+            Histórico ({history.length})
+            {showHistory ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsExpanded((v) => !v)}
+            className="px-3 py-2 rounded-xl text-[10px] font-black uppercase bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 flex items-center gap-1 transition-all"
+          >
+            {isExpanded ? 'Minimizar' : 'Expandir'}
+            {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+        </div>
       </div>
 
+      {isExpanded && (
+      <>
       <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
         <div className="md:col-span-2">
           <label className="block text-[10px] font-black uppercase text-gray-500 mb-1">
@@ -612,6 +636,8 @@ export const IqiyiSignupAutomationCard: React.FC<IqiyiSignupAutomationCardProps>
             </div>
           )}
         </div>
+      )}
+      </>
       )}
     </div>
   );

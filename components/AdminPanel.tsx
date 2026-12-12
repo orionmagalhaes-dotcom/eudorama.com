@@ -61,7 +61,7 @@ import {
     ShieldCheck, UsersRound, ArrowUpRight, ArrowDownRight, MessageCircle,
     Sun, Moon, Fingerprint, Copy, Check, Zap, BarChart3, TrendingUp, Wallet, PieChart, Undo2, TrendingDown, Settings2,
     Activity, Banknote, CreditCard, Eraser, ListFilter, ArrowUpDown, Wifi, Filter, ChevronRight, History, Tv2,
-    UserX, Heart, ChevronLeft, Send, CalendarCheck, Sparkles, Layers, ExternalLink
+    UserX, Heart, ChevronLeft, ChevronDown, ChevronUp, Send, CalendarCheck, Sparkles, Layers, ExternalLink
 } from 'lucide-react';
 
 // --- PROPS INTERFACE ---
@@ -648,6 +648,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
     const [vencimentosSearchTerm, setVencimentosSearchTerm] = useState('');
     const [vencimentosServiceFilter, setVencimentosServiceFilter] = useState('ALL');
     const [vencimentosStatusFilter, setVencimentosStatusFilter] = useState('ALL');
+    const [isVencimentosListExpanded, setIsVencimentosListExpanded] = useState(false);
     const [periodCosts, setPeriodCosts] = useState<{
         accounts: number;
         orionAccounts: number;
@@ -749,6 +750,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
     const [adminVikiPasswordSummary, setAdminVikiPasswordSummary] = useState<string | null>(null);
     const [adminVikiPasswordJobs, setAdminVikiPasswordJobs] = useState<AdminVikiPasswordCredentialJob[]>([]);
     const [isAdminVikiPasswordProcessing, setIsAdminVikiPasswordProcessing] = useState(false);
+    const [isVikiAutomationExpanded, setIsVikiAutomationExpanded] = useState(false);
     const [vikiSubCheckById, setVikiSubCheckById] = useState<Record<string, {
         loading: boolean;
         active?: boolean;
@@ -3411,7 +3413,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                             </button>
                                         </div>
 
-                                        {vencimentosViewMode !== 'apps' && (
+                                        {isVencimentosListExpanded && vencimentosViewMode !== 'apps' && (
                                             <div className="flex flex-wrap items-center gap-2">
                                                 <div className="relative flex-1 sm:w-64">
                                                     <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
@@ -3450,7 +3452,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                     {/* 1. VISÃO TODAS AS CONTAS QUE VENCEM NO PERÍODO */}
                                     {vencimentosViewMode === 'flat' && (
                                         <div className="bg-white dark:bg-slate-900 rounded-[2rem] border border-gray-100 dark:border-slate-800 shadow-sm overflow-hidden space-y-4 p-6">
-                                            <div className="flex justify-between items-center pb-2 border-b border-gray-100 dark:border-slate-800">
+                                            <div
+                                                onClick={() => setIsVencimentosListExpanded(prev => !prev)}
+                                                className={`flex flex-wrap justify-between items-center gap-3 cursor-pointer select-none ${isVencimentosListExpanded ? 'pb-2 border-b border-gray-100 dark:border-slate-800' : ''}`}
+                                            >
                                                 <div>
                                                     <h4 className="font-black text-base text-gray-900 dark:text-white flex items-center gap-2">
                                                         <Clock size={18} className="text-indigo-600" />
@@ -3460,12 +3465,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                         Exibindo cada conta e assinatura individualmente em ordem cronológica de vencimento
                                                     </p>
                                                 </div>
-                                                <span className="text-xs font-black text-indigo-600 bg-indigo-50 dark:bg-indigo-900/30 px-3 py-1.5 rounded-xl">
-                                                    Total: R$ {formatCurrency(filteredFlatVencimentos.reduce((sum, item) => sum + item.price, 0))}
-                                                </span>
+                                                <div className="flex items-center gap-2">
+                                                    <span className="text-xs font-black text-indigo-600 bg-indigo-50 dark:bg-indigo-900/30 px-3 py-1.5 rounded-xl">
+                                                        Total: R$ {formatCurrency(filteredFlatVencimentos.reduce((sum, item) => sum + item.price, 0))}
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            setIsVencimentosListExpanded(prev => !prev);
+                                                        }}
+                                                        className="px-3 py-1.5 rounded-xl text-[10px] font-black uppercase bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-gray-200 flex items-center gap-1 transition-all"
+                                                    >
+                                                        {isVencimentosListExpanded ? 'Minimizar' : 'Expandir'}
+                                                        {isVencimentosListExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                                                    </button>
+                                                </div>
                                             </div>
 
-                                            {filteredFlatVencimentos.length === 0 ? (
+                                            {isVencimentosListExpanded && (filteredFlatVencimentos.length === 0 ? (
                                                 <div className="py-12 text-center text-xs font-bold text-gray-400 bg-gray-50 dark:bg-slate-800/50 rounded-2xl border border-dashed border-gray-200 dark:border-slate-700">
                                                     Nenhuma conta de cliente vence dentro do período selecionado.
                                                 </div>
@@ -3578,99 +3596,119 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                         </tbody>
                                                     </table>
                                                 </div>
-                                            )}
+                                            ))}
                                         </div>
                                     )}
 
                                     {/* 2. VISÃO AGRUPADA POR CLIENTE */}
                                     {vencimentosViewMode === 'grouped' && (
                                         <div className="space-y-4">
-                                            <div className="flex justify-between items-center px-2">
+                                            <div
+                                                onClick={() => setIsVencimentosListExpanded(prev => !prev)}
+                                                className="bg-white dark:bg-slate-900 rounded-[2rem] border border-gray-100 dark:border-slate-800 shadow-sm px-6 py-4 flex flex-wrap justify-between items-center gap-3 cursor-pointer select-none"
+                                            >
                                                 <h4 className="font-black text-base text-gray-900 dark:text-white flex items-center gap-2">
                                                     <Users size={18} className="text-indigo-600" />
                                                     Clientes com Contas a Vencer no Período ({groupedVencimentos.length})
                                                 </h4>
-                                                <span className="text-xs font-black text-indigo-600 bg-indigo-50 dark:bg-indigo-900/30 px-3 py-1 rounded-xl">
-                                                    Total Receitas: R$ {formatCurrency(totalPeriod)}
-                                                </span>
+                                                <div className="flex items-center gap-2">
+                                                    <span className="text-xs font-black text-indigo-600 bg-indigo-50 dark:bg-indigo-900/30 px-3 py-1 rounded-xl">
+                                                        Total Receitas: R$ {formatCurrency(totalPeriod)}
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            setIsVencimentosListExpanded(prev => !prev);
+                                                        }}
+                                                        className="px-3 py-1.5 rounded-xl text-[10px] font-black uppercase bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-gray-200 flex items-center gap-1 transition-all"
+                                                    >
+                                                        {isVencimentosListExpanded ? 'Minimizar' : 'Expandir'}
+                                                        {isVencimentosListExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                                                    </button>
+                                                </div>
                                             </div>
 
-                                            {(groupedVencimentos || [])
-                                                .filter(clientData => {
-                                                    if (!clientData) return false;
-                                                    if (!vencimentosSearchTerm || !vencimentosSearchTerm.trim()) return true;
-                                                    const term = vencimentosSearchTerm.toLowerCase().trim();
-                                                    const nameMatch = String(clientData.name || '').toLowerCase().includes(term);
-                                                    const phoneMatch = String(clientData.phone || '').includes(term);
-                                                    return nameMatch || phoneMatch;
-                                                })
-                                                .map((clientData, idx) => (
-                                                <div key={idx} className="bg-gray-50 dark:bg-slate-800/50 rounded-[2rem] overflow-hidden border border-gray-100 dark:border-slate-800 shadow-sm">
-                                                    <div className="bg-white dark:bg-slate-900 px-6 py-4 flex justify-between items-center border-b border-gray-100 dark:border-slate-800">
-                                                        <div>
-                                                            <h4 className="font-black text-gray-900 dark:text-white flex items-center gap-2">
-                                                                <ChevronRight size={18} className="text-indigo-600" />
-                                                                {clientData.name}
-                                                            </h4>
-                                                            <p className="text-[10px] font-bold text-gray-400 ml-6">{clientData.phone}</p>
-                                                        </div>
-                                                        <div className="text-right">
-                                                            <span className="text-[10px] font-black text-indigo-400 uppercase block">Total Cliente</span>
-                                                            <span className="font-black text-indigo-600">R$ {formatCurrency(clientData.totalUser)}</span>
-                                                        </div>
-                                                    </div>
+                                            {isVencimentosListExpanded && (
+                                                <>
+                                                    {(groupedVencimentos || [])
+                                                        .filter(clientData => {
+                                                            if (!clientData) return false;
+                                                            if (!vencimentosSearchTerm || !vencimentosSearchTerm.trim()) return true;
+                                                            const term = vencimentosSearchTerm.toLowerCase().trim();
+                                                            const nameMatch = String(clientData.name || '').toLowerCase().includes(term);
+                                                            const phoneMatch = String(clientData.phone || '').includes(term);
+                                                            return nameMatch || phoneMatch;
+                                                        })
+                                                        .map((clientData, idx) => (
+                                                        <div key={idx} className="bg-gray-50 dark:bg-slate-800/50 rounded-[2rem] overflow-hidden border border-gray-100 dark:border-slate-800 shadow-sm">
+                                                            <div className="bg-white dark:bg-slate-900 px-6 py-4 flex justify-between items-center border-b border-gray-100 dark:border-slate-800">
+                                                                <div>
+                                                                    <h4 className="font-black text-gray-900 dark:text-white flex items-center gap-2">
+                                                                        <ChevronRight size={18} className="text-indigo-600" />
+                                                                        {clientData.name}
+                                                                    </h4>
+                                                                    <p className="text-[10px] font-bold text-gray-400 ml-6">{clientData.phone}</p>
+                                                                </div>
+                                                                <div className="text-right">
+                                                                    <span className="text-[10px] font-black text-indigo-400 uppercase block">Total Cliente</span>
+                                                                    <span className="font-black text-indigo-600">R$ {formatCurrency(clientData.totalUser)}</span>
+                                                                </div>
+                                                            </div>
 
-                                                    <div className="p-4 overflow-x-auto">
-                                                        <table className="w-full text-left">
-                                                            <thead>
-                                                                <tr className="text-[9px] font-black uppercase text-gray-400 tracking-[0.1em]">
-                                                                    <th className="px-4 py-2">Aplicativo</th>
-                                                                    <th className="px-4 py-2">Vencimento</th>
-                                                                    <th className="px-4 py-2 text-right">Preço</th>
-                                                                    <th className="px-4 py-2 text-right">Ação</th>
-                                                                </tr>
-                                                            </thead>
-                                                            <tbody className="divide-y divide-gray-100 dark:divide-slate-800">
-                                                                {clientData.vencimentos.map((v: any, vIdx: number) => (
-                                                                    <tr key={vIdx} className="text-sm">
-                                                                        <td className="px-4 py-3 font-bold text-gray-700 dark:text-gray-300">
-                                                                            <div className="flex items-center gap-2">
-                                                                                <div className={`w-2 h-2 rounded-full ${v.isMonthly ? 'bg-green-500' : 'bg-gray-300'}`}></div>
-                                                                                {v.service}
-                                                                                {!v.isMonthly && <span className="text-[8px] bg-gray-200 text-gray-600 px-1 rounded">NÃO MENSAL</span>}
-                                                                            </div>
-                                                                        </td>
-                                                                        <td className="px-4 py-3 text-gray-500 font-medium">
-                                                                            {v.expiry.toLocaleDateString()}
-                                                                            <span className="text-xs text-gray-400 ml-2 font-bold">
-                                                                                ({v.daysRemaining < 0 ? `Venceu há ${Math.abs(v.daysRemaining)}d` : v.daysRemaining === 0 ? 'Vence Hoje' : `Em ${v.daysRemaining}d`})
-                                                                            </span>
-                                                                        </td>
-                                                                        <td className={`px-4 py-3 text-right font-black ${v.isMonthly ? 'text-indigo-600' : 'text-gray-400'}`}>
-                                                                            R$ {formatCurrency(v.price)}
-                                                                        </td>
-                                                                        <td className="px-4 py-3 text-right">
-                                                                            <button
-                                                                                type="button"
-                                                                                onClick={() => sendWhatsAppMessage(clientData.phone, clientData.name, v.service, v.expiry, clientData.clientRef, v.startDate)}
-                                                                                className="p-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white rounded-lg transition-all"
-                                                                                title="Avisar cliente via WhatsApp"
-                                                                            >
-                                                                                <MessageCircle size={14} />
-                                                                            </button>
-                                                                        </td>
-                                                                    </tr>
-                                                                ))}
-                                                            </tbody>
-                                                        </table>
-                                                    </div>
-                                                </div>
-                                            ))}
+                                                            <div className="p-4 overflow-x-auto">
+                                                                <table className="w-full text-left">
+                                                                    <thead>
+                                                                        <tr className="text-[9px] font-black uppercase text-gray-400 tracking-[0.1em]">
+                                                                            <th className="px-4 py-2">Aplicativo</th>
+                                                                            <th className="px-4 py-2">Vencimento</th>
+                                                                            <th className="px-4 py-2 text-right">Preço</th>
+                                                                            <th className="px-4 py-2 text-right">Ação</th>
+                                                                        </tr>
+                                                                    </thead>
+                                                                    <tbody className="divide-y divide-gray-100 dark:divide-slate-800">
+                                                                        {clientData.vencimentos.map((v: any, vIdx: number) => (
+                                                                            <tr key={vIdx} className="text-sm">
+                                                                                <td className="px-4 py-3 font-bold text-gray-700 dark:text-gray-300">
+                                                                                    <div className="flex items-center gap-2">
+                                                                                        <div className={`w-2 h-2 rounded-full ${v.isMonthly ? 'bg-green-500' : 'bg-gray-300'}`}></div>
+                                                                                        {v.service}
+                                                                                        {!v.isMonthly && <span className="text-[8px] bg-gray-200 text-gray-600 px-1 rounded">NÃO MENSAL</span>}
+                                                                                    </div>
+                                                                                </td>
+                                                                                <td className="px-4 py-3 text-gray-500 font-medium">
+                                                                                    {v.expiry.toLocaleDateString()}
+                                                                                    <span className="text-xs text-gray-400 ml-2 font-bold">
+                                                                                        ({v.daysRemaining < 0 ? `Venceu há ${Math.abs(v.daysRemaining)}d` : v.daysRemaining === 0 ? 'Vence Hoje' : `Em ${v.daysRemaining}d`})
+                                                                                    </span>
+                                                                                </td>
+                                                                                <td className={`px-4 py-3 text-right font-black ${v.isMonthly ? 'text-indigo-600' : 'text-gray-400'}`}>
+                                                                                    R$ {formatCurrency(v.price)}
+                                                                                </td>
+                                                                                <td className="px-4 py-3 text-right">
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        onClick={() => sendWhatsAppMessage(clientData.phone, clientData.name, v.service, v.expiry, clientData.clientRef, v.startDate)}
+                                                                                        className="p-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white rounded-lg transition-all"
+                                                                                        title="Avisar cliente via WhatsApp"
+                                                                                    >
+                                                                                        <MessageCircle size={14} />
+                                                                                    </button>
+                                                                                </td>
+                                                                            </tr>
+                                                                        ))}
+                                                                    </tbody>
+                                                                </table>
+                                                            </div>
+                                                        </div>
+                                                    ))}
 
-                                            {groupedVencimentos.length === 0 && (
-                                                <div className="text-center py-10 bg-gray-50 dark:bg-slate-800/40 rounded-3xl border-2 border-dashed border-gray-200 dark:border-slate-700">
-                                                    <p className="text-gray-400 font-bold uppercase tracking-widest text-sm">Nenhum vencimento de cliente neste período.</p>
-                                                </div>
+                                                    {groupedVencimentos.length === 0 && (
+                                                        <div className="text-center py-10 bg-gray-50 dark:bg-slate-800/40 rounded-3xl border-2 border-dashed border-gray-200 dark:border-slate-700">
+                                                            <p className="text-gray-400 font-bold uppercase tracking-widest text-sm">Nenhum vencimento de cliente neste período.</p>
+                                                        </div>
+                                                    )}
+                                                </>
                                             )}
                                         </div>
                                     )}
@@ -3678,19 +3716,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                     {/* 3. VISÃO CONTAS DOS APPS QUE VENCEM NO PERÍODO (CUSTOS A PAGAR) */}
                                     {vencimentosViewMode === 'apps' && (
                                         <div className="bg-white dark:bg-slate-900 p-6 rounded-[2rem] border border-red-100 dark:border-red-900/30 shadow-sm space-y-4">
-                                            <div className="flex justify-between items-center">
+                                            <div
+                                                onClick={() => setIsVencimentosListExpanded(prev => !prev)}
+                                                className="flex flex-wrap justify-between items-center gap-3 cursor-pointer select-none"
+                                            >
                                                 <div className="flex items-center gap-2">
                                                     <AlertTriangle size={20} className="text-red-500" />
                                                     <h4 className="font-black text-base text-gray-900 dark:text-white">
                                                         Contas dos Apps que Vencem no Período ({periodAccounts.length})
                                                     </h4>
                                                 </div>
-                                                <span className="text-xs font-black text-red-600 bg-red-50 dark:bg-red-900/30 px-3 py-1 rounded-xl">
-                                                    Total Custos: R$ {formatCurrency(periodCosts.accounts)}
-                                                </span>
+                                                <div className="flex items-center gap-2">
+                                                    <span className="text-xs font-black text-red-600 bg-red-50 dark:bg-red-900/30 px-3 py-1 rounded-xl">
+                                                        Total Custos: R$ {formatCurrency(periodCosts.accounts)}
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            setIsVencimentosListExpanded(prev => !prev);
+                                                        }}
+                                                        className="px-3 py-1.5 rounded-xl text-[10px] font-black uppercase bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-gray-700 dark:text-gray-200 flex items-center gap-1 transition-all"
+                                                    >
+                                                        {isVencimentosListExpanded ? 'Minimizar' : 'Expandir'}
+                                                        {isVencimentosListExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                                                    </button>
+                                                </div>
                                             </div>
 
-                                            {periodAccounts.length === 0 ? (
+                                            {isVencimentosListExpanded && (periodAccounts.length === 0 ? (
                                                 <div className="py-6 text-center text-xs font-bold text-gray-400 bg-gray-50 dark:bg-slate-800/50 rounded-2xl border border-dashed border-gray-200 dark:border-slate-700">
                                                     ✅ Nenhuma conta de app (credencial) vence no período selecionado.
                                                 </div>
@@ -3747,7 +3801,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                         </tbody>
                                                     </table>
                                                 </div>
-                                            )}
+                                            ))}
                                         </div>
                                     )}
                                 </div>
@@ -4268,16 +4322,39 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                     <div className="space-y-6 animate-fade-in pb-32">
                         <div className="flex justify-between items-center px-2"><h3 className="font-bold text-xl flex items-center gap-2"><Key className="text-indigo-600" /> Gestão de Contas</h3><button onClick={() => { setCredForm({ service: SERVICES[0], email: '', password: '', isVisible: true, publishedAt: new Date().toISOString() }); setCredModalOpen(true); }} className="bg-indigo-600 text-white px-5 py-3 rounded-xl text-xs font-black uppercase flex items-center gap-2 shadow-lg"><Plus size={20} /> Nova Conta</button></div>
                         <div className="bg-white dark:bg-slate-900 p-6 rounded-3xl shadow-sm border border-indigo-100 dark:border-slate-800 space-y-4">
-                            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                            <div
+                                onClick={() => setIsVikiAutomationExpanded(prev => !prev)}
+                                className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 cursor-pointer select-none"
+                            >
                                 <div>
                                     <h4 className="font-black text-gray-900 dark:text-white text-lg">Troca de senha Viki (Admin)</h4>
                                     <p className="text-[11px] font-bold text-indigo-400 uppercase tracking-wide">Selecione credenciais, informe a nova senha e execute em lote</p>
                                 </div>
-                                <span className="text-[10px] font-black uppercase px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-600">
-                                    {adminVikiPasswordSelectedCount} selecionada(s)
-                                </span>
+                                <div className="flex flex-wrap items-center gap-2">
+                                    {isAdminVikiPasswordProcessing && (
+                                        <span className="text-[10px] font-black uppercase px-2.5 py-1 rounded-xl bg-amber-100 text-amber-700 animate-pulse">
+                                            Executando...
+                                        </span>
+                                    )}
+                                    <span className="text-[10px] font-black uppercase px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-600">
+                                        {adminVikiPasswordSelectedCount} selecionada(s)
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            setIsVikiAutomationExpanded(prev => !prev);
+                                        }}
+                                        className="px-3 py-1.5 rounded-xl text-[10px] font-black uppercase bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 flex items-center gap-1 transition-all"
+                                    >
+                                        {isVikiAutomationExpanded ? 'Minimizar' : 'Expandir'}
+                                        {isVikiAutomationExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                                    </button>
+                                </div>
                             </div>
 
+                            {isVikiAutomationExpanded && (
+                            <>
                             <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
                                 <div className="md:col-span-2 relative">
                                     <input
@@ -4442,6 +4519,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                         );
                                     })}
                                 </div>
+                            )}
+                            </>
                             )}
                         </div>
                         <KocowaSignupAutomationCard onCredentialsChanged={loadData} />
