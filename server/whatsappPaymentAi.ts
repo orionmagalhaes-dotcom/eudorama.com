@@ -6,6 +6,7 @@ import {
   getChatTranscript,
   getPhoneDigitsVariants,
   hasChatOrMessageLabel,
+  isAutomationPausedForContact,
   registerIncomingMessageHandler,
   removeChatLabelByName,
   replyToGroupMessage,
@@ -949,6 +950,10 @@ async function handlePrivatePaymentEvent(event: IncomingWhatsAppMessageEvent): P
   }
 
   if (event.fromMe || !getGeminiApiKey() || isAuthorizedAdminPhone(event.phoneDigits) || isStudyAiPhone(event.phoneDigits)) return;
+  if (isAutomationPausedForContact(event.phoneDigits, event.jid)) {
+    console.log(`[Pagamento IA] ⏸️ Conversa pausada pela etiqueta "pause" (${event.phoneDigits}) — permanecendo em silêncio.`);
+    return;
+  }
   if (mentionsNonMonthlyPlan(event.text)) {
     console.log(`[Pagamento IA] 🤫 Mensagem sobre conta não mensal (${event.phoneDigits}) — permanecendo em silêncio.`);
     return;

@@ -1096,11 +1096,12 @@ server.listen(PORT, '0.0.0.0', async () => {
     const dayKey = brasilia.toISOString().slice(0, 10);
     const hour = brasilia.getUTCHours();
     if (hour >= 15 && hour < 20 && lastLeadCycleDay !== dayKey) {
+      if (getWhatsAppStatus().state !== 'connected') return;
       lastLeadCycleDay = dayKey;
       void runLeadAutomationCycle();
     }
   };
-  setInterval(checkDailyLeadCycle, 15 * 60 * 1000);
+  setInterval(checkDailyLeadCycle, 60 * 1000);
 });
 
 process.on('unhandledRejection', (reason) => {

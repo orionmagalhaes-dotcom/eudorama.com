@@ -292,6 +292,12 @@ export function hasChatOrMessageLabel(phoneOrJid: string, labelName: string): bo
   return false;
 }
 
+export function isAutomationPausedForContact(phoneOrJid: string, extraJid?: string | null): boolean {
+  if (phoneOrJid && hasChatOrMessageLabel(phoneOrJid, 'pause')) return true;
+  if (extraJid && hasChatOrMessageLabel(extraJid, 'pause')) return true;
+  return false;
+}
+
 export function getJidsWithChatLabel(labelName: string): string[] {
   const targetNorm = normalizeLabelName(labelName);
   if (!targetNorm) return [];
@@ -907,6 +913,96 @@ export async function removeChatLabelByName(jidOrPhone: string, labelName: strin
     }
   } catch (err: any) {
     console.warn(`[WhatsApp Server] Falha ao remover etiqueta "${labelName}" de ${jidOrPhone}:`, err?.message || err);
+  }
+}
+
+export async function removeAllLabelsFromChat(jidOrPhone: string, extraJid?: string | null): Promise<void> {
+  if (!sock || currentStatus !== 'connected') return;
+  try {
+    const inputs = [String(jidOrPhone || '').trim(), String(extraJid || '').trim()].filter(Boolean);
+    if (inputs.length === 0) return;
+
+    const allMatchDigits = new Set<string>();
+    const candidateChatIds = new Set<string>();
+
+    for (const inp of inputs) {
+      if (inp.includes('@')) {
+        candidateChatIds.add(inp);
+      } else {
+        const fallbackJid = formatPhoneToJid(inp);
+        if (fallbackJid) candidateChatIds.add(fallbackJid);
+      }
+      const phoneVariants = getPhoneDigitsVariants(inp);
+      phoneVariants.forEach((v) => allMatchDigits.add(v));
+      if (inp.endsWith('@lid')) {
+        const lidDigits = inp.split('@')[0].split(':')[0].replace(/\D/g, '');
+        if (lidDigits) allMatchDigits.add(lidDigits);
+        const resolvedPn = resolveLidToPhoneDigits(lidDigits);
+        if (resolvedPn) {
+          getPhoneDigitsVariants(resolvedPn).forEach((v) => allMatchDigits.add(v));
+          const resolvedJid = formatPhoneToJid(resolvedPn);
+          if (resolvedJid) candidateChatIds.add(resolvedJid);
+        }
+      } else {
+        for (const pv of phoneVariants) {
+          const mappedLid = resolvePhoneToLidDigits(pv);
+          if (mappedLid) allMatchDigits.add(mappedLid);
+        }
+      }
+    }
+
+    const matchesToRemove: Array<{ assocKey: string; chatId: string; labelId: string; targets: string[] }> = [];
+    for (const [assocKey, targets] of chatLabelAssociations.entries()) {
+      const sepIdx = assocKey.lastIndexOf('::');
+      if (sepIdx <= 0) continue;
+      const chatId = assocKey.slice(0, sepIdx);
+      const labelId = assocKey.slice(sepIdx + 2);
+      const chatDigits = chatId.split('@')[0].split(':')[0].replace(/\D/g, '');
+
+      let belongs = inputs.includes(chatId) || candidateChatIds.has(chatId) || Boolean(chatDigits && allMatchDigits.has(chatDigits));
+      if (!belongs && chatId.endsWith('@lid') && chatDigits) {
+        const resolvedPn = resolveLidToPhoneDigits(chatDigits);
+        if (resolvedPn && getPhoneDigitsVariants(resolvedPn).some((v) => allMatchDigits.has(v))) {
+          belongs = true;
+        }
+      }
+
+      if (belongs) {
+        candidateChatIds.add(chatId);
+        matchesToRemove.push({ assocKey, chatId, labelId, targets: Array.from(targets) });
+      }
+    }
+
+    let removedCount = 0;
+    for (const item of matchesToRemove) {
+      for (const target of item.targets) {
+        if (target !== 'chat') {
+          try {
+            await sock.removeMessageLabel(item.chatId, target, item.labelId);
+          } catch { }
+        }
+      }
+      try {
+        await sock.removeChatLabel(item.chatId, item.labelId);
+      } catch { }
+      for (const cid of candidateChatIds) {
+        if (cid !== item.chatId) {
+          try {
+            await sock.removeChatLabel(cid, item.labelId);
+          } catch { }
+        }
+      }
+      chatLabelAssociations.delete(item.assocKey);
+      removedCount++;
+    }
+
+    if (removedCount > 0) {
+      saveChatLabelsToFile();
+      console.log(`[WhatsApp Server] 🏷️ Todas as etiquetas (${removedCount}) removidas antes de apagar conversa de ${jidOrPhone}`);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  } catch (err: any) {
+    console.warn(`[WhatsApp Server] Falha ao remover todas as etiquetas de ${jidOrPhone}:`, err?.message || err);
   }
 }
 
@@ -1776,13 +1872,13 @@ export async function deleteWhatsAppChat(
     return { success: false, error: 'Sessão do WhatsApp não está totalmente inicializada.' };
   }
 
-  // Proteção absoluta: conversas/mensagens etiquetadas com "ACOMPANHAR" nunca podem ser excluídas
-  if (hasChatOrMessageLabel(phoneNumber, 'ACOMPANHAR') || (options?.jid && hasChatOrMessageLabel(options.jid, 'ACOMPANHAR'))) {
-    console.log(`[WhatsApp Server] 🛡️ Exclusão bloqueada: conversa de ${options?.jid || phoneNumber} possui etiqueta "ACOMPANHAR".`);
+  // Proteção absoluta: somente conversas/mensagens etiquetadas com "pause" param automação/exclusão
+  if (isAutomationPausedForContact(phoneNumber, options?.jid)) {
+    console.log(`[WhatsApp Server] ⏸️ Exclusão bloqueada: conversa de ${options?.jid || phoneNumber} possui etiqueta "pause".`);
     return {
       success: false,
       skippedProtectedLabel: true,
-      error: 'Conversa protegida pela etiqueta ACOMPANHAR (não excluída).'
+      error: 'Conversa pausada pela etiqueta pause (não excluída).'
     };
   }
 
@@ -1810,17 +1906,19 @@ export async function deleteWhatsAppChat(
     }
   }
 
-  if (hasChatOrMessageLabel(finalJid, 'ACOMPANHAR')) {
-    console.log(`[WhatsApp Server] 🛡️ Exclusão bloqueada: JID ${finalJid} possui etiqueta "ACOMPANHAR".`);
+  if (isAutomationPausedForContact(finalJid)) {
+    console.log(`[WhatsApp Server] ⏸️ Exclusão bloqueada: JID ${finalJid} possui etiqueta "pause".`);
     return {
       success: false,
       skippedProtectedLabel: true,
       jidUsed: finalJid,
-      error: 'Conversa protegida pela etiqueta ACOMPANHAR (não excluída).'
+      error: 'Conversa pausada pela etiqueta pause (não excluída).'
     };
   }
 
   try {
+    await removeAllLabelsFromChat(finalJid, phoneNumber);
+
     const lastMessages =
       options?.lastMessageId && options?.lastMessageTimestamp
         ? [

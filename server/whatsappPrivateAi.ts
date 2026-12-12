@@ -4,6 +4,7 @@ import {
   getChatLabelsForContact,
   getChatTranscript,
   getPhoneDigitsVariants,
+  isAutomationPausedForContact,
   registerIncomingMessageHandler,
   replyToGroupMessage,
   sendWhatsAppTextMessage,
@@ -845,6 +846,10 @@ function buildClientOwnMonthlySubsSummary(client: any): Array<{
 async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Promise<void> {
   if (event.fromMe || !getGeminiApiKey()) return;
   if (!event.phoneDigits || isAuthorizedAdminPhone(event.phoneDigits) || isStudyAiPhone(event.phoneDigits)) return;
+  if (isAutomationPausedForContact(event.phoneDigits, event.jid)) {
+    console.log(`[Privado IA] ⏸️ Conversa pausada pela etiqueta "pause" (${event.phoneDigits}) — permanecendo em silêncio.`);
+    return;
+  }
   if (mentionsNonMonthlyPlan(event.text)) {
     console.log(`[Privado IA] 🤫 Assunto referente a conta não mensal (${event.phoneDigits}) — permanecendo em silêncio.`);
     return;

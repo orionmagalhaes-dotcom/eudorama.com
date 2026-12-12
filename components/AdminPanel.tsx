@@ -2997,19 +2997,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                 ? rawName
                 : 'Dorameira';
         const formattedDate = expiryDate.toLocaleDateString('pt-BR');
+        const standardPrice = getServicePrice(service, client?.duration_months || 1);
+        const precoFmt = standardPrice > 0 ? `R$ ${standardPrice.toFixed(2).replace('.', ',')}` : 'o valor padrão do seu plano';
 
-        const pixCpfNote = '\n\n💡 *Lembrete:* Só para te avisar com carinho que agora a nossa chave Pix é o CPF: 02446198325 💜';
+        const pixAndPromoNote =
+            `\n\n💜 *Chave Pix (CPF):* 02446198325 (Orion Saimon)` +
+            `\n✨ *Observação:* Se esse valor não estiver certinho para o seu caso por você ter entrado em alguma promoção, é só me explicar por aqui que eu verifico o seu último pagamento no meu banco com todo carinho! Se você já realizou o pagamento, pode desconsiderar este recadinho. Qualquer dúvida, estou sempre à disposição! 🌸🍿`;
         let message = '';
         if (daysLeft < 0) {
-            const diasVencido = Math.abs(daysLeft);
-            const textoDias = diasVencido === 1 ? 'ontem' : `há ${diasVencido} dias`;
-            message = `Olá, ${displayName}! Tudo bem? Passando com carinho para lembrar que sua assinatura do *${service}* encerrou (${textoDias}, dia ${formattedDate}). Sabemos como a rotina é corrida! Se você quiser renovar para continuar assistindo seus doramas favoritos sem interrupções, estamos à disposição por aqui. Se já realizou o pagamento, por favor desconsidere este aviso! 🌸✨${pixCpfNote}`;
+            message = `Olá, ${displayName}! Tudo bem com você? 🌸 Passando com carinho porque vimos aqui no sistema que o período da sua assinatura do *${service}* completou o ciclo no dia *${formattedDate}* (valor padrão no sistema: *${precoFmt}*). Sabemos como a rotina é corrida, então deixei os dados abaixo caso você deseje manter seu acesso ativo para continuar assistindo seus doramas!${pixAndPromoNote}`;
         } else if (daysLeft === 0) {
-            message = `Olá, ${displayName}! Tudo bem? Passando para te lembrar que a sua assinatura do *${service}* vence hoje (${formattedDate}). Quer renovar hoje para manter seu acesso ativo e não perder seus episódios favoritos? Se já efetuou o pagamento, pode desconsiderar esta mensagem. Se precisar de ajuda, estou por aqui! 🍿✨${pixCpfNote}`;
+            message = `Olá, ${displayName}! Tudo bem com você? 🌸 Passando com todo carinho para avisar que hoje (*${formattedDate}*) é o dia da renovação da sua assinatura do *${service}* (valor padrão no sistema: *${precoFmt}*), caso você queira continuar acompanhando seus doramas favoritos sem interrupção!${pixAndPromoNote}`;
         } else if (daysLeft === 1) {
-            message = `Olá, ${displayName}! Tudo bem com você? ✨ Passando com carinho para lembrar que a sua assinatura do *${service}* vence amanhã, dia ${formattedDate}. É apenas um lembrete para você poder se programar com calma! Se precisar de qualquer informação ou tiver alguma dúvida, estamos à disposição por aqui. Tenha um ótimo dia e bons doramas! 🌸✨${pixCpfNote}`;
+            message = `Olá, ${displayName}! Tudo bem com você? ✨ Passando com carinho só para deixar um lembrete amigável de que o ciclo da sua assinatura do *${service}* renova amanhã, dia *${formattedDate}* (valor padrão no sistema: *${precoFmt}*). É só para você ficar tranquila e se organizar com calma!${pixAndPromoNote}`;
         } else {
-            message = `Olá, ${displayName}! Tudo bem com você? ✨ Passando apenas para te avisar com carinho que a sua assinatura do *${service}* vence no dia ${formattedDate} (daqui a ${daysLeft} dias). É apenas um lembrete para você poder se organizar com calma! Se tiver qualquer dúvida ou precisar de algo, estamos sempre à disposição por aqui. Tenha um ótimo dia e aproveite seus doramas! 🌸🍿${pixCpfNote}`;
+            message = `Olá, ${displayName}! Tudo bem com você? ✨ Passando com carinho só para deixar um lembrete amigável de que o ciclo da sua assinatura do *${service}* renova no dia *${formattedDate}*, daqui a ${daysLeft} dias (valor padrão no sistema: *${precoFmt}*). É só para você ficar tranquila e se organizar com calma!${pixAndPromoNote}`;
         }
 
         window.open(`https://wa.me/55${cleanPhone}?text=${encodeURIComponent(message)}`, '_blank');

@@ -9,7 +9,7 @@ import {
   getJidsWithChatLabel,
   getPhoneDigitsVariants,
   getWhatsAppStatus,
-  hasChatOrMessageLabel,
+  isAutomationPausedForContact,
   registerIncomingMessageHandler,
   replyToGroupMessage,
   sendWhatsAppTextMessage,
@@ -279,6 +279,11 @@ async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent):
   }
 
   // Incoming message (!fromMe) from a number NOT in active or deleted clients
+  if (isAutomationPausedForContact(event.phoneDigits, event.jid)) {
+    console.log(`[Leads] ⏸️ Conversa com etiqueta "pause" (${event.phoneDigits || event.jid}) — automação pausada.`);
+    return;
+  }
+
   if (!existingLead || existingLead.stage === 'converted' || existingLead.stage === 'chat_deleted') {
     if (mentionsNonMonthlyPlan(event.text)) {
       console.log(`[Leads] 🤫 Assunto não mensal detectado para ${event.phoneDigits} — IA em silêncio.`);
@@ -313,6 +318,7 @@ async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent):
         try {
           const latestLead = leadsMap.get(record.id);
           if (!latestLead || latestLead.stage !== 'lead-1' || latestLead.lastOutgoingAt) return;
+          if (isAutomationPausedForContact(event.phoneDigits, event.jid)) return;
 
           const latestClients = await getAllClientPhoneVariants(true);
           if (isKnownClientPhone(event.phoneDigits, latestClients)) {
@@ -446,10 +452,7 @@ export async function runLeadAutomationCycle(options?: { force?: boolean }): Pro
         continue;
       }
 
-      const isProtected =
-        hasChatOrMessageLabel(lead.jid, 'ACOMPANHAR') ||
-        hasChatOrMessageLabel(lead.phoneNumber, 'ACOMPANHAR');
-      if (isProtected) continue;
+      if (isAutomationPausedForContact(lead.phoneNumber, lead.jid)) continue;
 
       if (lead.stage === 'lead-1' && nowMs >= new Date(lead.step1DueAt).getTime()) {
         const target = /^\d{10,15}$/.test(lead.phoneNumber) ? lead.phoneNumber : lead.jid;
@@ -517,9 +520,7 @@ export async function getLeadsNotPurchasedList(): Promise<
       changed = true;
     }
 
-    const isProtectedAcompanhar =
-      hasChatOrMessageLabel(lead.jid, 'ACOMPANHAR') ||
-      hasChatOrMessageLabel(lead.phoneNumber, 'ACOMPANHAR');
+    const isProtectedAcompanhar = isAutomationPausedForContact(lead.phoneNumber, lead.jid);
 
     list.push({
       ...lead,

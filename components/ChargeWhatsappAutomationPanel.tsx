@@ -1912,7 +1912,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                     🎯 Todos os Leads
                   </h3>
                   <p className="text-xs text-gray-500 mt-1">
-                    Números que enviaram mensagem e não estão cadastrados (nem ativos nem excluídos). Etiqueta <b>lead-1</b> → 2 dias úteis → Msg 1 + <b>lead-2</b> → 2 dias úteis → Msg 2 → 2 dias → exclusão (respeitando <b>Acompanhar</b>).
+                    Números que enviaram mensagem e não estão cadastrados (nem ativos nem excluídos). Etiqueta <b>lead-1</b> → 2 dias úteis → Msg 1 + <b>lead-2</b> → 2 dias úteis → Msg 2 → 2 dias → exclusão (pausa apenas com etiqueta <b>pause</b>).
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1947,7 +1947,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                   <div className="text-xl font-black text-amber-700 dark:text-amber-300">{countWaitingDelete}</div>
                 </div>
                 <div className="p-3 rounded-2xl bg-emerald-50/70 dark:bg-slate-800 border border-emerald-100 dark:border-slate-700">
-                  <div className="text-[10px] font-black uppercase text-emerald-600">Protegidos (Acompanhar)</div>
+                  <div className="text-[10px] font-black uppercase text-emerald-600">Pausados (pause)</div>
                   <div className="text-xl font-black text-emerald-700 dark:text-emerald-300">{countProtected}</div>
                 </div>
                 <div className="p-3 rounded-2xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700">
@@ -1963,7 +1963,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                     { id: 'lead-1', label: `lead-1 (${countLead1})` },
                     { id: 'lead-2', label: `lead-2 (${countLead2})` },
                     { id: 'waiting_delete', label: `Aguardando exclusão (${countWaitingDelete})` },
-                    { id: 'acompanhar', label: `Acompanhar (${countProtected})` },
+                    { id: 'acompanhar', label: `Pause (${countProtected})` },
                     { id: 'chat_deleted', label: `Apagadas (${countDeleted})` },
                     { id: 'converted', label: `Convertidos (${countConverted})` }
                   ].map((f) => (
@@ -2045,7 +2045,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                             </span>
                             {lead.isProtectedAcompanhar && (
                               <span className="px-2 py-0.5 rounded-lg text-[10px] font-black uppercase bg-emerald-100 text-emerald-800">
-                                🛡️ Acompanhar (Protegido)
+                                ⏸️ Pausado (pause)
                               </span>
                             )}
                           </div>

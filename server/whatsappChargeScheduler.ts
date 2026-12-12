@@ -6,8 +6,10 @@ import {
   deleteWhatsAppChat,
   getWhatsAppStatus,
   hasChatOrMessageLabel,
-  removeChatLabelByName
+  removeChatLabelByName,
+  isAutomationPausedForContact
 } from './whatsappService.ts';
+import { runLeadAutomationCycle } from './whatsappLeadManager.ts';
 import { getServicePrice } from '../services/pricingConfig.ts';
 import { ClientDBRow } from '../types.ts';
 
@@ -412,17 +414,13 @@ function isWithinBillingWindow(): { allowed: boolean; reason?: string } {
   return { allowed: true };
 }
 
-// Promoções de ex-clientes: Segunda a Sexta (SEM finais de semana), das 15:00 às 19:59 (Brasília)
+// Promoções e verificação diária unificada: todos os dias, das 15:00 às 19:59 (Brasília)
 function isWithinPromoWindow(): { allowed: boolean; reason?: string } {
   const nowSp = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
-  const day = nowSp.getDay(); // 0 = Domingo, 6 = Sábado
   const hour = nowSp.getHours();
 
-  if (day === 0 || day === 6) {
-    return { allowed: false, reason: 'Fim de semana (mensagens promocionais pausadas sábados e domingos)' };
-  }
   if (hour < 15 || hour >= 20) {
-    return { allowed: false, reason: `Fora do horário promocional (15h às 20h Brasília, agora são ${hour}h)` };
+    return { allowed: false, reason: `Fora do horário de automação (15h às 20h Brasília, agora são ${hour}h)` };
   }
   return { allowed: true };
 }
@@ -505,9 +503,11 @@ function wasChargedToday(chargedAtIso?: string | null): boolean {
   }
 }
 
-const PIX_CPF_REMINDER_NOTE = '\n\n💡 *Lembrete:* Só para te avisar com carinho que agora a nossa chave Pix é o CPF: 02446198325 💜';
+const PIX_AND_PROMO_FRIENDLY_FOOTER =
+  `\n\n💜 *Chave Pix (CPF):* 02446198325 (Orion Saimon)` +
+  `\n✨ *Observação:* Se esse valor não estiver certinho para o seu caso por você ter entrado em alguma promoção, é só me explicar por aqui que eu verifico o seu último pagamento no meu banco com todo carinho! Se você já realizou o pagamento, pode desconsiderar este recadinho. Qualquer dúvida, estou sempre à disposição! 🌸🍿`;
 
-// Constrói a mensagem amigável e clara seguindo estritamente as regras
+// Constrói a mensagem padrão única, muito amigável e sem tom explícito de cobrança
 export function buildChargeMessage(
   clientName: string,
   service: string,
@@ -521,23 +521,21 @@ export function buildChargeMessage(
     ? rawName
     : 'Dorameira';
   const dataFmt = expiryDate.toLocaleDateString('pt-BR');
-  const precoFmt = price > 0 ? formatCurrency(price) : 'o valor regular do seu plano';
+  const precoFmt = price > 0 ? formatCurrency(price) : 'o valor padrão do seu plano';
 
   if (stage === 'reminder') {
-    // Lembrete antecipado (D-5, ou repescagem até D-1): informativo e gentil, SEM pressão de pagamento, SEM promoções
     if (daysRemaining === 1) {
-      return `Olá, ${displayName}! Tudo bem com você? ✨ Passando apenas para te avisar com carinho que a sua assinatura do *${service}* vence amanhã, dia ${dataFmt}. O valor da assinatura é de *${precoFmt}*. É apenas um lembrete para você poder se organizar com calma! Se tiver qualquer dúvida ou precisar de algo, estamos sempre à disposição por aqui. Tenha um ótimo dia e aproveite seus doramas! 🌸🍿${PIX_CPF_REMINDER_NOTE}`;
+      return `Olá, ${displayName}! Tudo bem com você? ✨ Passando com carinho só para deixar um lembrete amigável de que o ciclo da sua assinatura do *${service}* renova amanhã, dia *${dataFmt}* (valor padrão no sistema: *${precoFmt}*). É só para você ficar tranquila e se organizar com calma!${PIX_AND_PROMO_FRIENDLY_FOOTER}`;
     }
-    return `Olá, ${displayName}! Tudo bem com você? ✨ Passando apenas para te avisar com carinho que a sua assinatura do *${service}* vence no dia ${dataFmt} (daqui a ${daysRemaining} dias). O valor da assinatura é de *${precoFmt}*. É apenas um lembrete para você poder se organizar com calma! Se tiver qualquer dúvida ou precisar de algo, estamos sempre à disposição por aqui. Tenha um ótimo dia e aproveite seus doramas! 🌸🍿${PIX_CPF_REMINDER_NOTE}`;
+    return `Olá, ${displayName}! Tudo bem com você? ✨ Passando com carinho só para deixar um lembrete amigável de que o ciclo da sua assinatura do *${service}* renova no dia *${dataFmt}*, daqui a ${daysRemaining} dias (valor padrão no sistema: *${precoFmt}*). É só para você ficar tranquila e se organizar com calma!${PIX_AND_PROMO_FRIENDLY_FOOTER}`;
   }
 
   if (stage === 'due') {
-    // D0 — convite gentil à renovação
-    return `Olá, ${displayName}! Tudo bem? Esperamos que sim! 🌸 Passando para lembrar que hoje (*${dataFmt}*) é o dia do vencimento da sua assinatura do *${service}* no valor de *${precoFmt}*. Quer renovar hoje para manter seu acesso ativo e não perder seus episódios favoritos? Se já realizou o pagamento, por favor desconsidere este recadinho. Qualquer dúvida, estou por aqui para te ajudar! 🍿✨${PIX_CPF_REMINDER_NOTE}`;
+    return `Olá, ${displayName}! Tudo bem com você? 🌸 Passando com todo carinho para avisar que hoje (*${dataFmt}*) é o dia da renovação da sua assinatura do *${service}* (valor padrão no sistema: *${precoFmt}*), caso você queira continuar acompanhando seus doramas favoritos sem interrupção!${PIX_AND_PROMO_FRIENDLY_FOOTER}`;
   }
 
-  // stage === 'followup' — D+2 apenas: empático, sem pressão, sem mencionar "X dias de atraso"
-  return `Olá, ${displayName}! Tudo bem? Notamos que o acesso à sua assinatura do *${service}* encerrou (dia ${dataFmt}). Sabemos bem como a rotina do dia a dia é corrida! Caso queira continuar acompanhando seus doramas favoritos sem interrupções, me avise por aqui que te envio os dados para renovação. Se tiver acontecido algum imprevisto ou se precisar de alguma ajuda, estou super à disposição! 💜${PIX_CPF_REMINDER_NOTE}`;
+  // stage === 'followup'
+  return `Olá, ${displayName}! Tudo bem com você? 🌸 Passando com carinho porque vimos aqui no sistema que o período da sua assinatura do *${service}* completou o ciclo no dia *${dataFmt}* (valor padrão no sistema: *${precoFmt}*). Sabemos como a rotina é corrida, então deixei os dados abaixo caso você deseje manter seu acesso ativo para continuar assistindo seus doramas!${PIX_AND_PROMO_FRIENDLY_FOOTER}`;
 }
 
 // Constrói a mensagem da campanha de reativação (único lugar onde promoção é permitida)
@@ -566,40 +564,6 @@ export function buildReactivationMessage(
     .replace(/\{valor\}/gi, step === 3 ? v3 : v2);
 }
 
-function getClientPromo3mInfo(
-  progress: Record<string, any>
-): { startedAt: Date; step: 2 | 3; comboPrice: number } | null {
-  const plan = progress?._promo_3m_plan;
-  const startedIso =
-    plan?.startedAt ||
-    progress?._reactivation_step3_sent_at ||
-    progress?._reactivation_step2_sent_at ||
-    progress?._reactivation_campaign_sent_at ||
-    null;
-  if (!startedIso) return null;
-  const startedAt = new Date(startedIso);
-  if (isNaN(startedAt.getTime())) return null;
-
-  const step: 2 | 3 =
-    plan?.step === 3 || Boolean(progress?._reactivation_step3_sent_at) ? 3 : 2;
-  const comboPrice =
-    step === 3
-      ? schedulerState.reactivationStep3Price || 24.9
-      : schedulerState.reactivationStep2Price || 29.9;
-  return { startedAt, step, comboPrice };
-}
-
-function isPromo3mApp(serviceName: string): boolean {
-  const s = String(serviceName || '').toLowerCase();
-  return s.includes('viki') || s.includes('kocowa') || s.includes('wetv');
-}
-
-function isWithinPromo2NextMonths(promoStartedAt: Date, expiry: Date): boolean {
-  const diffDays = Math.round((expiry.getTime() - promoStartedAt.getTime()) / (1000 * 60 * 60 * 24));
-  // Próximos 2 meses após adesão (1ª renovação ~30d e 2ª renovação ~60d); a partir do 3º mês (~90d) volta ao valor normal
-  return diffDays >= 0 && diffDays <= 75;
-}
-
 // Avalia a base do Supabase e retorna a fila completa do dia
 export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
   const { data: clients, error } = await supabase
@@ -616,22 +580,11 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
 
   for (const client of clients as ClientDBRow[]) {
     if (!client.phone_number) continue;
+    if (isAutomationPausedForContact(client.phone_number)) continue;
 
     const subs = normalizeSubscriptions(client.subscriptions);
     const progress = client.game_progress || {};
     const entryMap = parseChargeWhatsappEntries(progress._charge_whatsapp_entries);
-    const promo3m = getClientPromo3mInfo(progress);
-
-    const promoGroupCandidates: Array<{
-      serviceName: string;
-      expiry: Date;
-      daysRemaining: number;
-      expiryKey: string;
-      stage: 'reminder' | 'due' | 'followup';
-      stageLabel: string;
-      lastChargedAt: string | null;
-      alreadySent: boolean;
-    }> = [];
 
     const regularCandidatesByGroup = new Map<
       string,
@@ -662,17 +615,8 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
       const expiryKey = `${expiry.getFullYear()}-${String(expiry.getMonth() + 1).padStart(2, '0')}-${String(expiry.getDate()).padStart(2, '0')}`;
       const serviceKey = normalizeServiceKey(serviceName);
       const lastEntry = entryMap[serviceKey];
-      const isEligiblePromo3m =
-        Boolean(promo3m) &&
-        duration === 1 &&
-        isPromo3mApp(serviceName) &&
-        isWithinPromo2NextMonths(promo3m!.startedAt, expiry);
-
-      const comboServiceName = 'Combo Promo 3 Meses (Viki Pass + Kocowa Plus + WeTV VIP)';
-      const comboEntry = entryMap[normalizeServiceKey(comboServiceName)];
-      const effectiveEntry = isEligiblePromo3m && comboEntry ? comboEntry : lastEntry;
       // Etapas já enviadas neste ciclo de vencimento (se renovou para outro mês, a lista zera)
-      const stagesSentThisCycle = effectiveEntry?.expiryKey === expiryKey ? effectiveEntry.stagesSent || [] : [];
+      const stagesSentThisCycle = lastEntry?.expiryKey === expiryKey ? lastEntry.stagesSent || [] : [];
 
       let stage: 'reminder' | 'due' | 'followup' | null = null;
       let stageLabel = '';
@@ -683,30 +627,15 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
       } else if (daysRemaining <= 0 && daysRemaining >= -1 && !stagesSentThisCycle.includes('due')) {
         stage = 'due';
         stageLabel = daysRemaining === 0 ? 'Vence Hoje (D0)' : 'Vencimento (D0 - repescagem)';
-      } else if (daysRemaining <= -2 && daysRemaining >= -5 && !stagesSentThisCycle.includes('followup')) {
+      } else if (daysRemaining <= -2 && !stagesSentThisCycle.includes('followup')) {
         stage = 'followup';
         stageLabel = `Vencido há ${Math.abs(daysRemaining)} dias (D+${Math.abs(daysRemaining)})`;
       }
 
       if (!stage) continue;
 
-      const lastChargedAt = effectiveEntry?.chargedAt || progress._charge_whatsapp_last_at || null;
+      const lastChargedAt = lastEntry?.chargedAt || progress._charge_whatsapp_last_at || null;
       const alreadySent = wasChargedToday(lastChargedAt);
-
-      if (isEligiblePromo3m && promo3m) {
-        promoGroupCandidates.push({
-          serviceName,
-          expiry,
-          daysRemaining,
-          expiryKey,
-          stage,
-          stageLabel,
-          lastChargedAt,
-          alreadySent
-        });
-        continue;
-      }
-
       const price = getServicePrice(serviceName, duration);
       // Agrupa pelo número de dias restantes (D-5, D0, D+2 etc.) e pelo stage,
       // NÃO pela data calendário exata — assim apps com datas de início diferentes
@@ -728,7 +657,7 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
       regularCandidatesByGroup.set(groupKey, list);
     }
 
-    // Agrupa assinaturas regulares que vencem no mesmo dia e etapa em uma única mensagem somando os valores
+    // Agrupa assinaturas que vencem no mesmo dia e etapa em uma única mensagem padrão somando os valores
     for (const groupItems of regularCandidatesByGroup.values()) {
       if (groupItems.length === 0) continue;
       const first = groupItems[0];
@@ -765,43 +694,6 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
         lastChargedAt: first.lastChargedAt
       });
     }
-
-    // Agrupa os apps do plano promocional de 3 meses em uma única cobrança com o valor promocional
-    if (promoGroupCandidates.length > 0 && promo3m) {
-      const first = promoGroupCandidates[0];
-      const comboName =
-        promoGroupCandidates.length >= 2
-          ? 'Combo Promo 3 Meses (Viki Pass + Kocowa Plus + WeTV VIP)'
-          : `${first.serviceName} (Promo 3 Meses)`;
-      const comboKey = normalizeServiceKey(comboName);
-      const price = promo3m.comboPrice;
-      const priceFormatted = formatCurrency(price);
-      const message = buildChargeMessage(
-        client.client_name,
-        comboName,
-        first.expiry,
-        first.daysRemaining,
-        price,
-        first.stage
-      );
-
-      queue.push({
-        id: `${client.id}::${comboKey}::${first.stage}`,
-        clientId: client.id,
-        clientName: client.client_name || 'Dorameira',
-        phoneNumber: client.phone_number,
-        service: comboName,
-        stage: first.stage,
-        stageLabel: `${first.stageLabel} · Promo 3 Meses`,
-        daysRemaining: first.daysRemaining,
-        expiryDateStr: first.expiry.toLocaleDateString('pt-BR'),
-        price,
-        priceFormatted,
-        message,
-        alreadySentToday: first.alreadySent,
-        lastChargedAt: first.lastChargedAt
-      });
-    }
   }
 
   // Ordena prioritariamente: 1º Vence hoje (D0), 2º Vencidos (D+), 3º Lembretes (D-)
@@ -828,7 +720,14 @@ export async function sendSingleCharge(
   );
 
   if (!target) {
+    const { data: row } = await supabase.from('clients').select('phone_number').eq('id', clientId).maybeSingle();
+    if (row?.phone_number && isAutomationPausedForContact(row.phone_number)) {
+      return { success: false, message: 'Automação pausada para este contato (etiqueta pause).' };
+    }
     return { success: false, message: 'Cliente/assinatura não elegível para cobrança no momento.' };
+  }
+  if (isAutomationPausedForContact(target.phoneNumber)) {
+    return { success: false, message: 'Automação pausada para este contato (etiqueta pause).' };
   }
 
   const result = await sendWhatsAppTextMessage(target.phoneNumber, target.message, { labelName: 'Cobrança' });
@@ -1090,13 +989,14 @@ export async function getReactivationQueue(): Promise<ReactivationQueueItem[]> {
   for (const c of allClients as ClientDBRow[]) {
     if (!c.deleted) continue;
     if (!isValidPhoneCandidate(c.phone_number)) continue;
+    const progress = c.game_progress || {};
+    if (isAutomationPausedForContact(c.phone_number, progress._reactivation_last_jid)) continue;
     const subs = normalizeSubscriptions(c.subscriptions).filter((s) => String(s || '').trim().length > 0);
     // Regra: "completamente na lixeira, sem nenhum app"
     if (subs.length > 0) continue;
     // Se o número realizou compra / está cadastrado como cliente ativo, para o funil de promoção
     if (isPhoneActiveCustomer(c.phone_number, activePhoneKeys)) continue;
 
-    const progress = c.game_progress || {};
     if (progress._reactivation_campaign_invalid_phone) continue;
 
     const deletedAt: string | null = progress._deleted_at || c.last_active_at || c.created_at || null;
@@ -1195,7 +1095,14 @@ export async function sendSingleReactivation(clientId: string): Promise<{ succes
   const queue = await getReactivationQueue();
   const target = queue.find((q) => q.clientId === clientId);
   if (!target) {
+    const { data: row } = await supabase.from('clients').select('phone_number, game_progress').eq('id', clientId).maybeSingle();
+    if (row?.phone_number && isAutomationPausedForContact(row.phone_number, (row as any)?.game_progress?._reactivation_last_jid)) {
+      return { success: false, message: 'Automação pausada para este contato (etiqueta pause).' };
+    }
     return { success: false, message: 'Ex-cliente não encontrado, já realizou compra ou não está na lixeira sem apps.' };
+  }
+  if (isAutomationPausedForContact(target.phoneNumber)) {
+    return { success: false, message: 'Automação pausada para este contato (etiqueta pause).' };
   }
   if (target.currentStep !== 1 && target.currentStep !== 2 && target.currentStep !== 3) {
     return { success: false, message: `${target.clientName} já completou todas as 3 mensagens promocionais.` };
@@ -1287,6 +1194,10 @@ export async function runReactivationCampaign(manualTrigger: boolean = false): P
     console.log(`[Reativação] ${chatsToDelete.length} conversa(s) elegíveis para exclusão automática (3 dias após 3ª mensagem sem compra).`);
   }
   for (const target of chatsToDelete) {
+    if (isAutomationPausedForContact(target.phoneNumber)) {
+      skipped++;
+      continue;
+    }
     if (isPhoneActiveCustomer(target.phoneNumber, activePhoneKeys)) {
       skipped++;
       continue;
@@ -1324,7 +1235,7 @@ export async function runReactivationCampaign(manualTrigger: boolean = false): P
           phoneNumber: target.phoneNumber,
           clientName: target.clientName,
           service: 'Campanha',
-          stage: 'Promoção - Exclusão Bloqueada (Etiqueta ACOMPANHAR)',
+          stage: 'Promoção - Exclusão Bloqueada (Etiqueta pause)',
           status: 'skipped',
           error: delRes.error
         });
@@ -1367,6 +1278,10 @@ export async function runReactivationCampaign(manualTrigger: boolean = false): P
         console.log(`[Reativação] Parando ciclo automático: ${win.reason}.`);
         return false;
       }
+    }
+    if (isAutomationPausedForContact(target.phoneNumber)) {
+      skipped++;
+      return true;
     }
     if (isPhoneActiveCustomer(target.phoneNumber, activePhoneKeys)) {
       skipped++;
@@ -1560,7 +1475,7 @@ export async function cleanupRenewedChargeChats(): Promise<{ deleted: number; sk
         phoneNumber: client.phone_number,
         clientName: client.client_name || client.phone_number,
         service: freshGp._charge_whatsapp_last_service || 'Cobrança',
-        stage: 'Cobrança - Exclusão Bloqueada (Etiqueta ACOMPANHAR)',
+        stage: 'Cobrança - Exclusão Bloqueada (Etiqueta pause)',
         status: 'skipped',
         error: delRes.error
       });
@@ -1767,6 +1682,17 @@ export async function runDailyChargeCycle(manualTrigger: boolean = false): Promi
       console.log('[Scheduler] Campanha promocional para clientes ativos desativada nas configurações. Pulando.');
     }
 
+    // Executa a verificação diária de leads junto à rotina das 15h
+    try {
+      console.log('[Scheduler] Executando verificação diária de leads...');
+      const leadSummary = await runLeadAutomationCycle({ force: manualTrigger });
+      console.log(
+        `[Scheduler] Leads verificados: ${leadSummary.checked} | Msg1: ${leadSummary.step1Sent} | Msg2: ${leadSummary.step2Sent} | Apagados: ${leadSummary.deleted} | Convertidos: ${leadSummary.converted}`
+      );
+    } catch (leadErr: any) {
+      console.error('[Scheduler] Erro ao executar verificação de leads no ciclo diário:', leadErr?.message || leadErr);
+    }
+
     return { success: true, summary };
   } catch (err) {
     console.error('[Scheduler] Erro crítico no ciclo de cobranças:', err);
@@ -1777,10 +1703,9 @@ export async function runDailyChargeCycle(manualTrigger: boolean = false): Promi
 }
 
 // Inicia o agendador em segundo plano:
-// Cobranças: todos os dias (Seg-Dom), 15h às 20h Brasília
-// Promoções: Segunda a Sexta (sem fins de semana), 15h às 20h Brasília
+// Verificação diária unificada (Cobranças, Promoções e Leads): todos os dias (Seg-Dom), 15h às 20h Brasília
 export function startDailyChargeScheduler() {
-  console.log('[Scheduler] Agendador ativado. Cobranças: todos os dias 15h-20h | Promoções: Seg-Sex 15h-20h (Brasília).');
+  console.log('[Scheduler] Agendador ativado. Verificação diária unificada (cobranças, promoções e leads): todos os dias 15h-20h (Brasília).');
 
   // Limpeza inicial nas conversas atuais assim que o WhatsApp conectar
   let initialLabelCleanupDone = false;
@@ -1902,10 +1827,11 @@ export async function getClientPromoQueue(): Promise<ClientPromoQueueItem[]> {
 
   for (const c of activeClients as ClientDBRow[]) {
     if (!isValidPhoneCandidate(c.phone_number)) continue;
+    const progress = c.game_progress || {};
+    if (isAutomationPausedForContact(c.phone_number, progress._client_promo_last_jid)) continue;
     const subs = normalizeSubscriptions(c.subscriptions).filter((s) => String(s || '').trim().length > 0);
     if (subs.length === 0) continue;
 
-    const progress = c.game_progress || {};
     if (progress._client_promo_invalid_phone) continue;
 
     const { ownedKeys, ownedLabels } = extractOwnedAppKeys(subs);
@@ -1982,7 +1908,14 @@ export async function sendSingleClientPromo(clientId: string): Promise<{ success
   const queue = await getClientPromoQueue();
   const target = queue.find((q) => q.clientId === clientId);
   if (!target) {
+    const { data: row } = await supabase.from('clients').select('phone_number, game_progress').eq('id', clientId).maybeSingle();
+    if (row?.phone_number && isAutomationPausedForContact(row.phone_number, (row as any)?.game_progress?._client_promo_last_jid)) {
+      return { success: false, message: 'Automação pausada para este contato (etiqueta pause).' };
+    }
     return { success: false, message: 'Cliente não encontrado ou já possui todos os 6 apps.' };
+  }
+  if (isAutomationPausedForContact(target.phoneNumber)) {
+    return { success: false, message: 'Automação pausada para este contato (etiqueta pause).' };
   }
   if (target.alreadySent) {
     return { success: false, message: `${target.clientName} já recebeu a promoção para clientes anteriormente.` };
@@ -2117,7 +2050,7 @@ export async function runClientPromoCampaign(manualTrigger: boolean = false): Pr
           phoneNumber: target.phoneNumber,
           clientName: target.clientName,
           service: target.missingApps.map((a) => a.label).join(', '),
-          stage: 'Promo Cliente - Exclusão Bloqueada (Etiqueta ACOMPANHAR)',
+          stage: 'Promo Cliente - Exclusão Bloqueada (Etiqueta pause)',
           status: 'skipped',
           error: delRes.error
         });
@@ -2153,6 +2086,10 @@ export async function runClientPromoCampaign(manualTrigger: boolean = false): Pr
 
   for (const target of candidates) {
     if (sent >= remaining) break;
+    if (isAutomationPausedForContact(target.phoneNumber)) {
+      skipped++;
+      continue;
+    }
     if (!manualTrigger) {
       const win = isWithinPromoWindow();
       if (!win.allowed) {

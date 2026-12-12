@@ -62,21 +62,22 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
   * Remove etiquetas "Promoção", "Promoção Cliente" e "promo cliente" se comprou promoção.
 
 6. COBRANÇAS AUTOMÁTICAS, PROMOÇÕES E LEADS
-- Agendador de Cobranças: roda todos os dias (Seg–Dom) das 15h às 20h (Brasília), com intervalo anti-ban de 10–18s entre mensagens.
-  * Etapas: Lembrete (D-5 a D-1), Vence Hoje (D0 / repescagem D+1), Vencido/Follow-up (D+2 a D+5).
+- Verificação diária unificada às 15:00 (todos os dias, Seg–Dom, das 15h às 20h Brasília, com intervalo anti-ban de 10–18s):
+  * Devedores/Cobranças: verifica todos os clientes ativos (Lembrete D-5 a D-1, Vence Hoje D0/D+1 e Vencido/Follow-up D+2 em diante), aplicando uma única mensagem padrão muito amigável, sem tom explícito de cobrança, para TODOS os clientes (inclusive quem comprou com promoção/desconto), informando a chave Pix CPF 02446198325 (Orion Saimon) e orientando que, se o valor não estiver certo por ter entrado em alguma promoção, basta explicar para conferência do último pagamento no banco.
   * Agrupa apps que vencem no mesmo dia/etapa em uma única mensagem somando valores. Aplica etiqueta "Cobrança".
   * No início do ciclo (e ao conectar o servidor), limpa etiquetas "Cobrança" de clientes que já pagaram (sem apps <= 5 dias) e limpa etiquetas de promoção de quem já comprou.
-- Campanhas Promocionais (Seg–Sex, 15h–20h Brasília):
-  * Reativação de ex-clientes (lixeira): 3 etapas (1 dia útil entre elas) oferecendo combo Viki + Kocowa + WeTV por 3 meses (etiqueta "Promoção"). Conversa apagada 3 dias corridos após a 3ª mensagem se não houver compra (exceto ACOMPANHAR). Limite diário configurável no painel.
-  * Promoção Cliente (clientes ativos): oferece os apps que a cliente ainda não possui com desconto por 1 mês (etiqueta "promo cliente"). Conversa apagada 3 dias corridos após o envio se não comprar (exceto ACOMPANHAR).
-  * Cobrança/renovação: a conversa só é apagada 3 dias após a última cobrança quando TODOS os apps já foram renovados (sem pendência e sem tolerância ativa) e sem etiqueta ACOMPANHAR. Se ainda há app pendente/em tolerância, a conversa é mantida.
+- Campanhas Promocionais (todos os dias, 15h–20h Brasília, mesmo que a conversa não exista mais):
+  * Reativação de ex-clientes (lixeira): 3 etapas (1 dia útil entre elas) oferecendo combo Viki + Kocowa + WeTV por 3 meses (etiqueta "Promoção"). Conversa apagada 3 dias corridos após a 3ª mensagem se não houver compra (exceto etiqueta "pause"). Limite diário configurável no painel.
+  * Promoção Cliente (clientes ativos): oferece os apps que a cliente ainda não possui com desconto por 1 mês (etiqueta "promo cliente"). Conversa apagada 3 dias corridos após o envio se não comprar (exceto etiqueta "pause").
+  * Cobrança/renovação: a conversa só é apagada 3 dias após a última cobrança quando TODOS os apps já foram renovados (sem pendência e sem tolerância ativa) e sem etiqueta "pause". Se ainda há app pendente/em tolerância, a conversa é mantida.
 - Funil de Leads (números novos que não estão em clientes ativos nem na lixeira):
   * Aguarda 5 segundos após a primeira mensagem antes de responder (cancela se você responder antes ou se o número virar cliente).
   * Envia mensagem oficial de boas-vindas com preços e link do grupo + aplica etiqueta "lead-1".
   * Sem resposta em 2 dias úteis → envia follow-up 1 e muda para "lead-2".
-  * Sem resposta em +2 dias úteis → envia mensagem final ("waiting_delete") e após 2 dias corridos apaga o chat automaticamente (EXCETO conversas com etiqueta "ACOMPANHAR", que são 100% protegidas contra exclusão e também não recebem mensagens do funil de leads).
-  * Os leads são salvos no Supabase (history_settings, chave whatsapp_leads_v1) e também sincronizados a partir das etiquetas lead-1/lead-2 do WhatsApp; o ciclo diário roda a partir das 15h.
-- Regra global ACOMPANHAR: a etiqueta bloqueia qualquer exclusão automática de conversa. Na Reativação e na Promo Cliente ela NÃO impede o envio das mensagens, só a exclusão.
+  * Sem resposta em +2 dias úteis → envia mensagem final ("waiting_delete") e após 2 dias corridos apaga o chat automaticamente.
+  * Os leads são salvos no Supabase (history_settings, chave whatsapp_leads_v1) e também sincronizados a partir das etiquetas lead-1/lead-2 do WhatsApp; a verificação diária roda todos os dias a partir das 15h junto com cobranças e promoções.
+- Regra global da etiqueta "pause": TODAS as automações (cobranças, reativação, promoção cliente, leads, IAs privadas e exclusão automática) SÓ param se a conversa estiver etiquetada como "pause". Com qualquer outra etiqueta (Cobrança, Promoção, ACOMPANHAR, etc.) e até mesmo se a conversa não existir mais no WhatsApp, a automação continua funcionando normalmente.
+- Limpeza obrigatória antes de apagar conversas: antes de executar qualquer exclusão automática de conversa no WhatsApp, o sistema remove TODAS as etiquetas (tanto da conversa quanto de mensagens) para evitar que a conversa ressurja com etiquetas.
   * Na aba Leads do painel é possível ver todos os leads e excluir qualquer um (removendo lead-1/lead-2 para permitir boas-vindas novamente).
 
 7. AUTOMAÇÕES DE TV, CREDENCIAIS E GRUPO
