@@ -30,6 +30,11 @@ export const DEFAULT_PERSONAL_CATEGORIES: string[] = [
   'Outros',
 ];
 
+export const DEFAULT_PRESUMED_EXPENSES: Record<string, number> = {
+  'Alimentação': 750,
+  'Lazer': 350,
+};
+
 export type PersonalEntryType = 'expense' | 'income';
 export type PersonalEntryStatus = 'pending' | 'paid';
 export type PersonalAutoSource = 'credential' | 'ads';
@@ -56,6 +61,7 @@ export interface PersonalFinanceStoreV1 {
   version: 1;
   categories: string[];
   learnedRules: string[];
+  presumedExpenses: Record<string, number>;
   entries: PersonalFinanceEntry[];
   updatedAt: string;
 }
@@ -111,6 +117,15 @@ export interface CategoryBreakdownItem {
   percentage: number;
 }
 
+export interface PresumedExpenseItem {
+  category: string;
+  presumedAmount: number;
+  actualSpent: number;
+  remainingPresumed: number;
+  overBudget: number;
+  percentUsed: number;
+}
+
 export interface PersonalFinanceSummary {
   monthKey: string;
   todayIso: string;
@@ -138,10 +153,18 @@ export interface PersonalFinanceSummary {
   };
   expenseCategories: CategoryBreakdownItem[];
   incomeCategories: CategoryBreakdownItem[];
+  presumedExpenses: {
+    items: PresumedExpenseItem[];
+    totalPresumed: number;
+    totalRemainingPresumed: number;
+    totalWithPresumed: number;
+  };
   personalNetBalance: number;
+  personalNetWithPresumed: number;
   eudoramaMonthlyNet: number;
   autoSystemExpensesTotal: number;
   consolidatedNetBalance: number;
+  consolidatedNetWithPresumed: number;
 }
 
 const getBrasiliaNow = (nowRef?: Date): Date => {
@@ -270,10 +293,28 @@ const findOrCreateCategoryLabel = (categories: string[], rawCategory?: string | 
   return { category: clean, categories: [...categories, clean] };
 };
 
+const mergePresumedExpenses = (raw: unknown): Record<string, number> => {
+  const result: Record<string, number> = { ...DEFAULT_PRESUMED_EXPENSES };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      const cat = String(k || '').replace(/\s+/g, ' ').trim();
+      const num = Number(v);
+      if (!cat || !Number.isFinite(num) || num < 0) continue;
+      if (num === 0) {
+        delete result[cat];
+      } else {
+        result[cat] = Number(num.toFixed(2));
+      }
+    }
+  }
+  return result;
+};
+
 export const createEmptyPersonalFinanceStore = (): PersonalFinanceStoreV1 => ({
   version: 1,
   categories: [...DEFAULT_PERSONAL_CATEGORIES],
   learnedRules: [],
+  presumedExpenses: { ...DEFAULT_PRESUMED_EXPENSES },
   entries: [],
   updatedAt: new Date().toISOString(),
 });
@@ -355,6 +396,7 @@ export const normalizePersonalFinanceStore = (raw: unknown): PersonalFinanceStor
     version: 1,
     categories,
     learnedRules,
+    presumedExpenses: mergePresumedExpenses(obj.presumedExpenses),
     entries,
     updatedAt: String(obj.updatedAt || new Date().toISOString()),
   };
@@ -629,6 +671,31 @@ export const removePersonalLearnedRule = (
   };
 };
 
+export const setPresumedExpense = (
+  store: PersonalFinanceStoreV1,
+  categoryName: string,
+  amount: number
+): { store: PersonalFinanceStoreV1; category: string; amount: number } => {
+  const { category, categories } = findOrCreateCategoryLabel(store.categories, categoryName, 'expense');
+  const val = Number(Math.max(0, Number(amount) || 0).toFixed(2));
+  const nextPresumed = { ...(store.presumedExpenses || { ...DEFAULT_PRESUMED_EXPENSES }) };
+  if (val <= 0) {
+    delete nextPresumed[category];
+  } else {
+    nextPresumed[category] = val;
+  }
+  return {
+    store: {
+      ...store,
+      categories,
+      presumedExpenses: nextPresumed,
+      updatedAt: new Date().toISOString(),
+    },
+    category,
+    amount: val,
+  };
+};
+
 export const computePersonalFinanceSummary = (
   store: PersonalFinanceStoreV1,
   monthKeyInput?: string,
@@ -776,6 +843,41 @@ export const computePersonalFinanceSummary = (
   // Evita abater duas vezes credenciais e anúncios que já foram descontados de eudoramaMonthlyNet
   const consolidatedNetBalance = Number((roundedEudoramaNet + roundedAutoSys + roundedIncTotal - roundedExpTotal).toFixed(2));
 
+  // Gastos presumidos mensais (Alimentação R$ 750,00, Lazer R$ 350,00, etc.)
+  const presumedMap = store.presumedExpenses || DEFAULT_PRESUMED_EXPENSES;
+  const presumedItems: PresumedExpenseItem[] = [];
+  let totalPresumed = 0;
+  let totalRemainingPresumed = 0;
+
+  for (const [cat, presumedValRaw] of Object.entries(presumedMap)) {
+    const presumedAmount = Number(Math.max(0, Number(presumedValRaw) || 0).toFixed(2));
+    if (presumedAmount <= 0) continue;
+    const matchedCatEntry = Array.from(expCatMap.entries()).find(
+      ([k]) => k.toLowerCase() === cat.toLowerCase()
+    );
+    const actualSpent = Number((matchedCatEntry ? matchedCatEntry[1].total : 0).toFixed(2));
+    const remainingPresumed = Number(Math.max(0, presumedAmount - actualSpent).toFixed(2));
+    const overBudget = Number(Math.max(0, actualSpent - presumedAmount).toFixed(2));
+    const percentUsed = presumedAmount > 0 ? Number(((actualSpent / presumedAmount) * 100).toFixed(1)) : 0;
+
+    totalPresumed += presumedAmount;
+    totalRemainingPresumed += remainingPresumed;
+    presumedItems.push({
+      category: cat,
+      presumedAmount,
+      actualSpent,
+      remainingPresumed,
+      overBudget,
+      percentUsed,
+    });
+  }
+
+  const roundedPresumed = Number(totalPresumed.toFixed(2));
+  const roundedRemainingPresumed = Number(totalRemainingPresumed.toFixed(2));
+  const totalWithPresumed = Number((roundedExpTotal + roundedRemainingPresumed).toFixed(2));
+  const personalNetWithPresumed = Number((roundedIncTotal - totalWithPresumed).toFixed(2));
+  const consolidatedNetWithPresumed = Number((consolidatedNetBalance - roundedRemainingPresumed).toFixed(2));
+
   return {
     monthKey,
     todayIso,
@@ -803,10 +905,18 @@ export const computePersonalFinanceSummary = (
     },
     expenseCategories: toCatBreakdown(expCatMap, roundedExpTotal),
     incomeCategories: toCatBreakdown(incCatMap, roundedIncTotal),
+    presumedExpenses: {
+      items: presumedItems,
+      totalPresumed: roundedPresumed,
+      totalRemainingPresumed: roundedRemainingPresumed,
+      totalWithPresumed,
+    },
     personalNetBalance,
+    personalNetWithPresumed,
     eudoramaMonthlyNet: roundedEudoramaNet,
     autoSystemExpensesTotal: roundedAutoSys,
     consolidatedNetBalance,
+    consolidatedNetWithPresumed,
   };
 };
 

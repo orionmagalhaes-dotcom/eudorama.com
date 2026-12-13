@@ -60,6 +60,7 @@ import {
   removePersonalCategory,
   removePersonalLearnedRule,
   setPersonalFinanceEntryMonthStatus,
+  setPresumedExpense,
   syncSystemExpensesIntoPersonalStore,
   updatePersonalFinanceEntry,
   type PersonalFinanceStoreV1
@@ -490,10 +491,14 @@ function formatPersonalFinanceContextBlock(store: PersonalFinanceStoreV1): strin
     store.learnedRules.length > 0
       ? store.learnedRules.map((r, i) => `${i + 1}. ${r}`).join('\n')
       : 'Nenhuma regra pessoal extra salva ainda.';
+  const presumedList = summary.presumedExpenses.items
+    .map((p) => `${p.category}: R$ ${p.presumedAmount.toFixed(2)} (restante R$ ${p.remainingPresumed.toFixed(2)})`)
+    .join(' | ');
   return [
     `=== FINANÇA PESSOAL DO ORION (${summary.monthKey}) ===`,
     `Categorias disponíveis: ${store.categories.join(', ')}`,
-    `Resumo atual do mês (sem EuDorama): Gastos R$ ${summary.expenses.total.toFixed(2)} (Fixos R$ ${summary.expenses.fixedTotal.toFixed(2)} | A pagar R$ ${summary.expenses.pendingTotal.toFixed(2)}) · Receitas externas R$ ${summary.incomes.total.toFixed(2)} · Balanço Pessoal R$ ${summary.personalNetBalance.toFixed(2)}`,
+    `Gastos presumidos mensais: ${presumedList || 'Nenhum'} (Total presumido: R$ ${summary.presumedExpenses.totalPresumed.toFixed(2)})`,
+    `Resumo atual do mês (sem EuDorama): Gastos lançados R$ ${summary.expenses.total.toFixed(2)} (c/ presumido R$ ${summary.presumedExpenses.totalWithPresumed.toFixed(2)}) · Receitas externas R$ ${summary.incomes.total.toFixed(2)} · Balanço Pessoal R$ ${summary.personalNetBalance.toFixed(2)} (c/ presumido R$ ${summary.personalNetWithPresumed.toFixed(2)})`,
     `Regras e hábitos pessoais aprendidos:\n${rulesText}`
   ].join('\n');
 }
@@ -2086,7 +2091,7 @@ function buildAdminToolDeclarations(speakerName: 'Orion'): GeminiFunctionDeclara
           properties: {
             action: {
               type: 'STRING',
-              enum: ['add', 'update', 'mark_paid', 'mark_pending', 'delete', 'add_category', 'remove_category', 'learn_rule', 'remove_rule']
+              enum: ['add', 'update', 'mark_paid', 'mark_pending', 'delete', 'add_category', 'remove_category', 'set_presumed_expense', 'learn_rule', 'remove_rule']
             },
             entryId: { type: 'STRING', description: 'ID exato do lançamento (opcional se informar searchTitle).' },
             searchTitle: { type: 'STRING', description: 'Nome/título do gasto ou receita para localizar ao editar, excluir ou marcar pagamento.' },
@@ -3556,15 +3561,18 @@ async function executeAdminToolCall(
         return true;
       });
 
-      return {
+        return {
         ok: true,
         monthKey: summary.monthKey,
         expenses: summary.expenses,
         incomes: summary.incomes,
+        presumedExpenses: summary.presumedExpenses,
         personalNetBalance: summary.personalNetBalance,
+        personalNetWithPresumed: summary.personalNetWithPresumed,
         eudoramaNetNoAds: summary.eudoramaMonthlyNet,
         autoSystemExpensesTotal: summary.autoSystemExpensesTotal,
         consolidatedNetBalance: summary.consolidatedNetBalance,
+        consolidatedNetWithPresumed: summary.consolidatedNetWithPresumed,
         expenseCategories: summary.expenseCategories,
         incomeCategories: summary.incomeCategories,
         categories: store.categories,
@@ -3602,6 +3610,23 @@ async function executeAdminToolCall(
         }
         await saveServerPersonalFinance(res.store);
         return { ok: true, action, removedCategory: catName, categories: res.store.categories };
+      }
+
+      if (action === 'set_presumed_expense') {
+        const catName = String(args.category || args.title || '').trim();
+        const amount = Number(args.amount);
+        if (!catName) return { ok: false, error: 'MISSING_CATEGORY', message: 'Informe a categoria (ex: Alimentação, Lazer).' };
+        if (!Number.isFinite(amount) || amount < 0) return { ok: false, error: 'INVALID_AMOUNT', message: 'Informe um valor válido (>= 0).' };
+        const res = setPresumedExpense(store, catName, amount);
+        await saveServerPersonalFinance(res.store);
+        const summary = computePersonalFinanceSummary(res.store, targetMonth);
+        return {
+          ok: true,
+          action,
+          category: res.category,
+          amount: res.amount,
+          presumedExpenses: summary.presumedExpenses
+        };
       }
 
       if (action === 'learn_rule') {

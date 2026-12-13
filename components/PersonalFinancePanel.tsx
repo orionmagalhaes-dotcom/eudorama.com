@@ -38,6 +38,7 @@ import {
   removePersonalCategory,
   removePersonalLearnedRule,
   setPersonalFinanceEntryMonthStatus,
+  setPresumedExpense,
   syncSystemExpensesIntoPersonalStore,
   updatePersonalFinanceEntry,
   type PersonalEntryStatus,
@@ -114,6 +115,8 @@ export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
   const [showCategoryManager, setShowCategoryManager] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState('');
   const [newRuleText, setNewRuleText] = useState('');
+  const [editingPresumedCat, setEditingPresumedCat] = useState<string | null>(null);
+  const [editingPresumedAmount, setEditingPresumedAmount] = useState<string>('');
 
   const refreshStore = async (silent = false) => {
     const now = Date.now();
@@ -353,6 +356,15 @@ export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
     await persistNextStore(nextStore, 'Regra removida.');
   };
 
+  const handleSavePresumedExpense = async (category: string) => {
+    const num = parseFloat(editingPresumedAmount.replace(',', '.'));
+    if (!Number.isFinite(num) || num < 0) return;
+    const { store: nextStore } = setPresumedExpense(store, category, num);
+    setEditingPresumedCat(null);
+    setEditingPresumedAmount('');
+    await persistNextStore(nextStore, `Gasto presumido de ${category} atualizado!`);
+  };
+
   const customCategories = store.categories.filter(
     (c) => !DEFAULT_PERSONAL_CATEGORIES.some((d) => d.toLowerCase() === c.toLowerCase())
   );
@@ -438,6 +450,7 @@ export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
             </div>
             <h4 className="text-3xl font-black mt-1">R$ {formatCurrency(summary.expenses.total)}</h4>
             <div className="mt-3 pt-3 border-t border-white/15 text-[11px] font-bold text-rose-100 space-y-0.5">
+              <p>c/ Presumido: R$ {formatCurrency(summary.presumedExpenses.totalWithPresumed)} (+R$ {formatCurrency(summary.presumedExpenses.totalRemainingPresumed)})</p>
               <p>Fixos: R$ {formatCurrency(summary.expenses.fixedTotal)} · Não fixos: R$ {formatCurrency(summary.expenses.variableTotal)}</p>
               <p>Pagos: R$ {formatCurrency(summary.expenses.paidTotal)} · A pagar: R$ {formatCurrency(summary.expenses.pendingTotal)}</p>
             </div>
@@ -470,9 +483,12 @@ export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
             }`}>
               R$ {formatCurrency(summary.personalNetBalance)}
             </h4>
-            <p className="text-[11px] font-bold text-gray-500 dark:text-gray-400 mt-3">
-              {summary.expenses.count} gasto(s) · {summary.incomes.count} receita(s) externa(s) no mês
-            </p>
+            <div className="mt-3 text-[11px] font-bold text-gray-500 dark:text-gray-400 space-y-0.5">
+              <p className={summary.personalNetWithPresumed >= 0 ? 'text-teal-600 dark:text-teal-300' : 'text-orange-600 dark:text-orange-300'}>
+                c/ Presumido: R$ {formatCurrency(summary.personalNetWithPresumed)}
+              </p>
+              <p>{summary.expenses.count} gasto(s) · {summary.incomes.count} receita(s) externa(s)</p>
+            </div>
           </div>
 
           <div className="bg-gradient-to-br from-slate-800 to-indigo-950 p-6 rounded-3xl text-white shadow-lg">
@@ -485,8 +501,9 @@ export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
               R$ {formatCurrency(summary.consolidatedNetBalance)}
             </h4>
             <div className="mt-3 pt-3 border-t border-white/15 text-[11px] font-bold text-indigo-100 space-y-0.5">
+              <p className="text-cyan-200">c/ Gasto Presumido: R$ {formatCurrency(summary.consolidatedNetWithPresumed)}</p>
               <p>Líquido EuDorama: R$ {formatCurrency(eudoramaMonthlyNet)}</p>
-              <p>Com Líq. Estimado: R$ {formatCurrency(eudoramaEstimatedNet + summary.autoSystemExpensesTotal + summary.personalNetBalance)}</p>
+              <p>Com Líq. Estimado: R$ {formatCurrency(eudoramaEstimatedNet + summary.autoSystemExpensesTotal + summary.personalNetWithPresumed)}</p>
               {summary.autoSystemExpensesTotal > 0 && (
                 <p className="text-[10px] text-cyan-200">
                   * Sem abater em dobro R$ {formatCurrency(summary.autoSystemExpensesTotal)} de credenciais/anúncios
@@ -495,6 +512,107 @@ export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
             </div>
           </div>
         </div>
+
+        {/* GASTO PRESUMIDO MENSAL (ALIMENTAÇÃO & LAZER) */}
+        {summary.presumedExpenses.items.length > 0 && (
+          <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-3xl p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="font-black text-sm text-gray-900 dark:text-white flex items-center gap-2">
+                  <Sparkles size={16} className="text-indigo-500" />
+                  Gasto Presumido Mensal (Alimentação & Lazer)
+                </h4>
+                <p className="text-[11px] font-medium text-gray-500 dark:text-gray-400">
+                  Orçamento mensal estimado para categorias variáveis — ao lançar gastos reais na categoria, o restante presumido é abatido automaticamente sem duplicar
+                </p>
+              </div>
+              <span className="px-3 py-1.5 rounded-xl bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-200 text-xs font-black">
+                Total Presumido: R$ {formatCurrency(summary.presumedExpenses.totalPresumed)} · Restante: R$ {formatCurrency(summary.presumedExpenses.totalRemainingPresumed)}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {summary.presumedExpenses.items.map((pItem) => {
+                const isEditing = editingPresumedCat === pItem.category;
+                return (
+                  <div
+                    key={pItem.category}
+                    className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-700 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="font-black text-sm text-gray-900 dark:text-white">{pItem.category}</span>
+                        <p className="text-[11px] font-bold text-gray-500 dark:text-gray-400">
+                          Gasto real no mês: <span className="text-rose-600">R$ {formatCurrency(pItem.actualSpent)}</span> ·{' '}
+                          {pItem.overBudget > 0 ? (
+                            <span className="text-red-600">Excedeu R$ {formatCurrency(pItem.overBudget)}</span>
+                          ) : (
+                            <span className="text-teal-600">Presumido restante: R$ {formatCurrency(pItem.remainingPresumed)}</span>
+                          )}
+                        </p>
+                      </div>
+
+                      {isEditing ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={editingPresumedAmount}
+                            onChange={(e) => setEditingPresumedAmount(e.target.value)}
+                            className="w-24 bg-gray-50 dark:bg-slate-800 px-2.5 py-1.5 rounded-xl border border-indigo-400 text-xs font-black outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => void handleSavePresumedExpense(pItem.category)}
+                            className="p-1.5 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
+                            title="Salvar"
+                          >
+                            <Check size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingPresumedCat(null)}
+                            className="p-1.5 rounded-lg bg-gray-200 dark:bg-slate-700 text-gray-600 dark:text-gray-200"
+                            title="Cancelar"
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2">
+                          <span className="font-black text-base text-indigo-600 dark:text-indigo-400">
+                            R$ {formatCurrency(pItem.presumedAmount)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingPresumedCat(pItem.category);
+                              setEditingPresumedAmount(String(pItem.presumedAmount));
+                            }}
+                            className="p-1.5 rounded-lg bg-gray-100 dark:bg-slate-800 hover:bg-indigo-50 text-indigo-600"
+                            title="Editar valor presumido"
+                          >
+                            <Edit2 size={13} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="w-full h-2 bg-gray-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all ${
+                          pItem.overBudget > 0 ? 'bg-red-500' : 'bg-indigo-500'
+                        }`}
+                        style={{ width: `${Math.min(100, pItem.percentUsed)}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* ALERTAS DE DATAS (ATRASADOS / HOJE / PRÓXIMOS 7 DIAS) */}
         {urgentItems.length > 0 && (
