@@ -143,8 +143,8 @@ export const fetchDistributionClients = async (retries = 2): Promise<Distributio
     }
 };
 
-export const fetchCredentials = async (retries = 3): Promise<AppCredential[]> => {
-    if (credentialsCache && Date.now() - credentialsCache.timestamp < CREDENTIALS_CACHE_TTL) {
+export const fetchCredentials = async (retries = 3, forceRefresh = false): Promise<AppCredential[]> => {
+    if (!forceRefresh && credentialsCache && Date.now() - credentialsCache.timestamp < CREDENTIALS_CACHE_TTL) {
         return credentialsCache.data;
     }
 
@@ -278,8 +278,8 @@ export const deleteCredential = async (id: string): Promise<boolean> => {
     return !error;
 };
 
-export const getAssignedCredential = async (user: User, serviceName: string): Promise<{ credential: AppCredential | null; alert: string | null; daysActive: number }> => {
-    const credentialsList = await fetchCredentials();
+export const getAssignedCredential = async (user: User, serviceName: string, forceRefresh = false): Promise<{ credential: AppCredential | null; alert: string | null; daysActive: number }> => {
+    const credentialsList = await fetchCredentials(3, forceRefresh);
     const cleanServiceName = serviceName.split('|')[0].trim().toLowerCase();
 
     // Demo override

@@ -305,7 +305,7 @@ const Dashboard: React.FC<DashboardProps> = ({ user, onOpenCheckout, showPalette
                     toleranceDaysLeft = Math.ceil(diffTol / (1000 * 60 * 60 * 24));
                 }
 
-                const result = await getAssignedCredential(user, name);
+                const result = await getAssignedCredential(user, name, (syncTrigger || 0) > 0);
 
                 const itemIsDebtor = details ? details.isDebtor : false;
 

@@ -106,6 +106,7 @@ const App: React.FC = () => {
 
   const handleRefreshSession = useCallback(async (silent: boolean = false) => {
     if (!currentUser) return;
+    lastRefreshRef.current = Date.now();
     if (!silent) setIsRefreshing(true);
 
     const { user, error } = await refreshUserProfile(currentUser.phoneNumber);
@@ -145,7 +146,7 @@ const App: React.FC = () => {
           getUserDoramasFromDB(user.phoneNumber).then(doramas => {
             setCurrentUser(prev => (prev ? { ...prev, ...doramas } : null));
           });
-          setTimeout(() => handleRefreshSession(true), 1000);
+          setTimeout(() => handleRefreshSession(true), 0);
         }
       } catch {
         localStorage.removeItem('eudorama_session');
@@ -172,6 +173,21 @@ const App: React.FC = () => {
       });
     }
   }, []);
+
+  useEffect(() => {
+    if (!currentUser?.phoneNumber || isAdminMode) return;
+    const onResume = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      if (Date.now() - lastRefreshRef.current < 30_000) return;
+      void handleRefreshSession(true);
+    };
+    window.addEventListener('focus', onResume);
+    document.addEventListener('visibilitychange', onResume);
+    return () => {
+      window.removeEventListener('focus', onResume);
+      document.removeEventListener('visibilitychange', onResume);
+    };
+  }, [currentUser?.phoneNumber, isAdminMode, handleRefreshSession]);
 
   useEffect(() => {
     if (!isAdminLoggedIn) return;
