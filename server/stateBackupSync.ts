@@ -71,6 +71,50 @@ export async function restoreArtifactsFromSupabase(): Promise<boolean> {
   }
 }
 
+export async function clearAuthFromSupabaseBackup(): Promise<boolean> {
+  try {
+    const supabase = getServerSupabase();
+    const { data, error } = await supabase
+      .from('history_settings')
+      .select('value')
+      .eq('key', BACKUP_KEY)
+      .maybeSingle();
+
+    if (error || !data?.value) return false;
+
+    const gzBuf = Buffer.from(String(data.value), 'base64');
+    const jsonStr = zlib.gunzipSync(gzBuf).toString('utf-8');
+    const payload = JSON.parse(jsonStr) as { files?: Record<string, string>; savedAt?: string };
+    if (!payload?.files || typeof payload.files !== 'object') return false;
+
+    let removed = 0;
+    for (const key of Object.keys(payload.files)) {
+      if (key.startsWith('whatsapp-auth/')) {
+        delete payload.files[key];
+        removed += 1;
+      }
+    }
+    if (removed === 0) return false;
+
+    payload.savedAt = new Date().toISOString();
+    const nextGz = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf-8'), { level: 6 });
+    const { error: upsertErr } = await supabase
+      .from('history_settings')
+      .upsert({ key: BACKUP_KEY, value: nextGz.toString('base64') }, { onConflict: 'key' });
+
+    if (upsertErr) {
+      console.warn('[StateSync] Erro ao limpar whatsapp-auth do backup no Supabase:', upsertErr.message);
+      return false;
+    }
+
+    console.log(`[StateSync] 🧹 Credenciais antigas de whatsapp-auth removidas do backup no Supabase (${removed} arquivos; histórico e etiquetas preservados).`);
+    return true;
+  } catch (err: any) {
+    console.warn('[StateSync] Falha ao limpar whatsapp-auth do backup:', err?.message || err);
+    return false;
+  }
+}
+
 export async function backupArtifactsToSupabase(): Promise<boolean> {
   try {
     if (!fs.existsSync(path.join(AUTH_DIR, 'creds.json'))) {

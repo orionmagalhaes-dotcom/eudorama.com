@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import { createServer } from 'http';
 import { parse } from 'url';
 import {
@@ -32,7 +34,8 @@ import {
   getWhatsAppStatus,
   getQrCodeDataUrl,
   sendWhatsAppTextMessage,
-  formatPhoneToJid
+  formatPhoneToJid,
+  closeWhatsAppSocketForShutdown
 } from './server/whatsappService.ts';
 import {
   getChargeQueue,
@@ -99,6 +102,29 @@ import {
   verifyIqiyiAccountVip,
   type IqiyiSignupBatchJob
 } from './server/iqiyiSignupAutomationWorker.ts';
+
+function loadEnvFiles() {
+  for (const fname of ['.env', '.env.local']) {
+    try {
+      const fpath = path.resolve(process.cwd(), fname);
+      if (!fs.existsSync(fpath)) continue;
+      const lines = fs.readFileSync(fpath, 'utf-8').split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const eq = line.indexOf('=');
+        if (eq <= 0) continue;
+        const key = line.slice(0, eq).trim();
+        const val = line.slice(eq + 1).trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+        if (key && !process.env[key]) {
+          process.env[key] = val;
+        }
+      }
+    } catch { }
+  }
+}
+
+loadEnvFiles();
 
 const PORT = Number(process.env.PORT || 3000);
 const MOTOR_TOKEN = String(
@@ -1113,7 +1139,8 @@ process.on('uncaughtException', (err) => {
 });
 
 const shutdownGracefully = (signal: string) => {
-  console.log(`\n[Motor] Recebido ${signal}. Salvando estado e encerrando servidor HTTP com segurança...`);
+  console.log(`\n[Motor] Recebido ${signal}. Encerrando socket WhatsApp, salvando estado e encerrando servidor HTTP com segurança...`);
+  closeWhatsAppSocketForShutdown();
   void backupArtifactsToSupabase().finally(() => {
     server.close(() => {
       process.exit(0);

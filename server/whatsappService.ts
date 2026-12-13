@@ -17,6 +17,7 @@ import path from 'path';
 import fs from 'fs';
 import { getServerSupabase } from './supabaseServer.ts';
 import { callGeminiWithFallback } from './geminiClient.ts';
+import { clearAuthFromSupabaseBackup } from './stateBackupSync.ts';
 
 export type WhatsAppState = 'disconnected' | 'connecting' | 'qr_ready' | 'connected';
 
@@ -1131,12 +1132,24 @@ function hasSavedWhatsAppCreds(): boolean {
   }
 }
 
+export function closeWhatsAppSocketForShutdown(): void {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (sock) {
+    try {
+      sock.end(new Error('Servidor reiniciando'));
+    } catch { }
+    sock = null;
+  }
+}
+
 function startWhatsAppWatchdog() {
   if (watchdogStarted) return;
   watchdogStarted = true;
   const timer = setInterval(() => {
     try {
-      if (!hasSavedWhatsAppCreds()) return;
       if (currentStatus === 'disconnected' && !reconnectTimer && !connectInFlight) {
         console.log('[WhatsApp Watchdog] Conexão parada detectada. Reconectando...');
         scheduleReconnect('watchdog');
@@ -1687,10 +1700,17 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
           if (shouldReconnect) {
             scheduleReconnect(lastDisconnectReason || 'desconhecido');
           } else {
-            console.log('[WhatsApp Server] Sessão desconectada permanentemente ou aparelho desvinculado.');
+            console.log('[WhatsApp Server] Sessão desconectada permanentemente ou aparelho desvinculado. Limpando sessão antiga e preparando novo QR...');
             try {
               fs.rmSync(AUTH_DIR, { recursive: true, force: true });
             } catch { }
+            void clearAuthFromSupabaseBackup();
+            reconnectAttempts = 0;
+            setTimeout(() => {
+              if (currentStatus === 'disconnected' && !connectInFlight && !reconnectTimer) {
+                scheduleReconnect('sessão desvinculada - gerando novo QR');
+              }
+            }, 1500);
           }
         }
       });
@@ -1737,6 +1757,7 @@ export async function disconnectWhatsApp(): Promise<{ success: boolean; message:
     if (fs.existsSync(AUTH_DIR)) {
       fs.rmSync(AUTH_DIR, { recursive: true, force: true });
     }
+    await clearAuthFromSupabaseBackup();
 
     return { success: true, message: 'WhatsApp desconectado com sucesso.' };
   } catch (err: any) {

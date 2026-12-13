@@ -1,14 +1,41 @@
+import fs from 'fs';
+import path from 'path';
 import { recordGeminiUsage, type GeminiFeatureKey } from './usageTracker.ts';
 
 export const GEMINI_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
 const FALLBACK_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite',
-  'gemini-3.6-flash'
+  'gemini-3.1-flash-lite'
 ] as const;
 
+let envKeyLoadedFromFile = false;
+
 export function getGeminiApiKey(): string {
-  return String(process.env.API_GEMINI || process.env.GEMINI_API_KEY || '').trim();
+  let key = String(process.env.API_GEMINI || process.env.GEMINI_API_KEY || '').trim();
+  if (!key && !envKeyLoadedFromFile) {
+    envKeyLoadedFromFile = true;
+    for (const fname of ['.env', '.env.local']) {
+      try {
+        const fpath = path.resolve(process.cwd(), fname);
+        if (!fs.existsSync(fpath)) continue;
+        const lines = fs.readFileSync(fpath, 'utf-8').split(/\r?\n/);
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith('#')) continue;
+          const eq = line.indexOf('=');
+          if (eq <= 0) continue;
+          const envName = line.slice(0, eq).trim();
+          if (envName !== 'API_GEMINI' && envName !== 'GEMINI_API_KEY') continue;
+          const envVal = line.slice(eq + 1).trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+          if (envVal && !process.env[envName]) {
+            process.env[envName] = envVal;
+          }
+        }
+      } catch { }
+    }
+    key = String(process.env.API_GEMINI || process.env.GEMINI_API_KEY || '').trim();
+  }
+  return key;
 }
 
 function parseJsonSafe(rawText: string): any | null {
@@ -72,7 +99,7 @@ export async function callGeminiWithTools(params: {
 
   let lastStatus = 0;
   let lastError = 'Erro desconhecido';
-  const defaultToolModels = ['gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] as const;
+  const defaultToolModels = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'] as const;
   const modelList = params.models && params.models.length > 0 ? params.models : defaultToolModels;
 
   for (let i = 0; i < modelList.length; i++) {
