@@ -8,6 +8,8 @@ import {
 } from './tempMailClient.ts';
 import { getServerSupabase } from './supabaseServer.ts';
 import { rebalanceOverloadedCredentialsWithClient } from '../services/credentialRebalance.ts';
+import { getWhatsAppStatus, getPhoneDigitsVariants, sendWhatsAppTextMessage } from './whatsappService.ts';
+import { ORION_NOTIFY_PHONE } from './adminAccess.ts';
 
 export type KocowaSignupStepStatus = 'pending' | 'running' | 'success' | 'failed' | 'skipped';
 
@@ -49,6 +51,7 @@ export interface KocowaSignupBatchJob {
   failedCount: number;
   message: string;
   accounts: KocowaSignupAccountResult[];
+  autoCheckoutSession?: AssistedCheckoutSessionResult;
   createdAt: string;
   updatedAt: string;
 }
@@ -108,6 +111,104 @@ const appendKocowaSignupHistory = (record: KocowaSignupHistoryRecord) => {
     fs.writeFileSync(HISTORY_FILE_PATH, JSON.stringify(updated, null, 2), 'utf8');
   } catch (err: any) {
     console.warn('[KocowaSignup] Erro ao salvar historico local:', err?.message || err);
+  }
+};
+
+const markHistoryCredentialSaved = (email: string, credentialId: string | null) => {
+  try {
+    if (!fs.existsSync(HISTORY_FILE_PATH)) return;
+    const current = getKocowaSignupHistory();
+    let changed = false;
+    const updated = current.map((item) => {
+      if (String(item.email || '').trim().toLowerCase() === email.trim().toLowerCase()) {
+        changed = true;
+        return { ...item, savedToCredentials: true, credentialId };
+      }
+      return item;
+    });
+    if (changed) {
+      fs.writeFileSync(HISTORY_FILE_PATH, JSON.stringify(updated, null, 2), 'utf8');
+    }
+  } catch {
+    // ignore
+  }
+};
+
+const notifyKocowaWhatsapp = async (message: string): Promise<void> => {
+  try {
+    const status = getWhatsAppStatus();
+    if (status.state !== 'connected') return;
+    const targets: string[] = [];
+    const myPhone = String(status.userPhone || '').replace(/\D/g, '');
+    if (myPhone) targets.push(myPhone);
+    if (ORION_NOTIFY_PHONE) {
+      const myVars = new Set(myPhone ? getPhoneDigitsVariants(myPhone) : []);
+      const same = getPhoneDigitsVariants(ORION_NOTIFY_PHONE).some((v) => myVars.has(v));
+      if (!same) targets.push(ORION_NOTIFY_PHONE);
+    }
+    for (const phone of targets) {
+      await sendWhatsAppTextMessage(phone, message).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+};
+
+const ensureKocowaCredentialSaved = async (
+  email: string,
+  password: string
+): Promise<{ savedToCredentials: boolean; credentialId: string | null }> => {
+  try {
+    const supabase = getServerSupabase();
+    const cleanEmail = email.trim();
+    const { data: existing } = await supabase
+      .from('credentials')
+      .select('id')
+      .eq('service', 'Kocowa+')
+      .ilike('email', cleanEmail)
+      .limit(1);
+
+    let credentialId: string | null = null;
+    if (Array.isArray(existing) && existing.length > 0 && existing[0]?.id) {
+      credentialId = String(existing[0].id);
+      await supabase
+        .from('credentials')
+        .update({
+          password,
+          published_at: new Date().toISOString(),
+          is_visible: true,
+        })
+        .eq('id', credentialId);
+    } else {
+      const { data: inserted, error } = await supabase
+        .from('credentials')
+        .insert([
+          {
+            service: 'Kocowa+',
+            email: cleanEmail,
+            password,
+            published_at: new Date().toISOString(),
+            is_visible: true,
+          },
+        ])
+        .select('id')
+        .single();
+      if (!error && inserted?.id) {
+        credentialId = String(inserted.id);
+      }
+    }
+
+    if (credentialId) {
+      markHistoryCredentialSaved(cleanEmail, credentialId);
+      await rebalanceOverloadedCredentialsWithClient(supabase, 'Kocowa+', {
+        preferredCredId: credentialId,
+      }).catch(() => {});
+      return { savedToCredentials: true, credentialId };
+    }
+    return { savedToCredentials: false, credentialId: null };
+  } catch (err: any) {
+    console.warn('[KocowaCheckout] Erro ao salvar credencial Kocowa+:', err?.message || err);
+    return { savedToCredentials: false, credentialId: null };
   }
 };
 
@@ -793,6 +894,25 @@ export const runKocowaSignupBatchJob = async (
     job.message = job.accounts[0]?.message || 'Falha ao criar contas Kocowa+.';
   }
 
+  const lastSuccessAcc = [...job.accounts].reverse().find((a) => a.status === 'success' && a.email);
+  if (lastSuccessAcc) {
+    job.message = `${job.message} Abrindo checkout assistido e enviando link no WhatsApp...`;
+    cloneAndEmit();
+    const autoCheckout = await openAssistedKocowaCheckout({
+      email: lastSuccessAcc.email,
+      password: lastSuccessAcc.password,
+      notifyWhatsapp: true,
+    }).catch((err: any) => ({
+      success: false,
+      stage: 'error' as const,
+      message: err?.message || 'Erro ao abrir checkout automático.',
+    }));
+    job.autoCheckoutSession = autoCheckout;
+    if (autoCheckout.success) {
+      job.message = `${job.successCount} conta(s) criada(s)! Checkout aberto com nome/endereço/ZIP preenchidos e alerta enviado no WhatsApp.`;
+    }
+  }
+
   cloneAndEmit();
   return job;
 };
@@ -819,6 +939,7 @@ export interface AssistedCheckoutBillingProfile {
   address1?: string;
   city?: string;
   state?: string;
+  country?: string;
   cep?: string;
 }
 
@@ -831,6 +952,8 @@ export interface AssistedCheckoutSessionResult {
   prefilledFields?: string[];
   summary?: AssistedCheckoutSummary;
   activated?: boolean;
+  savedToCredentials?: boolean;
+  credentialId?: string | null;
   planText?: string;
   message: string;
 }
@@ -841,24 +964,52 @@ const DEFAULT_NON_FINANCIAL_BILLING: Required<AssistedCheckoutBillingProfile> = 
   address1: 'Rua Antunino Cunha',
   city: 'Alcântaras',
   state: 'Ceará',
+  country: 'Brazil',
   cep: '62120-000',
 };
+
+// Reads ONLY non-financial address/name fields from .env (NEVER touches KOCOWA_CARD_* or KOCOWA_CPF).
+const getEnvNonFinancialBillingProfile = (): Required<AssistedCheckoutBillingProfile> => ({
+  firstName: String(process.env.KOCOWA_FIRST_NAME || DEFAULT_NON_FINANCIAL_BILLING.firstName).trim(),
+  lastName: String(process.env.KOCOWA_LAST_NAME || DEFAULT_NON_FINANCIAL_BILLING.lastName).trim(),
+  address1: String(process.env.KOCOWA_ADDRESS || DEFAULT_NON_FINANCIAL_BILLING.address1).trim(),
+  city: String(process.env.KOCOWA_CITY || DEFAULT_NON_FINANCIAL_BILLING.city).trim(),
+  state: String(process.env.KOCOWA_STATE || DEFAULT_NON_FINANCIAL_BILLING.state).trim(),
+  country: String(process.env.KOCOWA_COUNTRY || DEFAULT_NON_FINANCIAL_BILLING.country).trim(),
+  cep: String(process.env.KOCOWA_ZIP || process.env.KOCOWA_CEP || DEFAULT_NON_FINANCIAL_BILLING.cep).trim(),
+});
 
 const CHECKOUT_PERSISTENT_PROFILE_DIR = path.resolve(path.join('artifacts', 'kocowa-checkout-profile'));
 
 interface AssistedCheckoutSession {
   sessionId: string;
   email: string;
+  password: string;
   browser: any;
   context: any;
   page: any;
+  monitorPage?: any;
   createdAt: string;
   lastUsedAt: number;
   idleTimer?: NodeJS.Timeout;
+  monitorTimer?: NodeJS.Timeout;
+  monitorBusy?: boolean;
 }
 
 const assistedCheckoutSessions = new Map<string, AssistedCheckoutSession>();
+const completedAssistedSessions = new Map<string, { result: AssistedCheckoutSessionResult; expiresAt: number }>();
 const ASSISTED_IDLE_TTL_MS = 10 * 60 * 1000;
+
+const recordCompletedAssistedSession = (sessionId: string, result: AssistedCheckoutSessionResult) => {
+  const now = Date.now();
+  for (const [k, v] of completedAssistedSessions.entries()) {
+    if (v.expiresAt <= now) completedAssistedSessions.delete(k);
+  }
+  completedAssistedSessions.set(sessionId, {
+    result,
+    expiresAt: now + ASSISTED_IDLE_TTL_MS,
+  });
+};
 
 const closeSessionInternal = async (sessionId: string) => {
   const session = assistedCheckoutSessions.get(sessionId);
@@ -866,9 +1017,91 @@ const closeSessionInternal = async (sessionId: string) => {
   if (session.idleTimer) {
     clearTimeout(session.idleTimer);
   }
+  if (session.monitorTimer) {
+    clearInterval(session.monitorTimer);
+  }
   assistedCheckoutSessions.delete(sessionId);
+  await session.monitorPage?.close?.().catch(() => {});
   await session.context?.close?.().catch(() => {});
   await session.browser?.close?.().catch(() => {});
+};
+
+const finalizeActivatedCheckoutSession = async (
+  session: AssistedCheckoutSession,
+  planText: string,
+  finalUrl: string
+): Promise<AssistedCheckoutSessionResult> => {
+  const saved = await ensureKocowaCredentialSaved(session.email, session.password);
+  const result: AssistedCheckoutSessionResult = {
+    success: true,
+    sessionId: session.sessionId,
+    stage: 'completed',
+    url: finalUrl,
+    activated: true,
+    savedToCredentials: saved.savedToCredentials,
+    credentialId: saved.credentialId,
+    planText,
+    message: saved.savedToCredentials
+      ? 'Plano Premium Mensal ativado, salvo nas credenciais Kocowa+ e rebalanceado automaticamente!'
+      : 'Assinatura Premium Mensal confirmada como ativa!',
+  };
+
+  recordCompletedAssistedSession(session.sessionId, result);
+  await notifyKocowaWhatsapp(
+    [
+      '✅ *Kocowa+ Ativado Automaticamente!*',
+      `📧 *E-mail:* ${session.email}`,
+      saved.savedToCredentials
+        ? '💾 *Credenciais:* Salva no painel e clientes rebalanceados automaticamente.'
+        : '⚠️ Plano ativo detectado (verifique salvamento em credenciais no painel).',
+      planText ? `\n📋 *Resumo:* ${planText.slice(0, 260)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+  );
+
+  await closeSessionInternal(session.sessionId);
+  return result;
+};
+
+const startAssistedActivationWatcher = (session: AssistedCheckoutSession) => {
+  if (session.monitorTimer) clearInterval(session.monitorTimer);
+  session.monitorTimer = setInterval(async () => {
+    if (!assistedCheckoutSessions.has(session.sessionId) || session.monitorBusy) return;
+    session.monitorBusy = true;
+    try {
+      // 1) Verifica passivamente a aba principal (sem recarregar nem interromper o preenchimento)
+      let planStatus = await extractSafeAccountPlanSummary(session.page).catch(() => ({
+        activated: false,
+        planText: '',
+      }));
+
+      // 2) Verifica na 2a aba silenciosa (/pt_br/account) caso a conclusao tenha sido feita pelo celular ou em outra tela
+      if (!planStatus.activated && session.monitorPage) {
+        await session.monitorPage
+          .goto('https://www.kocowa.com/pt_br/account', { waitUntil: 'domcontentloaded', timeout: 20_000 })
+          .catch(() => {});
+        await session.monitorPage.waitForTimeout(1500).catch(() => {});
+        planStatus = await extractSafeAccountPlanSummary(session.monitorPage).catch(() => ({
+          activated: false,
+          planText: '',
+        }));
+      }
+
+      if (planStatus.activated && assistedCheckoutSessions.has(session.sessionId)) {
+        await finalizeActivatedCheckoutSession(
+          session,
+          planStatus.planText,
+          session.monitorPage?.url?.() || session.page?.url?.() || 'https://www.kocowa.com/pt_br/account'
+        );
+      }
+    } catch {
+      // ignore transient polling errors
+    } finally {
+      session.monitorBusy = false;
+    }
+  }, 10_000);
+  session.monitorTimer.unref?.();
 };
 
 const touchAssistedSession = (session: AssistedCheckoutSession) => {
@@ -1020,6 +1253,20 @@ const prefillNonFinancialCheckoutFields = async (
 
   await fillTextInput('checkout_cep_code', 'input[name="checkout_cep_code"]', profile.cep);
 
+  const countrySelect = page.locator('select#country[name="country"], select[name="country"]').first();
+  if (profile.country.trim() && (await countrySelect.isVisible({ timeout: 1500 }).catch(() => false))) {
+    const pickedCountry = await countrySelect
+      .selectOption({ label: profile.country.trim() })
+      .then(() => true)
+      .catch(async () => {
+        return await countrySelect
+          .selectOption({ value: profile.country.trim() })
+          .then(() => true)
+          .catch(() => false);
+      });
+    if (pickedCountry) filled.push('country');
+  }
+
   return filled;
 };
 
@@ -1039,6 +1286,7 @@ export const openAssistedKocowaCheckout = async (params: {
   email: string;
   password: string;
   billingProfile?: AssistedCheckoutBillingProfile;
+  notifyWhatsapp?: boolean;
 }): Promise<AssistedCheckoutSessionResult> => {
   const email = String(params.email || '').trim();
   const password = String(params.password || '');
@@ -1046,13 +1294,21 @@ export const openAssistedKocowaCheckout = async (params: {
     return { success: false, stage: 'error', message: 'E-mail e senha são obrigatórios.' };
   }
 
+  const envProfile = getEnvNonFinancialBillingProfile();
+  const custom = params.billingProfile || {};
+  const pickNonDefault = (val: string | undefined, def: string, envVal: string) => {
+    const clean = String(val || '').trim();
+    if (!clean || clean === def) return envVal;
+    return clean;
+  };
   const mergedProfile: Required<AssistedCheckoutBillingProfile> = {
-    firstName: String(params.billingProfile?.firstName || DEFAULT_NON_FINANCIAL_BILLING.firstName).trim(),
-    lastName: String(params.billingProfile?.lastName || DEFAULT_NON_FINANCIAL_BILLING.lastName).trim(),
-    address1: String(params.billingProfile?.address1 || DEFAULT_NON_FINANCIAL_BILLING.address1).trim(),
-    city: String(params.billingProfile?.city || DEFAULT_NON_FINANCIAL_BILLING.city).trim(),
-    state: String(params.billingProfile?.state || DEFAULT_NON_FINANCIAL_BILLING.state).trim(),
-    cep: String(params.billingProfile?.cep || DEFAULT_NON_FINANCIAL_BILLING.cep).trim(),
+    firstName: pickNonDefault(custom.firstName, DEFAULT_NON_FINANCIAL_BILLING.firstName, envProfile.firstName),
+    lastName: pickNonDefault(custom.lastName, DEFAULT_NON_FINANCIAL_BILLING.lastName, envProfile.lastName),
+    address1: pickNonDefault(custom.address1, DEFAULT_NON_FINANCIAL_BILLING.address1, envProfile.address1),
+    city: pickNonDefault(custom.city, DEFAULT_NON_FINANCIAL_BILLING.city, envProfile.city),
+    state: pickNonDefault(custom.state, DEFAULT_NON_FINANCIAL_BILLING.state, envProfile.state),
+    country: pickNonDefault(custom.country, DEFAULT_NON_FINANCIAL_BILLING.country, envProfile.country),
+    cep: pickNonDefault(custom.cep, DEFAULT_NON_FINANCIAL_BILLING.cep, envProfile.cep),
   };
 
   for (const oldId of Array.from(assistedCheckoutSessions.keys())) {
@@ -1148,18 +1404,37 @@ export const openAssistedKocowaCheckout = async (params: {
     }
 
     const summary = await extractSafeCheckoutSummary(page);
+    const monitorPage = await context.newPage().catch(() => undefined);
+    await page.bringToFront().catch(() => {});
+
     const sessionId = `kocowa_chk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const session: AssistedCheckoutSession = {
       sessionId,
       email,
+      password,
       browser,
       context,
       page,
+      monitorPage,
       createdAt: nowIso(),
       lastUsedAt: Date.now(),
     };
     assistedCheckoutSessions.set(sessionId, session);
     touchAssistedSession(session);
+    startAssistedActivationWatcher(session);
+
+    if (params.notifyWhatsapp !== false) {
+      await notifyKocowaWhatsapp(
+        [
+          '🟣 *Checkout Kocowa+ Pronto para Cartão*',
+          `📧 *E-mail:* ${email}`,
+          `🔑 *Senha:* ${password}`,
+          `📝 *Pré-preenchidos:* Nome, Endereço e ZIP/CEP (${mergedProfile.cep})`,
+          '📱 *Para concluir no celular:* https://www.kocowa.com/pt_br/checkout',
+          '🔄 Assim que o pagamento for concluído (no PC ou celular), o sistema salvará nas credenciais automaticamente!',
+        ].join('\n')
+      );
+    }
 
     return {
       success: true,
@@ -1170,8 +1445,8 @@ export const openAssistedKocowaCheckout = async (params: {
       prefilledFields,
       summary,
       message: addCardClicked
-        ? 'Formulário aberto com nome e endereço preenchidos. Preencha diretamente o cartão e o CPF na página oficial (autofill do navegador disponível).'
-        : 'Checkout aberto no navegador. Clique em Adicionar Novo Cartão e preencha diretamente.',
+        ? 'Formulário aberto com nome, endereço e ZIP/CEP preenchidos (.env). Preencha o cartão e CPF na página; detectaremos a ativação automaticamente.'
+        : 'Checkout aberto no navegador. Preencha diretamente; detectaremos a ativação automaticamente.',
     };
   } catch (err: any) {
     await context?.close?.().catch(() => {});
@@ -1185,6 +1460,10 @@ export const openAssistedKocowaCheckout = async (params: {
 };
 
 export const inspectAssistedKocowaCheckout = async (sessionId: string): Promise<AssistedCheckoutSessionResult> => {
+  const completed = completedAssistedSessions.get(sessionId);
+  if (completed) {
+    return completed.result;
+  }
   const session = assistedCheckoutSessions.get(sessionId);
   if (!session) {
     return { success: false, stage: 'closed', message: 'Sessão de checkout não encontrada ou já encerrada.' };
@@ -1308,6 +1587,10 @@ export const confirmAssistedKocowaCheckout = async (
     }
 
     const finalUrl = page.url();
+    if (planStatus.activated) {
+      return await finalizeActivatedCheckoutSession(session, planStatus.planText, finalUrl);
+    }
+
     await closeSessionInternal(sessionId);
 
     return {
@@ -1315,11 +1598,9 @@ export const confirmAssistedKocowaCheckout = async (
       sessionId,
       stage: 'completed',
       url: finalUrl,
-      activated: planStatus.activated,
+      activated: false,
       planText: planStatus.planText,
-      message: planStatus.activated
-        ? 'Assinatura Premium Mensal confirmada como ativa!'
-        : 'Operação concluída; verifique o texto do plano retornado abaixo.',
+      message: 'Operação concluída; verifique o texto do plano retornado abaixo.',
     };
   } catch (err: any) {
     return {

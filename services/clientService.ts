@@ -1916,6 +1916,7 @@ export interface KocowaSignupBatchJob {
   failedCount: number;
   message: string;
   accounts: KocowaSignupAccountResult[];
+  autoCheckoutSession?: KocowaAssistedCheckoutResponse;
   createdAt: string;
   updatedAt: string;
 }
@@ -2006,6 +2007,7 @@ export interface KocowaAssistedBillingProfile {
   address1: string;
   city: string;
   state: string;
+  country?: string;
   cep: string;
 }
 
@@ -2018,6 +2020,8 @@ export interface KocowaAssistedCheckoutResponse {
   prefilledFields?: string[];
   summary?: KocowaAssistedCheckoutSummary;
   activated?: boolean;
+  savedToCredentials?: boolean;
+  credentialId?: string | null;
   planText?: string;
   message: string;
 }

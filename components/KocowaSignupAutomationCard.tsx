@@ -130,6 +130,11 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
           setIsRunning(false);
           clearInterval(timer);
           await loadHistory();
+          if (res.job.autoCheckoutSession?.sessionId) {
+            const successAcc = [...res.job.accounts].reverse().find((a) => a.status === 'success' && a.email);
+            if (successAcc) setAssistedEmail(successAcc.email);
+            setAssistedSession(res.job.autoCheckoutSession);
+          }
           if (res.job.saveToCredentials && res.job.successCount > 0) {
             await onCredentialsChanged?.();
           }
@@ -142,6 +147,67 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
       clearInterval(timer);
     };
   }, [job?.jobId, isRunning]);
+
+  // Monitoramento em tempo real da ativacao do checkout assistido (PC ou celular)
+  useEffect(() => {
+    const sid = assistedSession?.sessionId;
+    const isActiveStage =
+      assistedSession?.stage === 'awaiting_user_card' ||
+      assistedSession?.stage === 'awaiting_pay_authorization';
+    if (!sid || !isActiveStage) return;
+
+    let cancelled = false;
+    const pollTimer = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await inspectAssistedKocowaCheckoutRequest(sid);
+        if (cancelled) return;
+        if (res.stage === 'completed' && res.activated) {
+          setAssistedSession(res);
+          const targetEmail = assistedEmail;
+          if (targetEmail) {
+            setPlanStatusByEmail((prev) => ({
+              ...prev,
+              [targetEmail]: {
+                activated: true,
+                planText: res.planText || '',
+                message: res.message,
+              },
+            }));
+            if (res.savedToCredentials) {
+              setJob((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      accounts: prev.accounts.map((item) =>
+                        item.email === targetEmail
+                          ? { ...item, savedToCredentials: true, credentialId: res.credentialId || item.credentialId }
+                          : item
+                      ),
+                    }
+                  : prev
+              );
+            }
+          }
+          await loadHistory();
+          if (res.savedToCredentials) {
+            await onCredentialsChanged?.();
+          }
+          clearInterval(pollTimer);
+        } else if (res.stage === 'closed' || res.stage === 'blocked') {
+          setAssistedSession(res);
+          clearInterval(pollTimer);
+        }
+      } catch {
+        // ignore transient polling error
+      }
+    }, 4000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(pollTimer);
+    };
+  }, [assistedSession?.sessionId, assistedSession?.stage, assistedEmail]);
 
   const handleCopy = async (text: string, key: string) => {
     try {
@@ -652,6 +718,12 @@ export const KocowaSignupAutomationCard: React.FC<KocowaSignupAutomationCardProp
               <p className="text-xs font-bold text-gray-700 dark:text-gray-200 mt-0.5">
                 {assistedSession.message}
               </p>
+              {(assistedSession.stage === 'awaiting_user_card' || assistedSession.stage === 'awaiting_pay_authorization') && (
+                <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 mt-1 flex items-center gap-1">
+                  <Loader2 size={12} className="animate-spin" />
+                  Monitorando ativação em tempo real (PC ou Celular) — ao concluir, salva automaticamente nas credenciais.
+                </p>
+              )}
             </div>
             <button
               type="button"

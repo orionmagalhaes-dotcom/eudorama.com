@@ -3970,7 +3970,7 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
 
   const rawCaption = String(event.text || '').trim();
   if (rawCaption) {
-    if (event.fromMe && /^(?:⚠️\s*\*Alerta|💰\s*\*Pagamento Confirmado|📊\s*\*Relat[oó]rio)/i.test(rawCaption)) {
+    if (event.fromMe && /^(?:⚠️\s*\*Alerta|💰\s*\*Pagamento Confirmado|📊\s*\*Relat[oó]rio|🟣\s*\*Checkout Kocowa\+|✅\s*\*Kocowa\+)/i.test(rawCaption)) {
       return;
     }
     const recentTs = recentSentAiTexts.get(rawCaption);
