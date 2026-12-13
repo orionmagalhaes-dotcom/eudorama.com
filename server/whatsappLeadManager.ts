@@ -33,7 +33,7 @@ Aqui você encontra seus Doramas favoritos pelo menor preço, suporte rápido e 
 • Youku - R$ 16,90
 
 *Somos 100% transparentes e confiáveis!* Você mesma pode entrar no nosso grupo de clientes reais e falar com elas sobre nós, fique a vontade, tá?!
- https://chat.whatsapp.com/DFCRphd2bqW8ofiHL3xU4t?mode=gi_t
+ https://chat.whatsapp.com/BQajwUEVnSxAHJXzrKJTZ9
 
 Fique a vontade também para tirar qualquer dúvida! 🫰🏻`;
 
