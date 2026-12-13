@@ -11,7 +11,7 @@ import {
 } from './whatsappService.ts';
 import { runLeadAutomationCycle } from './whatsappLeadManager.ts';
 import { getServicePrice } from '../services/pricingConfig.ts';
-import { ClientDBRow } from '../types.ts';
+import type { ClientDBRow } from '../types.ts';
 
 const supabase = getServerSupabase();
 
@@ -414,13 +414,77 @@ function isWithinBillingWindow(): { allowed: boolean; reason?: string } {
   return { allowed: true };
 }
 
-// Promoções e verificação diária unificada: todos os dias, das 15:00 às 19:59 (Brasília)
-function isWithinPromoWindow(): { allowed: boolean; reason?: string } {
-  const nowSp = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
+const FIXED_BRAZIL_HOLIDAYS: Record<string, string> = {
+  '01-01': 'Confraternização Universal',
+  '04-21': 'Tiradentes',
+  '05-01': 'Dia do Trabalhador',
+  '09-07': 'Independência do Brasil',
+  '10-12': 'Nossa Senhora Aparecida',
+  '11-02': 'Finados',
+  '11-15': 'Proclamação da República',
+  '11-20': 'Dia da Consciência Negra',
+  '12-25': 'Natal'
+};
+
+function getEasterSundaySp(year: number): Date {
+  // Algoritmo de Meeus/Jones/Butcher para Páscoa gregoriana
+  const a = year % 19;
+  const b = Math.floor(year / 100);
+  const c = year % 100;
+  const d = Math.floor(b / 4);
+  const e = b % 4;
+  const f = Math.floor((b + 8) / 25);
+  const g = Math.floor((b - f + 1) / 3);
+  const h = (19 * a + b - d - g + 15) % 30;
+  const i = Math.floor(c / 4);
+  const k = c % 4;
+  const l = (32 + 2 * e + 2 * i - h - k) % 7;
+  const m = Math.floor((a + 11 * h + 22 * l) / 451);
+  const month = Math.floor((h + l - 7 * m + 114) / 31);
+  const day = ((h + l - 7 * m + 114) % 31) + 1;
+  return new Date(year, month - 1, day, 12, 0, 0, 0);
+}
+
+export function getBrazilianHolidayName(spDate: Date): string | null {
+  const year = spDate.getFullYear();
+  const mm = String(spDate.getMonth() + 1).padStart(2, '0');
+  const dd = String(spDate.getDate()).padStart(2, '0');
+  const mmDd = `${mm}-${dd}`;
+
+  if (FIXED_BRAZIL_HOLIDAYS[mmDd]) {
+    return FIXED_BRAZIL_HOLIDAYS[mmDd];
+  }
+
+  const easter = getEasterSundaySp(year);
+  const targetDay = new Date(year, spDate.getMonth(), spDate.getDate(), 12, 0, 0, 0);
+  const diffDays = Math.round((targetDay.getTime() - easter.getTime()) / 86400000);
+
+  if (diffDays === -48) return 'Segunda-feira de Carnaval';
+  if (diffDays === -47) return 'Terça-feira de Carnaval';
+  if (diffDays === -2) return 'Sexta-feira Santa';
+  if (diffDays === 0) return 'Páscoa';
+  if (diffDays === 60) return 'Corpus Christi';
+
+  return null;
+}
+
+// Promoções automáticas (Reativação e Clientes Ativos): Seg-Sáb 15h-20h Brasília (pausadas aos domingos e feriados)
+export function isWithinPromoWindow(referenceDate: Date = new Date()): { allowed: boolean; reason?: string } {
+  const nowSp = new Date(referenceDate.toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
+  const day = nowSp.getDay(); // 0 = Domingo
   const hour = nowSp.getHours();
 
+  if (day === 0) {
+    return { allowed: false, reason: 'Domingo (mensagens automáticas de promoção pausadas aos domingos)' };
+  }
+
+  const holiday = getBrazilianHolidayName(nowSp);
+  if (holiday) {
+    return { allowed: false, reason: `Feriado (${holiday}) — mensagens automáticas de promoção pausadas em feriados` };
+  }
+
   if (hour < 15 || hour >= 20) {
-    return { allowed: false, reason: `Fora do horário de automação (15h às 20h Brasília, agora são ${hour}h)` };
+    return { allowed: false, reason: `Fora do horário promocional (15h às 20h Brasília, agora são ${hour}h)` };
   }
   return { allowed: true };
 }
@@ -895,7 +959,7 @@ function addBusinessDaysSp(isoTimestamp: string, businessDays: number): string {
   while (added < businessDays) {
     sp.setDate(sp.getDate() + 1);
     const dow = sp.getDay();
-    if (dow !== 0 && dow !== 6) {
+    if (dow !== 0 && !getBrazilianHolidayName(sp)) {
       added++;
     }
   }
@@ -1703,9 +1767,10 @@ export async function runDailyChargeCycle(manualTrigger: boolean = false): Promi
 }
 
 // Inicia o agendador em segundo plano:
-// Verificação diária unificada (Cobranças, Promoções e Leads): todos os dias (Seg-Dom), 15h às 20h Brasília
+// Cobranças e Leads: todos os dias (Seg-Dom), 15h às 20h Brasília
+// Promoções automáticas: Seg-Sáb, 15h às 20h Brasília (pausadas aos domingos e feriados)
 export function startDailyChargeScheduler() {
-  console.log('[Scheduler] Agendador ativado. Verificação diária unificada (cobranças, promoções e leads): todos os dias 15h-20h (Brasília).');
+  console.log('[Scheduler] Agendador ativado. Cobranças/Leads: todos os dias 15h-20h | Promoções: Seg-Sáb 15h-20h exceto domingos e feriados (Brasília).');
 
   // Limpeza inicial nas conversas atuais assim que o WhatsApp conectar
   let initialLabelCleanupDone = false;

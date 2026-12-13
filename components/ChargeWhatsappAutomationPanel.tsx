@@ -235,7 +235,7 @@ const STAGE_RULES = [
   {
     id: 'reactivation',
     label: 'Campanha de Reativação (3 Etapas)',
-    range: 'Ex-clientes · Seg-Sex',
+    range: 'Ex-clientes · Seg-Sáb (sem domingos/feriados)',
     color: 'purple',
     icon: Gift,
     tone: 'Funil de 3 mensagens com desconto progressivo',
@@ -245,7 +245,7 @@ const STAGE_RULES = [
       'Msg 3 (1 dia útil): Desconto para R$ 24,90 (3 meses nos 3 apps, prazo 7 dias)',
       'Apagar conversa automaticamente 7 dias após Msg 3 se não houver compra'
     ],
-    blocked: ['❌ Enviar para quem realizou compra após qualquer mensagem', '❌ Mencionar dívida ou atraso', '❌ Enviar em fins de semana'],
+    blocked: ['❌ Enviar para quem realizou compra após qualquer mensagem', '❌ Mencionar dívida ou atraso', '❌ Enviar aos domingos ou feriados'],
     example: 'Msg 1: Interesse na promoção -> Msg 2: 3 apps por R$ 29,90 (3 meses) -> Msg 3: R$ 24,90 (prazo 7 dias).'
   }
 ];
@@ -2536,7 +2536,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
                 <p className="text-2xl font-black text-indigo-700 dark:text-indigo-400">
                   {reactivationStatus?.sentToday ?? 0} / {serverStatus.scheduler?.reactivationDailyLimit ?? reactivationDailyLimitDraft}
                 </p>
-                <p className="text-[11px] text-gray-400 font-bold mt-0.5">15h às 20h · Seg a Sex (sem fim de semana)</p>
+                <p className="text-[11px] text-gray-400 font-bold mt-0.5">15h às 20h · Seg a Sáb (sem domingos e feriados)</p>
               </div>
               <div className="p-3 bg-indigo-50 text-indigo-600 rounded-2xl">
                 <Clock size={22} />
