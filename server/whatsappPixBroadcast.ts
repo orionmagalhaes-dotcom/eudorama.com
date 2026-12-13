@@ -9,7 +9,7 @@ import {
   getWhatsAppStatus,
   sendWhatsAppTextMessage,
 } from './whatsappService.ts';
-import { isAuthorizedAdminPhone, isStudyAiPhone, ORION_NOTIFY_PHONE } from './adminAccess.ts';
+import { isAuthorizedAdminPhone, isBlockedAiPhone, ORION_NOTIFY_PHONE } from './adminAccess.ts';
 import { isSubscriptionActiveNow, normalizeSubscriptions } from '../services/credentialRebalance.ts';
 
 const CAMPAIGN_ID = 'pix_cpf_broadcast_2026_12_11';
@@ -128,7 +128,7 @@ function buildPixCpfMessage(clientName?: string | null): string {
 function isProtectedNumber(phoneDigits: string): boolean {
   const digits = String(phoneDigits || '').replace(/\D/g, '');
   if (!digits || digits.length < 10) return true;
-  if (isAuthorizedAdminPhone(digits) || isStudyAiPhone(digits)) return true;
+  if (isAuthorizedAdminPhone(digits) || isBlockedAiPhone(digits)) return true;
 
   const status = getWhatsAppStatus();
   const myPhone = String(status.userPhone || '').replace(/\D/g, '');

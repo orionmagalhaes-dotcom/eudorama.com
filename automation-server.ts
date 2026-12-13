@@ -69,7 +69,6 @@ import { initWhatsAppGroupAi } from './server/whatsappGroupAi.ts';
 import { initWhatsAppPrivateAi } from './server/whatsappPrivateAi.ts';
 import { initWhatsAppPaymentAi } from './server/whatsappPaymentAi.ts';
 import { initWhatsAppAdminSelfAi } from './server/whatsappAdminSelfAi.ts';
-import { initWhatsAppStudyAi } from './server/whatsappStudyAi.ts';
 import {
   executeAcompanharSend,
   getLatestAcompanharPlan,
@@ -1109,7 +1108,6 @@ server.listen(PORT, '0.0.0.0', async () => {
   initWhatsAppPrivateAi();
   initWhatsAppPaymentAi();
   initWhatsAppAdminSelfAi();
-  initWhatsAppStudyAi();
   void connectWhatsApp();
   startArtifactsBackupLoop();
 

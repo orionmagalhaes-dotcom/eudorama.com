@@ -3,7 +3,7 @@ import { getPhoneDigitsVariants } from './whatsappService.ts';
 const ORION_EXTRA_PHONES = ['5588988136527', '558888136527'];
 export const ORION_NOTIFY_PHONE = '5588988136527';
 const EXTRA_AUTHORIZED_ADMIN_PHONES = [...ORION_EXTRA_PHONES];
-const STUDY_AI_PHONES = ['558894850344'];
+const BLOCKED_AI_PHONES = ['558894850344', '5588994850344'];
 
 function matchesAnyPhone(phoneDigits: string, list: string[]): boolean {
   const digits = String(phoneDigits || '').replace(/\D/g, '');
@@ -25,8 +25,12 @@ export function getAdminSpeakerName(_phoneDigits: string, _fromMe: boolean): 'Or
   return 'Orion';
 }
 
-export function isStudyAiPhone(phoneDigits: string): boolean {
-  return matchesAnyPhone(phoneDigits, STUDY_AI_PHONES);
+export function isBlockedAiPhone(phoneDigits: string): boolean {
+  return matchesAnyPhone(phoneDigits, BLOCKED_AI_PHONES);
+}
+
+export function isStudyAiPhone(_phoneDigits: string): boolean {
+  return false;
 }
 
 export function mentionsNonMonthlyPlan(text?: string | null): boolean {

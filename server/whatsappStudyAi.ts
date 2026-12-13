@@ -116,7 +116,13 @@ function handleLocalMemoryCommands(text: string, state: StudyAiPersistedState): 
   return null;
 }
 
-async function handleStudyAiMessage(event: IncomingWhatsAppMessageEvent): Promise<void> {
+async function handleStudyAiMessage(_event: IncomingWhatsAppMessageEvent): Promise<void> {
+  // Acesso à IA pelo número 88994850344 foi completamente removido.
+  return;
+}
+
+/* desativado */
+async function _legacyHandleStudyAiMessage(event: IncomingWhatsAppMessageEvent): Promise<void> {
   if (event.fromMe || !event.jid || event.jid.endsWith('@g.us')) return;
   if (!event.phoneDigits || !isStudyAiPhone(event.phoneDigits)) return;
   if (!getGeminiApiKey()) return;
@@ -258,5 +264,5 @@ ${historyBlock}`;
 }
 
 export function initWhatsAppStudyAi() {
-  registerIncomingMessageHandler(handleStudyAiMessage);
+  // Desativado: acesso à IA pelo número 88994850344 foi removido.
 }

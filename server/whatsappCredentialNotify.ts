@@ -1,6 +1,6 @@
 import { getServerSupabase } from './supabaseServer.ts';
 import { getPhoneDigitsVariants, getWhatsAppStatus, sendWhatsAppTextMessage } from './whatsappService.ts';
-import { isAuthorizedAdminPhone, isStudyAiPhone } from './adminAccess.ts';
+import { isAuthorizedAdminPhone, isBlockedAiPhone } from './adminAccess.ts';
 import {
   getAssignedCredentialId,
   getCanonicalServiceKey,
@@ -129,7 +129,7 @@ export async function notifyClientsOfCredentialChange(params: {
 
     const digits = String(client.phone_number || '').replace(/\D/g, '');
     if (!digits || digits.length < 10) continue;
-    if (isAuthorizedAdminPhone(digits) || isStudyAiPhone(digits)) continue;
+    if (isAuthorizedAdminPhone(digits) || isBlockedAiPhone(digits)) continue;
     if (myPhone && getPhoneDigitsVariants(myPhone).some((v) => getPhoneDigitsVariants(digits).includes(v))) continue;
 
     const variants = getPhoneDigitsVariants(digits);

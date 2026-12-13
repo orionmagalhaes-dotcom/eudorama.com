@@ -1,5 +1,5 @@
 import { getServerSupabase } from './supabaseServer.ts';
-import { isAuthorizedAdminPhone, isStudyAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
+import { isAuthorizedAdminPhone, isBlockedAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import {
   applyChatLabelByName,
   applyMessageLabelByName,
@@ -14,7 +14,7 @@ import {
   type IncomingWhatsAppMessageEvent
 } from './whatsappService.ts';
 import { getServicePrice } from '../services/pricingConfig.ts';
-import { callGeminiWithFallback } from './geminiClient.ts';
+import { callGeminiWithFallback, getGeminiApiKey } from './geminiClient.ts';
 import { markLeadAsConverted } from './whatsappLeadManager.ts';
 import { notifyAdminPaymentSplit } from './whatsappAdminSelfAi.ts';
 
@@ -125,8 +125,45 @@ type RenewedSubWithCred = ClientSubItem & {
 const pendingPaymentSelections = new Map<string, PendingPaymentSelection>();
 const processedReceiptKeys = new Set<string>();
 
-function getGeminiApiKey(): string {
-  return String(process.env.API_GEMINI || process.env.GEMINI_API_KEY || '').trim();
+function getPendingKeys(phoneDigits: string, jid?: string, clientId?: string): string[] {
+  const keys = new Set<string>();
+  if (jid) keys.add(jid);
+  if (phoneDigits) {
+    keys.add(phoneDigits);
+    getPhoneDigitsVariants(phoneDigits).forEach((v) => keys.add(v));
+  }
+  if (clientId) keys.add(clientId);
+  return Array.from(keys);
+}
+
+function setPendingSelection(entry: PendingPaymentSelection, clientId?: string) {
+  for (const k of getPendingKeys(entry.phoneDigits, entry.jid, clientId || entry.clientId)) {
+    pendingPaymentSelections.set(k, entry);
+  }
+}
+
+function findPendingSelection(phoneDigits: string, jid?: string, clientId?: string): PendingPaymentSelection | undefined {
+  for (const k of getPendingKeys(phoneDigits, jid, clientId)) {
+    const found = pendingPaymentSelections.get(k);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function clearPendingSelection(phoneDigits: string, jid?: string, clientId?: string) {
+  for (const k of getPendingKeys(phoneDigits, jid, clientId)) {
+    pendingPaymentSelections.delete(k);
+  }
+}
+
+export function hasPendingPaymentSelection(phoneDigits: string, jid?: string): boolean {
+  const pending = findPendingSelection(phoneDigits, jid);
+  if (!pending) return false;
+  if (Date.now() - pending.createdAtMs > 30 * 60 * 1000) {
+    clearPendingSelection(pending.phoneDigits, pending.jid, pending.clientId);
+    return false;
+  }
+  return true;
 }
 
 function getCanonicalServiceKey(service: string): string {
@@ -522,7 +559,7 @@ function findMatchingSubsets(items: ClientSubItem[], targetAmount: number, toler
       }
     }
     const diff = Math.abs(sum - targetAmount);
-    if (diff <= tolerance) {
+    if (subset.length >= 2 && diff <= tolerance) {
       // Menor daysRemaining = mais próximo do vencimento ou já vencido
       const avgDays = subset.reduce((acc, s) => acc + s.daysRemaining, 0) / subset.length;
       matches.push({ subset, diff, proximityScore: avgDays });
@@ -612,11 +649,7 @@ async function handlePendingDisambiguationReply(
   event: IncomingWhatsAppMessageEvent,
   client: any | null
 ): Promise<boolean> {
-  const key = event.jid;
-  const pending =
-    pendingPaymentSelections.get(key) ||
-    pendingPaymentSelections.get(event.phoneDigits) ||
-    (client?.id ? pendingPaymentSelections.get(client.id) : undefined);
+  const pending = findPendingSelection(event.phoneDigits, event.jid, client?.id);
   if (!pending) return false;
 
   const storedMsgs = getChatTranscript(event.jid || event.phoneDigits);
@@ -624,13 +657,11 @@ async function handlePendingDisambiguationReply(
     (m) =>
       m.fromMe &&
       m.timestampMs > pending.createdAtMs + 2500 &&
-      (Boolean(m.mediaLabel && /áudio/i.test(m.mediaLabel)) || !/🌸|🍿|comprovante|Qual aplicativo você deseja/i.test(m.text || ''))
+      (Boolean(m.mediaLabel && /áudio/i.test(m.mediaLabel)) || !/🌸|🍿|comprovante|Qual aplicativo você deseja|gostaria de comprar ou renovar/i.test(m.text || ''))
   );
 
   if (Date.now() - pending.createdAtMs > 30 * 60 * 1000 || humanSpokeAfterPending) {
-    pendingPaymentSelections.delete(key);
-    pendingPaymentSelections.delete(event.phoneDigits);
-    if (client?.id) pendingPaymentSelections.delete(client.id);
+    clearPendingSelection(event.phoneDigits, event.jid, client?.id || pending.clientId);
     return false;
   }
 
@@ -665,9 +696,7 @@ Responda APENAS JSON válido: {"matched": boolean, "selectedNumbers": number[]}`
 
   if (chosen.length === 0) return false;
 
-  pendingPaymentSelections.delete(key);
-  pendingPaymentSelections.delete(event.phoneDigits);
-  if (client?.id) pendingPaymentSelections.delete(client.id);
+  clearPendingSelection(event.phoneDigits, event.jid, client?.id || pending.clientId);
 
   let targetClient = client;
   if (!targetClient && pending.isNewClient) {
@@ -772,31 +801,22 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "recipientCpf": 
       console.log(`[Pagamento IA] 🆕✅ Cliente novo ativado (${created.phone_number}): ${renewed.map((r) => r.serviceName).join(', ')}`);
     };
 
-    // Regra 1: R$ 24,00 a R$ 26,00 -> Viki Pass
-    if (amount >= 24 && amount <= 26) {
+    // Regra 1: R$ 23,00 a R$ 26,00 -> Viki Pass automático
+    if (amount >= 23 && amount <= 26) {
       await activateNewClientWithItems([makeNewSubItem('Viki Pass', 'viki', 24.9)]);
       return true;
     }
 
-    // Regra 2: R$ 19,00 a R$ 21,00 -> iQIYI
+    // Regra 2: R$ 19,00 a R$ 21,00 -> iQIYI automático
     if (amount >= 19 && amount <= 21) {
       await activateNewClientWithItems([makeNewSubItem('IQIYI', 'iqiyi', 19.9)]);
       return true;
     }
 
-    // Tenta entender pelo contexto da conversa (funciona para R$ 16–18 e também para combos como Viki + iQIYI, etc.)
-    const contextApps = await inferAppsFromConversationContext(event.phoneDigits, amount, event.text);
-    if (contextApps.length > 0) {
-      await activateNewClientWithItems(
-        contextApps.map((a) => makeNewSubItem(a.serviceName, a.canonicalKey, a.price))
-      );
-      return true;
-    }
-
-    // Regra 3: R$ 16,00 a R$ 18,00 sem contexto claro -> perguntar qual app quer antes de criar
-    if (amount >= 16 && amount <= 18) {
+    // Regra 3: Faixa de R$ 16,90 (R$ 15,50 a R$ 18,99) -> NUNCA ativa automaticamente; sempre pergunta antes
+    if (amount >= 15.5 && amount < 19) {
       const candidates = CATALOG_16_18_OPTIONS.map((opt) => makeNewSubItem(opt.serviceName, opt.canonicalKey, 16.9));
-      pendingPaymentSelections.set(event.jid, {
+      setPendingSelection({
         clientId: event.phoneDigits,
         isNewClient: true,
         newClientName,
@@ -812,14 +832,25 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "recipientCpf": 
       const optionsMsg = candidates.map((opt, idx) => `*${idx + 1}* - ${opt.serviceName}`).join('\n');
       await replyPrivate(
         event,
-        `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 💜\n\nQual aplicativo nessa faixa de valor você deseja ativar?\n\n${optionsMsg}\n\nÉ só me responder o *número* ou o *nome* do aplicativo para eu já liberar o seu acesso! 😊`
+        `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 💜\n\nQual aplicativo você deseja comprar/ativar com esse pagamento?\n\n${optionsMsg}\n\nÉ só me responder o *número* ou o *nome* do aplicativo para eu liberar o seu acesso! 😊`
       );
       console.log(`[Pagamento IA] 🆕❓ Perguntando app de R$ ${amount} para novo contato ${event.phoneDigits}.`);
       return true;
     }
 
-    // Regra 4 (combo exato sem ambiguidade: ex. Viki + iQIYI = R$ 44,80 ± 2)
-    const allCatalogItems = ALL_STANDARD_APPS.map((a) => makeNewSubItem(a.serviceName, a.canonicalKey, a.price));
+    // Tenta entender combos sem apps de R$ 16,90 pelo contexto (ex: Viki + iQIYI)
+    const contextApps = await inferAppsFromConversationContext(event.phoneDigits, amount, event.text);
+    if (contextApps.length > 0 && !contextApps.some((a) => TIER_16_18_APPS.has(a.canonicalKey))) {
+      await activateNewClientWithItems(
+        contextApps.map((a) => makeNewSubItem(a.serviceName, a.canonicalKey, a.price))
+      );
+      return true;
+    }
+
+    // Regra 4 (combo exato sem ambiguidade e sem apps de R$ 16,90: ex. Viki + iQIYI = R$ 44,80 ± 2)
+    const allCatalogItems = ALL_STANDARD_APPS
+      .filter((a) => !TIER_16_18_APPS.has(a.canonicalKey))
+      .map((a) => makeNewSubItem(a.serviceName, a.canonicalKey, a.price));
     const comboMatches = findMatchingSubsets(allCatalogItems, amount, 2.0);
     if (comboMatches.length === 1) {
       await activateNewClientWithItems(comboMatches[0]);
@@ -844,8 +875,8 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "recipientCpf": 
   // ═══════════════════════════════════════════════════
   const subs = parseClientSubscriptions(client);
 
-  // Regra 1: R$ 24,00 a R$ 26,00 -> Viki Pass
-  if (amount >= 24 && amount <= 26) {
+  // Regra 1: R$ 23,00 a R$ 26,00 -> Viki Pass automático
+  if (amount >= 23 && amount <= 26) {
     const vikiSub = subs.find((s) => s.canonicalKey === 'viki') || makeNewSubItem('Viki Pass', 'viki', 24.9);
     const renewed = await renewClientSubscriptions(client, [vikiSub], receiptMessageId, event.jid);
     await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName, paidToWrongRecipient);
@@ -853,7 +884,7 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "recipientCpf": 
     return true;
   }
 
-  // Regra 2: R$ 19,00 a R$ 21,00 -> iQIYI
+  // Regra 2: R$ 19,00 a R$ 21,00 -> iQIYI automático
   if (amount >= 19 && amount <= 21) {
     const iqiyiSub = subs.find((s) => s.canonicalKey === 'iqiyi') || makeNewSubItem('IQIYI', 'iqiyi', 19.9);
     const renewed = await renewClientSubscriptions(client, [iqiyiSub], receiptMessageId, event.jid);
@@ -862,63 +893,59 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "recipientCpf": 
     return true;
   }
 
-  // Regra 3: R$ 16,00 a R$ 18,00 -> Apps desse valor (Kocowa, WeTV, Youku, DramaBox)
-  if (amount >= 16 && amount <= 18) {
-    const tierApps = subs
+  // Regra 3: Aplicativos de R$ 16,90 (R$ 15,50 a R$ 18,99) -> NUNCA renova automaticamente; sempre pergunta qual app comprar ou renovar
+  if (amount >= 15.5 && amount < 19) {
+    const ownedTierApps = subs
       .filter((s) => TIER_16_18_APPS.has(s.canonicalKey))
       .sort((a, b) => a.daysRemaining - b.daysRemaining);
+    const ownedKeys = new Set(ownedTierApps.map((s) => s.canonicalKey));
+    const extraTierApps = CATALOG_16_18_OPTIONS
+      .filter((opt) => !ownedKeys.has(opt.canonicalKey))
+      .map((opt) => makeNewSubItem(opt.serviceName, opt.canonicalKey, 16.9));
+    const candidates: ClientSubItem[] = [...ownedTierApps, ...extraTierApps];
 
-    if (tierApps.length === 1) {
-      const renewed = await renewClientSubscriptions(client, [tierApps[0]], receiptMessageId, event.jid);
-      await finalizePaymentReplyAndNotify(event, client, renewed, amount, false, recipientName, paidToWrongRecipient);
-      console.log(`[Pagamento IA] ✅ ${tierApps[0].serviceName} renovado (R$ ${amount}) para ${client.client_name}.`);
-      return true;
-    }
-
-    // Se tiver mais de 1 app nessa faixa OU se o cadastro estiver vazio (ex-cliente excluída), perguntar qual app ela deseja
-    const candidates: ClientSubItem[] =
-      tierApps.length > 1
-        ? (() => {
-          const dueOrClosest = tierApps.filter((a) => a.daysRemaining <= 7);
-          return dueOrClosest.length > 0 ? dueOrClosest : tierApps;
-        })()
-        : CATALOG_16_18_OPTIONS.map((opt) => makeNewSubItem(opt.serviceName, opt.canonicalKey, 16.9));
-
-    pendingPaymentSelections.set(event.jid, {
-      clientId: client.id,
-      jid: event.jid,
-      phoneDigits: event.phoneDigits,
-      amount,
-      recipientName,
-      paidToWrongRecipient,
-      receiptMessageId,
-      options: candidates,
-      createdAtMs: Date.now()
-    });
+    setPendingSelection(
+      {
+        clientId: client.id,
+        jid: event.jid,
+        phoneDigits: event.phoneDigits,
+        amount,
+        recipientName,
+        paidToWrongRecipient,
+        receiptMessageId,
+        options: candidates,
+        createdAtMs: Date.now()
+      },
+      client.id
+    );
 
     const optionsMsg = candidates
       .map((opt, idx) => {
-        if (opt.isNewAddition) return `*${idx + 1}* - ${opt.serviceName}`;
+        if (opt.isNewAddition) return `*${idx + 1}* - Comprar ${opt.serviceName}`;
         const statusTxt =
           opt.daysRemaining < 0
             ? `vencido há ${Math.abs(opt.daysRemaining)} dia(s)`
             : opt.daysRemaining === 0
               ? 'vence hoje'
               : `vence em ${opt.daysRemaining} dia(s) (${formatExpiryShort(opt.expiryDate)})`;
-        return `*${idx + 1}* - ${opt.serviceName} (${statusTxt})`;
+        return `*${idx + 1}* - Renovar ${opt.serviceName} (${statusTxt})`;
       })
       .join('\n');
 
     await replyPrivate(
       event,
-      `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 💜\n\nQual aplicativo nessa faixa de valor você gostaria de ativar/renovar?\n\n${optionsMsg}\n\nÉ só me responder o *número* ou o *nome* do aplicativo! 😊`
+      `Recebi seu comprovante de *R$ ${amount.toFixed(2).replace('.', ',')}*! 💜\n\nQual aplicativo você gostaria de comprar ou renovar com esse pagamento?\n\n${optionsMsg}\n\nÉ só me responder o *número* ou o *nome* do aplicativo para eu já atualizar! 😊`
     );
-    console.log(`[Pagamento IA] ❓ Perguntando app de R$ ${amount} para ${client.client_name}.`);
+    console.log(`[Pagamento IA] ❓ Perguntando app R$ 16,90 (${amount}) para ${client.client_name}.`);
     return true;
   }
 
-  // Regra 4: Valor somado de vários apps mensais (ex: Viki + iQIYI + Kocowa) com margem de ±R$ 2,00
-  const matchingSubsets = findMatchingSubsets(subs.filter((s) => s.duration === 1), amount, 2.0);
+  // Regra 4: Valor somado de vários apps mensais sem envolver apps de R$ 16,90 (ex: Viki + iQIYI) com margem de ±R$ 2,00
+  const matchingSubsets = findMatchingSubsets(
+    subs.filter((s) => s.duration === 1),
+    amount,
+    2.0
+  ).filter((subset) => !subset.some((item) => TIER_16_18_APPS.has(item.canonicalKey)));
   if (matchingSubsets.length > 0) {
     const bestSubset = matchingSubsets[0];
     const renewed = await renewClientSubscriptions(client, bestSubset, receiptMessageId, event.jid);
@@ -949,7 +976,7 @@ async function handlePrivatePaymentEvent(event: IncomingWhatsAppMessageEvent): P
     recordChatContextMessage(event.phoneDigits, event.fromMe, event.text, event.timestampMs);
   }
 
-  if (event.fromMe || !getGeminiApiKey() || isAuthorizedAdminPhone(event.phoneDigits) || isStudyAiPhone(event.phoneDigits)) return;
+  if (event.fromMe || !getGeminiApiKey() || isAuthorizedAdminPhone(event.phoneDigits) || isBlockedAiPhone(event.phoneDigits)) return;
   if (isAutomationPausedForContact(event.phoneDigits, event.jid)) {
     console.log(`[Pagamento IA] ⏸️ Conversa pausada pela etiqueta "pause" (${event.phoneDigits}) — permanecendo em silêncio.`);
     return;

@@ -1,5 +1,7 @@
+import fs from 'fs';
+import path from 'path';
 import { getServerSupabase } from './supabaseServer.ts';
-import { isAuthorizedAdminPhone, isStudyAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
+import { isAuthorizedAdminPhone, isBlockedAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import {
   getChatLabelsForContact,
   getChatTranscript,
@@ -12,9 +14,10 @@ import {
 } from './whatsappService.ts';
 import { runVikiTvAutomationJob, type VikiTvModel } from './vikiTvAutomationWorker.ts';
 import { runIqiyiTvAutomationJob } from './iqiyiTvAutomationWorker.ts';
-import { callGeminiWithFallback } from './geminiClient.ts';
+import { callGeminiWithFallback, getGeminiApiKey } from './geminiClient.ts';
 import { type GeminiFeatureKey } from './usageTracker.ts';
 import { getServicePrice } from '../services/pricingConfig.ts';
+import { hasPendingPaymentSelection } from './whatsappPaymentAi.ts';
 
 const supabase = getServerSupabase();
 
@@ -89,8 +92,101 @@ function isValidTvActivationCode(rawCode: string | null | undefined, sourceText?
   return true;
 }
 
-function getGeminiApiKey(): string {
-  return String(process.env.API_GEMINI || process.env.GEMINI_API_KEY || '').trim();
+const CLIENT_LEARNINGS_FILE = path.resolve(process.cwd(), 'artifacts/client-ai-learnings.json');
+const ADMIN_LEARNINGS_FILE = path.resolve(process.cwd(), 'artifacts/admin-ai-learnings.json');
+const SUPABASE_CLIENT_LEARNINGS_KEY = 'client_ai_context_learnings_v1';
+let clientLearningsSynced = false;
+
+type ClientContextLearning = {
+  id: string;
+  text: string;
+  createdAt: string;
+};
+
+function loadClientContextLearnings(): ClientContextLearning[] {
+  try {
+    if (!fs.existsSync(CLIENT_LEARNINGS_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(CLIENT_LEARNINGS_FILE, 'utf-8'));
+    return Array.isArray(parsed) ? parsed.filter((x) => x && typeof x.text === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveClientContextLearnings(items: ClientContextLearning[]) {
+  try {
+    const dir = path.dirname(CLIENT_LEARNINGS_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const trimmed = items.slice(-50);
+    const tmp = `${CLIENT_LEARNINGS_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(trimmed, null, 2), 'utf-8');
+    fs.renameSync(tmp, CLIENT_LEARNINGS_FILE);
+    void supabase
+      .from('history_settings')
+      .upsert({ key: SUPABASE_CLIENT_LEARNINGS_KEY, value: JSON.stringify(trimmed) }, { onConflict: 'key' })
+      .then(() => { }, () => { });
+  } catch { }
+}
+
+async function syncClientContextLearningsFromSupabase(): Promise<void> {
+  if (clientLearningsSynced) return;
+  clientLearningsSynced = true;
+  try {
+    const { data, error } = await supabase
+      .from('history_settings')
+      .select('value')
+      .eq('key', SUPABASE_CLIENT_LEARNINGS_KEY)
+      .maybeSingle();
+    if (error || !data?.value) return;
+    const remote = JSON.parse(String(data.value));
+    if (!Array.isArray(remote)) return;
+    const local = loadClientContextLearnings();
+    const seen = new Set(local.map((i) => i.text.trim().toLowerCase()));
+    const merged = [...local];
+    for (const item of remote) {
+      const txt = String(item?.text || '').trim();
+      if (!txt || seen.has(txt.toLowerCase())) continue;
+      seen.add(txt.toLowerCase());
+      merged.push({ id: String(item.id || `${Date.now()}`), text: txt, createdAt: String(item.createdAt || new Date().toISOString()) });
+    }
+    if (merged.length > local.length) {
+      saveClientContextLearnings(merged);
+    }
+  } catch { }
+}
+
+function recordClientContextLearning(hintText: string) {
+  const clean = String(hintText || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+  if (clean.length < 8) return;
+  const items = loadClientContextLearnings();
+  const norm = clean.toLowerCase();
+  if (items.some((i) => i.text.toLowerCase() === norm || norm.includes(i.text.toLowerCase()))) return;
+  items.push({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text: clean, createdAt: new Date().toISOString() });
+  saveClientContextLearnings(items);
+  console.log(`[Privado IA] 🧠 Novo padrão contextual aprendido: "${clean}"`);
+}
+
+function formatClientLearningsPromptBlock(): string {
+  const lines: string[] = [];
+  for (const item of loadClientContextLearnings().slice(-25)) {
+    lines.push(`- [Contexto clientes]: ${item.text}`);
+  }
+  try {
+    if (fs.existsSync(ADMIN_LEARNINGS_FILE)) {
+      const adminLearnings = JSON.parse(fs.readFileSync(ADMIN_LEARNINGS_FILE, 'utf-8'));
+      if (Array.isArray(adminLearnings)) {
+        for (const item of adminLearnings.slice(-20)) {
+          const t = String(item?.text || '').trim();
+          if (!t) continue;
+          if (/iohanna|lucro|receita|gasto|ec2|financeir/i.test(t)) continue;
+          if (/cliente|contexto|atendimento|amig[aá]vel|objetiv|eudorama|pix|tv|senha|vencimento/i.test(t)) {
+            lines.push(`- [Diretriz Orion]: ${t}`);
+          }
+        }
+      }
+    }
+  } catch { }
+  return lines.length > 0 ? lines.join('\n') : '- Seja sempre simpática, objetiva e baseada estritamente no contexto e nos dados deste número.';
 }
 
 function getCanonicalServiceKey(service: string): string {
@@ -163,7 +259,7 @@ async function findActiveClientByPhone(phoneDigits: string): Promise<any | null>
   const variants = new Set(getPhoneDigitsVariants(phoneDigits));
   const { data, error } = await supabase
     .from('clients')
-    .select('id,client_name,phone_number,subscriptions,duration_months,deleted,manual_credentials')
+    .select('id,client_name,phone_number,client_password,purchase_date,subscriptions,duration_months,deleted,manual_credentials,game_progress')
     .eq('deleted', false);
   if (error || !Array.isArray(data)) return null;
 
@@ -262,6 +358,7 @@ function isAutomatedSystemOutgoingText(text: string): boolean {
 function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
   transcriptText: string;
   lastOutgoingMinutesAgo: number | null;
+  lastAiOutgoingMinutesAgo: number | null;
   lastHumanAttendantMinutesAgo: number | null;
   lastHumanAttendantTs: number;
   recentClientMediaMinutesAgo: number | null;
@@ -270,6 +367,7 @@ function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
   const msgs = getChatTranscript(event.jid || event.phoneDigits);
   const labels = getChatLabelsForContact(event.jid || event.phoneDigits);
   let lastOutgoingTs = 0;
+  let lastAiOutgoingTs = 0;
   let lastHumanAttendantTs = 0;
   let lastClientMediaTs = 0;
 
@@ -278,8 +376,10 @@ function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
       if (m.timestampMs > lastOutgoingTs) lastOutgoingTs = m.timestampMs;
       const isHumanVoice = Boolean(m.mediaLabel && /áudio/i.test(m.mediaLabel));
       const isHumanText = !isAutomatedSystemOutgoingText(m.text || '');
-      if ((isHumanVoice || isHumanText) && m.timestampMs > lastHumanAttendantTs) {
-        lastHumanAttendantTs = m.timestampMs;
+      if (isHumanVoice || isHumanText) {
+        if (m.timestampMs > lastHumanAttendantTs) lastHumanAttendantTs = m.timestampMs;
+      } else if (m.timestampMs > lastAiOutgoingTs) {
+        lastAiOutgoingTs = m.timestampMs;
       }
     } else if (m.mediaLabel && /imagem|documento|pdf/i.test(m.mediaLabel)) {
       if (m.timestampMs > lastClientMediaTs) lastClientMediaTs = m.timestampMs;
@@ -288,6 +388,7 @@ function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
 
   const now = Date.now();
   const lastOutgoingMinutesAgo = lastOutgoingTs > 0 ? Math.max(0, Math.round((now - lastOutgoingTs) / 60_000)) : null;
+  const lastAiOutgoingMinutesAgo = lastAiOutgoingTs > 0 ? Math.max(0, Math.round((now - lastAiOutgoingTs) / 60_000)) : null;
   const lastHumanAttendantMinutesAgo =
     lastHumanAttendantTs > 0 ? Math.max(0, Math.round((now - lastHumanAttendantTs) / 60_000)) : null;
   const recentClientMediaMinutesAgo =
@@ -297,6 +398,7 @@ function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
     return {
       transcriptText: '(Sem mensagens anteriores gravadas nesta sessão)',
       lastOutgoingMinutesAgo,
+      lastAiOutgoingMinutesAgo,
       lastHumanAttendantMinutesAgo,
       lastHumanAttendantTs,
       recentClientMediaMinutesAgo,
@@ -305,7 +407,7 @@ function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
   }
 
   const transcriptText = msgs
-    .slice(-15)
+    .slice(-22)
     .map((m) => {
       const brTime = new Date(m.timestampMs - 3 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ');
       const who = m.fromMe
@@ -321,6 +423,7 @@ function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
   return {
     transcriptText,
     lastOutgoingMinutesAgo,
+    lastAiOutgoingMinutesAgo,
     lastHumanAttendantMinutesAgo,
     lastHumanAttendantTs,
     recentClientMediaMinutesAgo,
@@ -517,12 +620,16 @@ function extractCandidateTvTokensFromText(text: string): string[] {
     .filter((t) => isValidTvActivationCode(t, text));
 }
 
-function shouldRunContextualClientAi(text: string, hasPendingTv: boolean): boolean {
+function shouldRunContextualClientAi(
+  text: string,
+  hasPendingTv: boolean,
+  lastAiOutgoingMinutesAgo: number | null
+): boolean {
   const clean = text.trim();
   if (clean.length < 2) return false;
   if (hasPendingTv) return true;
 
-  // Cortesia/confirmações curtas isoladas ou apenas nome de um app (ex: cliente mandou PIX e escreveu "IQIYI" ou "Viki") -> silêncio imediato!
+  // Cortesia/confirmações curtas isoladas ou apenas nome de um app -> silêncio imediato!
   if (
     /^(?:oi+|ol[aá]+|bom\s+dia|boa\s+tarde|boa\s+noite|ok+|okay|certo|t[aá]\s*bom|beleza|entendi|obrigad[oa]+|obgd[oa]?|valeu|am[eé]m|sim+|n[aã]o+|pronto|feito|viki(?:\s+pass)?|iqiyi|iqyi|wetv|kocowa\+?|dramabox|youku|os\s+dois|todos?)[\s!.,?🌸💜❤️👍🙏]*$/i.test(
       clean
@@ -536,11 +643,21 @@ function shouldRunContextualClientAi(text: string, hasPendingTv: boolean): boole
   const hasExplicitTvCodeIntent =
     candidateCodes.length > 0 && /\b(c[oó]digo|cod|conectar|parear|ativar|viki\.com|iq\.com)\b/i.test(clean);
   const hasCredOrAccountQuestionSignal =
-    /\b(venc\w*|validade|expir\w*|renova\w*|quando|quais\s+(?:s[aã]o\s+)?(?:os\s+)?(?:meus?\s+)?(?:apps?|aplicativos?|planos?|assinaturas?)|qual\s+(?:[eé]\s+)?(?:o\s+|a\s+)?(?:meu|minha|chave|pix|valor|pre[çc]o|meio|forma)|aplicativos?\s+que\s+tenho|meus?\s+apps?|minha\s+assinatura|est[aá]\s+em\s+dia|quantos?\s+dias\s+faltam|e-?mail|senha|login|meus?\s+acessos?|dados\s+(?:de\s+acesso|do\s+pix|para\s+pagar)|credencia\w*|esqueci\s+a?\s*senha|pix|meio\s+de\s+pagamento|forma\s+de\s+pagamento|como\s+pag\w*|valor\w*|pre[çc]o\w*|quanto\s+(?:custa|[eé]|fica|t[aá]|pago|seria|d[aá]))\b/i.test(
+    /\b(venc\w*|validade|expir\w*|renova\w*|quando|que\s+dia|dia\s+(?:de\s+|que\s+)?pagar|pagar|pagamento|quais\s+(?:s[aã]o\s+)?(?:os\s+)?(?:meus?\s+)?(?:apps?|aplicativos?|planos?|assinaturas?)|qual\s+(?:[eé]\s+)?(?:o\s+|a\s+)?(?:meu|minha|chave|pix|valor|pre[çc]o|meio|forma|data|dia)|aplicativos?\s+que\s+tenho|meus?\s+apps?|minha\s+assinatura|est[aá]\s+em\s+dia|quantos?\s+dias\s+faltam|falta\s+quanto|acabou|encerrou|ativo|e-?mail|senha|login|meus?\s+acessos?|dados\s+(?:de\s+acesso|do\s+pix|para\s+pagar|para\s+entrar)|credencia\w*|esqueci\s+a?\s*senha|eudorama(?:\.com)?|painel|site|plataforma|4\s*d[ií]gitos|quatro\s*d[ií]gitos|minha\s+conta|entrar\s+n[oa]|conectar\s+no\s+celular|pix|meio\s+de\s+pagamento|forma\s+de\s+pagamento|como\s+(?:pag\w*|entr\w*|acess\w*)|valor\w*|pre[çc]o\w*|quanto\s+(?:custa|[eé]|fica|t[aá]|pago|seria|d[aá]|falta)|(?:manda|envia|passa)\s+(?:o|os|a|as)?\s*(?:do|da|de)?\s*(?:viki|iqiyi|iqyi|kocowa|wetv|dramabox|youku))\b/i.test(
       clean
     );
 
-  return isStandaloneValidCode || hasExplicitTvCodeIntent || hasCredOrAccountQuestionSignal;
+  const mentionsAppWithRequest =
+    Boolean(detectAnyCanonicalAppFromText(clean)) &&
+    (clean.includes('?') ||
+      /\b(qual|quando|como|onde|manda|envia|passa|preciso|quero|esqueci|login|senha|e-?mail|acesso|vence|vencimento|valor|pre[çc]o|pagar|ativo|entra|entrar)\b/i.test(clean));
+
+  const isRecentAiFollowUp =
+    lastAiOutgoingMinutesAgo !== null &&
+    lastAiOutgoingMinutesAgo <= 10 &&
+    clean.split(/\s+/).length >= 2;
+
+  return isStandaloneValidCode || hasExplicitTvCodeIntent || hasCredOrAccountQuestionSignal || mentionsAppWithRequest || isRecentAiFollowUp;
 }
 
 async function handleUnifiedClientTextFlow(
@@ -550,6 +667,7 @@ async function handleUnifiedClientTextFlow(
 ): Promise<boolean> {
   const clean = String(queryText || '').trim();
   if (!clean) return false;
+  if (hasPendingPaymentSelection(event.phoneDigits, event.jid)) return false;
 
   const ctx = buildRecentConversationBlock(event);
 
@@ -577,13 +695,23 @@ async function handleUnifiedClientTextFlow(
     return false;
   }
 
-  if (!shouldRunContextualClientAi(clean, Boolean(pendingTv))) {
+  if (!shouldRunContextualClientAi(clean, Boolean(pendingTv), ctx.lastAiOutgoingMinutesAgo)) {
     return false;
   }
 
   const ownSubs = buildClientOwnMonthlySubsSummary(client);
   const creds = await getActiveServicesAndCredentialsForClient(client);
   const firstName = String(client.client_name || 'Dorameira').trim().split(' ')[0];
+  const phoneDigitsOnly = String(client.phone_number || event.phoneDigits || '').replace(/\D/g, '');
+  const last4Digits = phoneDigitsOnly.slice(-4);
+  const panelPassword = String(client.client_password || '').trim();
+  const panelAccessInfo = [
+    `- Site/Painel da cliente: https://eudorama.com`,
+    `- 4 últimos dígitos para acessar: ${last4Digits || 'não disponível'}`,
+    panelPassword
+      ? `- Senha atual cadastrada no painel eudorama.com: \`${panelPassword}\``
+      : `- Senha no painel eudorama.com: ainda não definida (no primeiro acesso, após digitar os 4 últimos dígitos \`${last4Digits}\`, o site pede para ela criar uma senha de no mínimo 4 dígitos na hora)`
+  ].join('\n');
 
   const subsLines = ownSubs.map((s) => {
     const expBr = s.expiryDate.toLocaleDateString('pt-BR');
@@ -602,23 +730,36 @@ async function handleUnifiedClientTextFlow(
     return `- ${s.serviceName}: vence/renova em ${expBr} (${statusTxt}, valor mensal de renovação: R$ ${priceBr}, último pagamento em ${paidBr}${tolTxt})`;
   });
 
+  const activeCredsDetailed =
+    creds.length > 0
+      ? creds.map((c) => `- ${c.serviceName}: e-mail \`${c.email}\` | senha \`${c.password}\``).join('\n')
+      : 'nenhum';
+
   const pendingBlock = pendingTv
     ? `\nESTADO PENDENTE DE CONEXÃO DE TV: há poucos instantes a cliente enviou o código validado "${pendingTv.tvCode}" e perguntamos ${pendingTv.stage === 'need_app' ? 'qual é o aplicativo (Viki Pass ou iQIYI)' : 'qual é a marca da TV para o Viki Pass (Samsung, LG ou Android TV)'}. Verifique se a nova mensagem dela responde DIRETAMENTE a essa pergunta; se ela mudou de assunto, reclamou de problema ou está falando de outra coisa, retorne "action": "none"!\n`
     : '';
 
-  const prompt = `Você é a inteligência de autoatendimento da *EuDorama* analisando em profundidade o contexto de uma conversa de WhatsApp com a cliente *${firstName}* (${client.phone_number}).
+  const prompt = `Você é a inteligência de autoatendimento da *EuDorama* analisando em profundidade o contexto completo da conversa no WhatsApp com a cliente *${firstName}* (${client.phone_number}).
 Hoje é ${new Date().toLocaleDateString('pt-BR')}. Etiquetas do chat: [${ctx.labels.join(', ') || 'nenhuma'}].${ctx.lastHumanAttendantMinutesAgo !== null ? ` Última mensagem de ATENDENTE HUMANO há ${ctx.lastHumanAttendantMinutesAgo} min.` : ''}
 
-=== HISTÓRICO RECENTE DA CONVERSA (LEIA COM ATENÇÃO TOTAL AO CONTEXTO!) ===
+=== APRENDIZADO CONTÍNUO DE CONTEXTO E DIRETRIZES ===
+${formatClientLearningsPromptBlock()}
+
+=== HISTÓRICO RECENTE DA CONVERSA (ATÉ 22 MENSAGENS — LEIA COM ATENÇÃO TOTAL!) ===
 ${ctx.transcriptText}
 ${pendingBlock}
 === NOVA MENSAGEM DA CLIENTE ===
 "${clean}"
 
-=== DADOS EXCLUSIVOS DO CADASTRO DA CLIENTE ${firstName} ===
+=== DADOS EXCLUSIVOS PUXADOS DO SISTEMA PARA O NÚMERO ${client.phone_number} ===
 Assinaturas mensais (${ownSubs.length}):
 ${subsLines.join('\n') || 'nenhuma'}
-Apps com credencial ativa disponível: ${creds.map((c) => c.serviceName).join(', ') || 'nenhum'}
+
+Credenciais ativas vinculadas ao cadastro dela:
+${activeCredsDetailed}
+
+Acesso ao Painel EuDorama (para ver logins, senhas e lista de doramas no site):
+${panelAccessInfo}
 
 === MEIO DE PAGAMENTO OFICIAL DA EUDORAMA (PIX) ===
 - Chave Pix: CPF 02446198325
@@ -639,15 +780,21 @@ SUA MISSÃO: entender o contexto real da conversa e escolher EXATAMENTE UMA aç�
      (b) está respondendo diretamente ao ESTADO PENDENTE DE CONEXÃO DE TV acima informando o app ("viki" ou "iqiyi") ou a marca da TV ("samsung", "lg" ou "android").
 
 3. "send_credentials":
-   - Quando a cliente pedir o login / e-mail / senha / credencial de acesso de algum aplicativo que ela tenha ATIVO acima (ex: "qual meu login e senha do Viki?", "me manda a credencial do Kocowa", "esqueci minha senha", "me manda meus dados de acesso") e os acessos ainda não acabaram de ser enviados logo acima.
-   - Se ela pediu uma credencial de um app específico que NÃO está na lista "Apps com credencial ativa disponível", NÃO use "send_credentials" — use "answer_account_question" explicando de forma amigável que esse app não consta ativo na conta dela no momento.
+   - Quando a cliente pedir SOMENTE o login / e-mail / senha / credencial de acesso de algum aplicativo que ela tenha ATIVO acima (ex: "qual meu login e senha do Viki?", "me manda o email e senha do Kocowa", "esqueci minha senha do WeTV", "me manda meus dados de acesso") e os acessos ainda não acabaram de ser enviados logo acima.
+   - Se ela pediu uma credencial de um app específico que NÃO está na lista "Credenciais ativas vinculadas ao cadastro dela", NÃO use "send_credentials" — use "answer_account_question" explicando de forma amigável que esse app não consta ativo na conta dela no momento.
+   - Se ela pedir acesso ao painel *eudorama.com* (não a um app específico) ou fizer pergunta mista (ex: "me manda a senha do Viki e quando vence"), use "answer_account_question" com os dados exatos acima!
 
 4. "answer_account_question":
-   - Quando a cliente fizer uma pergunta amigável ou objetiva sobre:
-     (a) Data de renovação / vencimento dos apps dela ou quais apps possui ativos;
+   - Quando o contexto mostrar que a cliente está perguntando sobre:
+     (a) Quando terá que pagar / data de vencimento / renovação ou quais apps possui ativos (use os dados exatos acima);
      (b) Valores de renovação dos planos dela (use os valores exatos listados acima);
-     (c) Meio de pagamento / chave PIX (informe de forma super amigável que o pagamento é via Pix na chave CPF *02446198325* no nome de *Orion Saimon Magalhães*, e que basta enviar o comprovante aqui mesmo após pagar!).
-   - Escreva "replyText" de forma AMIGÁVEL, EDUCADA, OBJETIVA E DIRETA (máximo 3 a 4 linhas curtas, respondendo somente o que ela perguntou e sem citar dados de terceiros).
+     (c) E-mail e senha de um app ativo junto com outra dúvida (somente dos apps ativos dela acima, NUNCA exponha credencial de app não ativo);
+     (d) Como entrar / fazer login no painel *https://eudorama.com* (passe exatamente o link https://eudorama.com, os 4 últimos dígitos do WhatsApp dela e a senha cadastrada do painel ou instrução de criar na hora se estiver sem senha);
+     (e) Meio de pagamento / chave PIX (informe a chave CPF *02446198325* no nome de *Orion Saimon Magalhães*, e diga que basta enviar o comprovante aqui mesmo após pagar).
+   - Escreva "replyText" de forma AMIGÁVEL, EDUCADA, OBJETIVA E DIRETA (máximo 5 linhas curtas, respondendo exatamente ao contexto sem citar dados de terceiros).
+
+5. Campo "learnedContextHint":
+   - Se você identificou na mensagem/conversa uma forma nova ou coloquial útil de como clientes perguntam algo (sem incluir nomes, telefones, senhas ou dados pessoais!), preencha uma regra genérica curta (ex: "Quando a cliente pergunta 'que dia acerto' ou 'dia do acerto', refere-se à data de vencimento/pagamento da assinatura"). Caso contrário, retorne null.
 
 Responda APENAS JSON válido:
 {
@@ -655,10 +802,14 @@ Responda APENAS JSON válido:
   "tvCode": string | null,
   "app": "viki" | "iqiyi" | "kocowa" | "wetv" | "dramabox" | "youku" | null,
   "tvModel": "samsung" | "lg" | "android" | null,
-  "replyText": string | null
+  "replyText": string | null,
+  "learnedContextHint": string | null
 }`;
 
-  const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais', 550);
+  const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais', 650);
+  if (typeof parsed?.learnedContextHint === 'string' && parsed.learnedContextHint.trim()) {
+    recordClientContextLearning(parsed.learnedContextHint.trim());
+  }
   if (!parsed?.action || parsed.action === 'none') {
     if (pendingTv) pendingTvRequests.delete(client.id);
     return false;
@@ -768,7 +919,6 @@ Responda APENAS JSON válido:
   if (parsed.action === 'answer_account_question' && String(parsed.replyText || '').trim()) {
     const lastAt = privateCredCooldowns.get(client.id) || 0;
     if (Date.now() - lastAt < 15 * 1000) return false;
-    if (ownSubs.length === 0) return false;
 
     const finalReply = String(parsed.replyText).trim();
     privateCredCooldowns.set(client.id, Date.now());
@@ -845,7 +995,8 @@ function buildClientOwnMonthlySubsSummary(client: any): Array<{
 
 async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Promise<void> {
   if (event.fromMe || !getGeminiApiKey()) return;
-  if (!event.phoneDigits || isAuthorizedAdminPhone(event.phoneDigits) || isStudyAiPhone(event.phoneDigits)) return;
+  if (!event.phoneDigits || isAuthorizedAdminPhone(event.phoneDigits) || isBlockedAiPhone(event.phoneDigits)) return;
+  await syncClientContextLearningsFromSupabase();
   if (isAutomationPausedForContact(event.phoneDigits, event.jid)) {
     console.log(`[Privado IA] ⏸️ Conversa pausada pela etiqueta "pause" (${event.phoneDigits}) — permanecendo em silêncio.`);
     return;
@@ -883,5 +1034,6 @@ async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Prom
 }
 
 export function initWhatsAppPrivateAi() {
+  void syncClientContextLearningsFromSupabase();
   registerIncomingMessageHandler(handlePrivateMessageAi);
 }

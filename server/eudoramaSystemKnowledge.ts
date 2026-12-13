@@ -49,11 +49,11 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 5. PAGAMENTOS E COMPROVANTES PIX AUTOMÁTICOS (IA)
 - Reconhece comprovantes enviados como imagem/print ou PDF no WhatsApp privado (recebedor válido: Orion Saimon Magalhães Costa).
 - Regras automáticas por valor:
-  * R$ 24,00 a R$ 26,00 → ativa/renova Viki Pass.
-  * R$ 19,00 a R$ 21,00 → ativa/renova IQIYI.
-  * R$ 16,00 a R$ 18,00 → se a cliente tiver só 1 app dessa faixa, renova direto; se tiver vários ou for cliente nova sem contexto claro, a IA pergunta qual app deseja (Kocowa+, WeTV, Youku ou DramaBox).
-  * Combos/somas de vários apps: aceita margem de ± R$ 2,00 (para cliente nova, lê as últimas 8 mensagens da conversa para inferir quais apps foram combinados).
-  * Valor fora das regras: aplica etiqueta "Atenção" e avisa que encaminhou para conferência manual.
+  * R$ 23,00 a R$ 26,00 → ativa/renova Viki Pass automaticamente.
+  * R$ 19,00 a R$ 21,00 → ativa/renova IQIYI automaticamente.
+  * Aplicativos de R$ 16,90 (Kocowa+, WeTV, Youku, DramaBox — faixa R$ 15,50 a R$ 18,99) → NUNCA renova nem ativa automaticamente; a IA sempre pergunta antes para a cliente qual aplicativo deseja comprar ou renovar.
+  * Combos/somas sem apps de R$ 16,90 (ex.: Viki + IQIYI = R$ 44,80 ± R$ 2,00) → renova automaticamente quando exato.
+  * Valor fora das regras ou combo envolvendo app de R$ 16,90 → aplica etiqueta "Atenção" e encaminha para conferência manual.
 - Ações automáticas pós-pagamento:
   * Cria o cliente no Supabase se for novo, remove etiquetas lead-1/lead-2.
   * Aplica etiqueta "Pago <app>" no chat e na mensagem do comprovante.
@@ -86,7 +86,7 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 - Grupo de clientes: quando marcada ou respondida no grupo, a IA responde dúvidas sobre doramas e identifica doramas por foto (com busca web ativa).
 - Troca automática de senhas da Viki: o painel dispara o robô no motor que altera a senha na Viki e sincroniza no Supabase.
 - Alerta automático de vencimento de credenciais: todo dia (entre 8h e 22h Brasília), o sistema verifica credenciais visíveis que estão a 3 dias ou menos de vencer (ou já vencidas) e envia um aviso automático no WhatsApp para o Orion pessoal (5588988136527) e para o próprio WhatsApp Business.
-- Atendimento privado às clientes (inteligência de contexto): antes de responder qualquer cliente ativa (texto ou áudio), a IA lê as últimas 14 mensagens da conversa (incluindo transcrições de áudio/imagem, horários e etiquetas do chat). Ela responde SOMENTE com dados exclusivos do número da cliente (planos mensais) quando a mensagem é claramente um pedido direto de autoatendimento (vencimento, quais apps possui, login/senha, código de TV). Se houver atendimento humano manual em andamento, negociação, desabafo, confirmação curta ("ok", "obrigada") ou mensagem fora de contexto, a IA permanece 100% em silêncio para nunca atrapalhar ou enviar respostas sem sentido. Contas só não mensais (anuais etc.) também ficam em silêncio.
+- Atendimento privado às clientes (inteligência de contexto e aprendizado contínuo): antes de responder qualquer cliente ativa (texto ou áudio), a IA lê as últimas 22 mensagens da conversa (incluindo transcrições de áudio/imagem, horários e etiquetas do chat) e consulta padrões aprendidos em client_ai_context_learnings_v1. Ela responde SOMENTE com dados exclusivos do número da cliente (planos mensais) quando o contexto indicar perguntas sobre: quando terá que pagar / vencimento / renovação, quais apps possui, pedido de e-mail/senha de aplicativo ativo, login no painel https://eudorama.com (4 últimos dígitos do WhatsApp + senha do cadastro), PIX oficial ou código de TV. Se houver atendimento humano manual em andamento, negociação, desabafo, confirmação curta ("ok", "obrigada") ou assunto fora desse contexto, a IA permanece 100% em silêncio. Contas só não mensais (anuais etc.) também ficam em silêncio.
 
 8. COMANDOS QUE O ORION PODE USAR AQUI NA CONVERSA COMIGO (FUNCTION CALLING MULTI-ETAPAS)
 - Arquitetura nativa de ferramentas (Gemini Function Calling): a IA administrativa executa múltiplas ferramentas reais em sequência dentro da mesma conversa (ex.: consultar quem vence hoje + adicionar dias + enviar os acessos para a cliente), conferindo os dados reais no Supabase/WhatsApp antes de responder.
@@ -106,7 +106,7 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 9. MEMÓRIA, TOOL LOOP E APRENDIZADO DA IA ADMINISTRATIVA
 - Loop agêntico de até 8 etapas por mensagem: lê o banco ao vivo, executa edições com snapshot de segurança (admin-ai-undo.json) e só confirma alterações após retorno real ok: true do Supabase/WhatsApp.
 - Regras e preferências ensinadas pelo Orion (comando aprenda que..., lembre que... ou diretrizes ditas no meio de um pedido) são salvas em artifacts/admin-ai-learnings.json e no Supabase (admin_ai_history_v1 guarda o histórico de conversa; admin_ai_learnings_v1 guarda as regras), valem para todas as respostas.
-- Apenas o Orion (número pessoal + 88994875029 + 88988136527) possui acesso administrativo total; Neta (88994850344) usa uma IA de estudos separada, sem dados da EuDorama.
+- Apenas o Orion (número pessoal + 88994875029 + 88988136527) possui acesso administrativo total à IA. O número 88994850344 teve todo o acesso à IA removido/bloqueado.
 - Histórico das conversas dos clientes (últimas 30 mensagens por chat) fica em artifacts/whatsapp-chat-history.json e no Supabase (whatsapp_chat_transcripts_v1), com transcrição automática de áudios e descrição de imagens/PDFs.
 
 10. COMO O ORION QUER QUE EU ME COMPORTE
