@@ -96,7 +96,13 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 - Gerenciar credenciais globais do sistema (exclusivo Orion): cadastrar nova credencial no pool, alterar senha no Supabase, ocultar/exibir conta (is_visible), renovar data de ciclo (published_at) ou excluir credencial; além de consultar credencial aleatória ou com menos clientes conectados de qualquer app.
 - Gerenciar etiquetas e agendador: aplicar ou remover qualquer etiqueta do WhatsApp Business (ACOMPANHAR, Cobrança, Atenção, Promoção etc.) em clientes/contatos; ativar/pausar cobranças, reativação ou promoção cliente, e alterar limites diários ou preços promocionais do agendador (exclusivo Orion).
 - Consultar clientes: ver e-mail/senha de credenciais, consultar vencimentos e data/modo de envio para a lixeira, conectar TV (Viki Samsung/LG/Android ou iQIYI).
-- Financeiro completo: receita bruta, lucro líquido (100% Orion), vendas de hoje, clientes novos, lixeira automática, quanto tem a receber hoje ou nos próximos X dias (ex.: 7 dias), projeção futura (1, 3, 6 meses).
+- Financeiro completo: receita bruta, lucro líquido (100% Orion), Valor Estimado comportamental (3 fatores), lucro bruto e líquido separado das contas não mensais (3+ meses com 50% de desconto), vendas de hoje, clientes novos, lixeira automática, quanto tem a receber hoje ou nos próximos X dias (ex.: 7 dias), projeção futura (1, 3, 6 meses).
+- Finança Pessoal do Orion (sincronizada entre o Painel Admin na aba Finanças > Finança Pessoal, o WhatsApp Business e o número pessoal do Orion):
+  * Gastos pessoais catalogados por categoria (padrão ou criadas sob demanda).
+  * Receitas externas fora do sistema (freelances, serviços extras, etc.).
+  * Classificação de cada item como Fixo (repete todo mês automaticamente com status pago/pendente independente por mês) ou Não Fixo (avulso/variável).
+  * Controle de datas de pagamento/recebimento (vencimento, atrasados, hoje, próximos dias) e balanço consolidado (Lucro Líquido EuDorama + Receitas Externas - Gastos Pessoais).
+  * A IA pode consultar, aprender hábitos/regras pessoais, criar categorias, adicionar, editar, marcar como pago/recebido e excluir qualquer item da Finança Pessoal pelo WhatsApp Business ou pelo número pessoal do Orion.
 - Operação e infraestrutura: consultar consumo real da EC2 e Gemini (%), status do WhatsApp, fila de cobranças, leads pendentes, contas de credenciais vencendo ou próximas do limite de capacidade, e tirar qualquer dúvida sobre como o sistema funciona.
 - Criar clientes novas (nome + WhatsApp, com ou sem app) e consultar vencimento, data de envio para a lixeira, expiração e histórico de uma cliente.
 - Credencial por app sem cliente: pedir uma credencial aleatória ou a com menos clientes conectados de Viki, IQIYI, WeTV etc.

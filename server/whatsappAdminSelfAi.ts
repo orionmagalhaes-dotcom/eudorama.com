@@ -46,6 +46,23 @@ import {
   ORION_NOTIFY_PHONE
 } from './adminAccess.ts';
 import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
+import {
+  PERSONAL_FINANCE_SETTING_KEY,
+  addPersonalCategory,
+  addPersonalFinanceEntry,
+  addPersonalLearnedRule,
+  computePersonalFinanceSummary,
+  createEmptyPersonalFinanceStore,
+  deletePersonalFinanceEntry,
+  getCurrentBrasiliaMonthKey,
+  normalizePersonalFinanceStore,
+  parseFlexiblePersonalDate,
+  removePersonalCategory,
+  removePersonalLearnedRule,
+  setPersonalFinanceEntryMonthStatus,
+  updatePersonalFinanceEntry,
+  type PersonalFinanceStoreV1
+} from '../services/personalFinanceConfig.ts';
 import { getSystemAndAiUsageSnapshot } from './usageTracker.ts';
 import {
   getSchedulerLogs,
@@ -66,6 +83,7 @@ const UNDO_STACK_FILE = path.resolve(process.cwd(), 'artifacts/admin-ai-undo.jso
 const CRED_ALERTS_FILE = path.resolve(process.cwd(), 'artifacts/credential-expiry-alerts.json');
 const SUPABASE_LEARNINGS_KEY = 'admin_ai_learnings_v1';
 const SUPABASE_CRED_ALERTS_KEY = 'credential_expiry_alerts_v1';
+const PERSONAL_FINANCE_FILE = path.resolve(process.cwd(), 'artifacts/personal-finance.json');
 let learningsSupabaseSynced = false;
 let credAlertsSupabaseSynced = false;
 let credAlertLoopStarted = false;
@@ -389,10 +407,77 @@ function isSelfChatEvent(event: IncomingWhatsAppMessageEvent): boolean {
   if (!event.fromMe) {
     return isAuthorizedAdminPhone(event.phoneDigits);
   }
+  if (isAuthorizedAdminPhone(event.phoneDigits)) {
+    return true;
+  }
   const myPhone = String(getWhatsAppStatus().userPhone || '').replace(/\D/g, '');
   if (!myPhone) return false;
   const myVariants = new Set(getPhoneDigitsVariants(myPhone));
   return getPhoneDigitsVariants(event.phoneDigits).some((v) => myVariants.has(v));
+}
+
+function loadLocalPersonalFinanceFallback(): PersonalFinanceStoreV1 {
+  try {
+    if (!fs.existsSync(PERSONAL_FINANCE_FILE)) return createEmptyPersonalFinanceStore();
+    const raw = fs.readFileSync(PERSONAL_FINANCE_FILE, 'utf-8');
+    return normalizePersonalFinanceStore(raw);
+  } catch {
+    return createEmptyPersonalFinanceStore();
+  }
+}
+
+async function loadServerPersonalFinance(): Promise<PersonalFinanceStoreV1> {
+  try {
+    const { data, error } = await supabase
+      .from('history_settings')
+      .select('value')
+      .eq('key', PERSONAL_FINANCE_SETTING_KEY)
+      .maybeSingle();
+
+    if (!error && data?.value) {
+      const store = normalizePersonalFinanceStore(data.value);
+      try {
+        const dir = path.dirname(PERSONAL_FINANCE_FILE);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(PERSONAL_FINANCE_FILE, JSON.stringify(store, null, 2), 'utf-8');
+      } catch { }
+      return store;
+    }
+  } catch { }
+  return loadLocalPersonalFinanceFallback();
+}
+
+async function saveServerPersonalFinance(store: PersonalFinanceStoreV1): Promise<boolean> {
+  const serialized = JSON.stringify(store);
+  try {
+    const dir = path.dirname(PERSONAL_FINANCE_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${PERSONAL_FINANCE_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf-8');
+    fs.renameSync(tmp, PERSONAL_FINANCE_FILE);
+  } catch { }
+  try {
+    const { error } = await supabase
+      .from('history_settings')
+      .upsert({ key: PERSONAL_FINANCE_SETTING_KEY, value: serialized }, { onConflict: 'key' });
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+function formatPersonalFinanceContextBlock(store: PersonalFinanceStoreV1): string {
+  const summary = computePersonalFinanceSummary(store);
+  const rulesText =
+    store.learnedRules.length > 0
+      ? store.learnedRules.map((r, i) => `${i + 1}. ${r}`).join('\n')
+      : 'Nenhuma regra pessoal extra salva ainda.';
+  return [
+    `=== FINANÇA PESSOAL DO ORION (${summary.monthKey}) ===`,
+    `Categorias disponíveis: ${store.categories.join(', ')}`,
+    `Resumo atual do mês (sem EuDorama): Gastos R$ ${summary.expenses.total.toFixed(2)} (Fixos R$ ${summary.expenses.fixedTotal.toFixed(2)} | A pagar R$ ${summary.expenses.pendingTotal.toFixed(2)}) · Receitas externas R$ ${summary.incomes.total.toFixed(2)} · Balanço Pessoal R$ ${summary.personalNetBalance.toFixed(2)}`,
+    `Regras e hábitos pessoais aprendidos:\n${rulesText}`
+  ].join('\n');
 }
 
 function registerSentSelfText(clean: string, messageId?: string) {
@@ -1958,6 +2043,48 @@ function buildAdminToolDeclarations(speakerName: 'Orion'): GeminiFunctionDeclara
           },
           required: ['mode']
         }
+      },
+      {
+        name: 'get_personal_finance',
+        description: 'Consulta a Finança Pessoal do Orion (gastos catalogados por categoria, receitas de fora do sistema como freelances, fixos e não fixos, datas de pagamento/recebimento, pendentes/atrasados e saldo consolidado com a EuDorama).',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            month: { type: 'STRING', description: 'Mês no formato YYYY-MM (opcional; padrão mês atual).' },
+            filter: {
+              type: 'STRING',
+              enum: ['all', 'expenses', 'incomes', 'pending', 'paid', 'fixed', 'variable', 'overdue', 'upcoming_7d']
+            },
+            category: { type: 'STRING', description: 'Filtrar por categoria específica (ex: Moradia, Freelance).' },
+            search: { type: 'STRING', description: 'Buscar por palavra na descrição ou observação.' }
+          }
+        }
+      },
+      {
+        name: 'manage_personal_finance',
+        description: 'Adiciona, edita, marca como pago/recebido ou pendente, exclui lançamentos da Finança Pessoal (gastos pessoais fixos/não fixos e receitas externas como freelances), gerencia categorias e salva aprendizados/regras pessoais.',
+        parameters: {
+          type: 'OBJECT',
+          properties: {
+            action: {
+              type: 'STRING',
+              enum: ['add', 'update', 'mark_paid', 'mark_pending', 'delete', 'add_category', 'remove_category', 'learn_rule', 'remove_rule']
+            },
+            entryId: { type: 'STRING', description: 'ID exato do lançamento (opcional se informar searchTitle).' },
+            searchTitle: { type: 'STRING', description: 'Nome/título do gasto ou receita para localizar ao editar, excluir ou marcar pagamento.' },
+            entryType: { type: 'STRING', enum: ['expense', 'income'], description: 'expense = gasto pessoal; income = receita externa (freelance, extra).' },
+            title: { type: 'STRING', description: 'Descrição do gasto ou receita.' },
+            amount: { type: 'NUMBER', description: 'Valor em reais (ex: 150.00).' },
+            category: { type: 'STRING', description: 'Categoria do catálogo (se não existir, será criada automaticamente).' },
+            isFixed: { type: 'BOOLEAN', description: 'true para gasto/receita fixa todo mês; false para avulso/variável.' },
+            dueDate: { type: 'STRING', description: 'Data para pagar ou receber: YYYY-MM-DD, DD/MM, DD/MM/YYYY, "dia 10", "hoje" ou "amanhã".' },
+            status: { type: 'STRING', enum: ['pending', 'paid'], description: 'pending = a pagar/receber; paid = pago/recebido.' },
+            month: { type: 'STRING', description: 'Mês YYYY-MM para marcar item fixo como pago/pendente (padrão mês atual).' },
+            notes: { type: 'STRING', description: 'Observação adicional opcional.' },
+            ruleText: { type: 'STRING', description: 'Regra ou hábito pessoal para aprender (learn_rule) ou termo/número para remover (remove_rule).' }
+          },
+          required: ['action']
+        }
       }
     );
   }
@@ -3379,23 +3506,255 @@ async function executeAdminToolCall(
       return { ok: true, mode: 'add', savedText: ruleText, totalCount: items.length };
     }
 
+    case 'get_personal_finance': {
+      if (speakerName !== 'Orion') {
+        return { ok: false, error: 'FORBIDDEN', message: 'Apenas o Orion pode consultar a Finança Pessoal.' };
+      }
+      const store = await loadServerPersonalFinance();
+      const targetMonth = /^\d{4}-\d{2}$/.test(String(args.month || '').trim())
+        ? String(args.month).trim()
+        : getCurrentBrasiliaMonthKey();
+      const eudoramaSnap = await buildLiveFinanceSnapshot(false);
+      const summary = computePersonalFinanceSummary(store, targetMonth, eudoramaSnap.netProfitNoAds);
+
+      const filter = String(args.filter || 'all');
+      const catFilter = String(args.category || '').trim().toLowerCase();
+      const searchQ = String(args.search || '').trim().toLowerCase();
+
+      const filteredItems = summary.items.filter((item) => {
+        if (filter === 'expenses' && item.type !== 'expense') return false;
+        if (filter === 'incomes' && item.type !== 'income') return false;
+        if (filter === 'pending' && item.effectiveStatus !== 'pending') return false;
+        if (filter === 'paid' && item.effectiveStatus !== 'paid') return false;
+        if (filter === 'fixed' && !item.isFixed) return false;
+        if (filter === 'variable' && item.isFixed) return false;
+        if (filter === 'overdue' && !item.isOverdue) return false;
+        if (filter === 'upcoming_7d' && !(item.isDueToday || item.isUpcoming7d)) return false;
+        if (catFilter && item.category.toLowerCase() !== catFilter) return false;
+        if (searchQ) {
+          const hay = `${item.title} ${item.category} ${item.notes}`.toLowerCase();
+          if (!hay.includes(searchQ)) return false;
+        }
+        return true;
+      });
+
+      return {
+        ok: true,
+        monthKey: summary.monthKey,
+        expenses: summary.expenses,
+        incomes: summary.incomes,
+        personalNetBalance: summary.personalNetBalance,
+        eudoramaNetNoAds: summary.eudoramaMonthlyNet,
+        consolidatedNetBalance: summary.consolidatedNetBalance,
+        expenseCategories: summary.expenseCategories,
+        incomeCategories: summary.incomeCategories,
+        categories: store.categories,
+        learnedRules: store.learnedRules,
+        totalItemsCount: filteredItems.length,
+        items: filteredItems.slice(0, 60)
+      };
+    }
+
+    case 'manage_personal_finance': {
+      if (speakerName !== 'Orion') {
+        return { ok: false, error: 'FORBIDDEN', message: 'Apenas o Orion pode editar a Finança Pessoal.' };
+      }
+      const action = String(args.action || '').trim();
+      let store = await loadServerPersonalFinance();
+      const targetMonth = /^\d{4}-\d{2}$/.test(String(args.month || '').trim())
+        ? String(args.month).trim()
+        : getCurrentBrasiliaMonthKey();
+
+      if (action === 'add_category') {
+        const catName = String(args.category || args.title || '').trim();
+        if (!catName) return { ok: false, error: 'MISSING_CATEGORY', message: 'Informe o nome da categoria.' };
+        const res = addPersonalCategory(store, catName);
+        if (!res.added) return { ok: true, action, message: 'Categoria já existia.', categories: store.categories };
+        await saveServerPersonalFinance(res.store);
+        return { ok: true, action, addedCategory: res.added, categories: res.store.categories };
+      }
+
+      if (action === 'remove_category') {
+        const catName = String(args.category || args.title || '').trim();
+        if (!catName) return { ok: false, error: 'MISSING_CATEGORY', message: 'Informe a categoria para remover.' };
+        const res = removePersonalCategory(store, catName);
+        if (!res.removed) {
+          return { ok: false, error: 'CANNOT_REMOVE', message: 'Categoria não encontrada ou é padrão do sistema.' };
+        }
+        await saveServerPersonalFinance(res.store);
+        return { ok: true, action, removedCategory: catName, categories: res.store.categories };
+      }
+
+      if (action === 'learn_rule') {
+        const rule = String(args.ruleText || args.notes || args.title || '').trim();
+        if (!rule) return { ok: false, error: 'EMPTY_RULE', message: 'Informe a regra pessoal para aprender.' };
+        const res = addPersonalLearnedRule(store, rule);
+        await saveServerPersonalFinance(res.store);
+        return { ok: true, action, savedRule: res.saved, learnedRules: res.store.learnedRules };
+      }
+
+      if (action === 'remove_rule') {
+        const q = String(args.ruleText || args.searchTitle || args.title || '').trim();
+        if (!q) return { ok: false, error: 'EMPTY_QUERY', message: 'Informe o número ou trecho da regra para remover.' };
+        const res = removePersonalLearnedRule(store, q);
+        if (!res.removed) return { ok: false, error: 'NOT_FOUND', message: 'Regra pessoal não encontrada.' };
+        await saveServerPersonalFinance(res.store);
+        return { ok: true, action, learnedRules: res.store.learnedRules };
+      }
+
+      if (action === 'add') {
+        const title = String(args.title || args.searchTitle || '').trim();
+        const amount = Number(args.amount);
+        if (!title) return { ok: false, error: 'MISSING_TITLE', message: 'Informe a descrição do gasto ou receita.' };
+        if (!Number.isFinite(amount) || amount <= 0) {
+          return { ok: false, error: 'INVALID_AMOUNT', message: 'Informe um valor maior que zero.' };
+        }
+        const entryType = args.entryType === 'income' ? 'income' : 'expense';
+        const dueDate = parseFlexiblePersonalDate(args.dueDate);
+        const res = addPersonalFinanceEntry(store, {
+          type: entryType,
+          title,
+          amount,
+          category: args.category ? String(args.category) : undefined,
+          isFixed: Boolean(args.isFixed),
+          dueDate,
+          status: args.status === 'paid' ? 'paid' : 'pending',
+          notes: args.notes ? String(args.notes) : ''
+        });
+        store = res.store;
+        await saveServerPersonalFinance(store);
+        const summary = computePersonalFinanceSummary(store, dueDate.slice(0, 7));
+        return {
+          ok: true,
+          action,
+          entry: res.entry,
+          monthSummary: {
+            monthKey: summary.monthKey,
+            expensesTotal: summary.expenses.total,
+            incomesTotal: summary.incomes.total,
+            personalNetBalance: summary.personalNetBalance
+          }
+        };
+      }
+
+      // Ações que precisam localizar um lançamento existente: update, mark_paid, mark_pending, delete
+      const entryId = String(args.entryId || '').trim();
+      let matched = entryId ? store.entries.filter((e) => e.id === entryId) : [];
+      if (matched.length === 0) {
+        const q = String(args.searchTitle || args.title || '').trim().toLowerCase();
+        if (!q) {
+          return { ok: false, error: 'MISSING_TARGET', message: 'Informe o nome (searchTitle) ou entryId do lançamento.' };
+        }
+        const exact = store.entries.filter((e) => e.title.toLowerCase() === q);
+        matched = exact.length > 0 ? exact : store.entries.filter((e) => e.title.toLowerCase().includes(q));
+      }
+
+      if (matched.length === 0) {
+        return { ok: false, error: 'NOT_FOUND', message: 'Nenhum lançamento pessoal encontrado com esse nome/ID.' };
+      }
+      if (matched.length > 1) {
+        return {
+          ok: false,
+          error: 'MULTIPLE_MATCHES',
+          choices: matched.slice(0, 10).map((e, i) => ({
+            index: i + 1,
+            id: e.id,
+            title: e.title,
+            type: e.type,
+            category: e.category,
+            amount: e.amount,
+            dueDate: e.dueDate,
+            isFixed: e.isFixed
+          }))
+        };
+      }
+
+      const target = matched[0];
+      if (action === 'delete') {
+        const res = deletePersonalFinanceEntry(store, target.id);
+        await saveServerPersonalFinance(res.store);
+        const summary = computePersonalFinanceSummary(res.store, targetMonth);
+        return {
+          ok: true,
+          action,
+          removed: res.removed,
+          monthSummary: {
+            monthKey: summary.monthKey,
+            expensesTotal: summary.expenses.total,
+            incomesTotal: summary.incomes.total,
+            personalNetBalance: summary.personalNetBalance
+          }
+        };
+      }
+
+      if (action === 'mark_paid' || action === 'mark_pending') {
+        const nextStatus = action === 'mark_paid' ? 'paid' : 'pending';
+        const res = setPersonalFinanceEntryMonthStatus(store, target.id, nextStatus, targetMonth);
+        await saveServerPersonalFinance(res.store);
+        const summary = computePersonalFinanceSummary(res.store, targetMonth);
+        return {
+          ok: true,
+          action,
+          monthKey: targetMonth,
+          entry: res.entry,
+          monthSummary: {
+            monthKey: summary.monthKey,
+            expensesTotal: summary.expenses.total,
+            expensesPending: summary.expenses.pendingTotal,
+            incomesTotal: summary.incomes.total,
+            incomesPending: summary.incomes.pendingTotal,
+            personalNetBalance: summary.personalNetBalance
+          }
+        };
+      }
+
+      if (action === 'update') {
+        const res = updatePersonalFinanceEntry(store, target.id, {
+          type: args.entryType === 'income' ? 'income' : args.entryType === 'expense' ? 'expense' : undefined,
+          title: args.title !== undefined ? String(args.title) : undefined,
+          amount: args.amount !== undefined ? Number(args.amount) : undefined,
+          category: args.category !== undefined ? String(args.category) : undefined,
+          isFixed: typeof args.isFixed === 'boolean' ? args.isFixed : undefined,
+          dueDate: args.dueDate !== undefined ? parseFlexiblePersonalDate(args.dueDate, target.dueDate) : undefined,
+          status: args.status === 'paid' ? 'paid' : args.status === 'pending' ? 'pending' : undefined,
+          notes: args.notes !== undefined ? String(args.notes) : undefined
+        });
+        await saveServerPersonalFinance(res.store);
+        const summary = computePersonalFinanceSummary(res.store, targetMonth);
+        return {
+          ok: true,
+          action,
+          entry: res.entry,
+          monthSummary: {
+            monthKey: summary.monthKey,
+            expensesTotal: summary.expenses.total,
+            incomesTotal: summary.incomes.total,
+            personalNetBalance: summary.personalNetBalance
+          }
+        };
+      }
+
+      return { ok: false, error: 'INVALID_ACTION', message: `Ação inválida: ${action}` };
+    }
+
     default:
       return { ok: false, error: 'UNKNOWN_TOOL', message: `Ferramenta desconhecida: ${toolName}` };
   }
 }
 
-function buildAdminSystemInstruction(speakerName: 'Orion'): string {
+function buildAdminSystemInstruction(speakerName: 'Orion', personalFinanceContextBlock?: string): string {
   const pendingAcomp = getLatestAcompanharPlan(speakerName);
   const pendingAcompTxt =
     pendingAcomp && pendingAcomp.toSend.length > 0
       ? `\nPlano pendente da etiqueta ACOMPANHAR (${pendingAcomp.toSend.length} mensagens aguardando aprovação): ${pendingAcomp.toSend.map((i) => `${i.index}. ${i.name} (${i.formattedPhone})`).join(', ')}\n`
       : '';
+  const personalBlock = personalFinanceContextBlock ? `\n${personalFinanceContextBlock}\n` : '';
 
   return `Você é a inteligência administrativa central da EuDorama (eudorama.com) falando neste momento com *${speakerName}* no WhatsApp.
 Hoje é ${getBrasiliaDateKey()} (Brasília).
 
 ${EUDORAMA_SYSTEM_KNOWLEDGE}
-
+${personalBlock}
 === ENSINAMENTOS E REGRAS SALVAS DO ORION ===
 ${formatLearningsBlock()}
 ${pendingAcompTxt}
@@ -3404,10 +3763,11 @@ ${pendingAcompTxt}
 2. ENCADEIE ferramentas naturalmente quando a tarefa exigir múltiplos passos (ex.: "veja quem vence hoje e adicione 3 dias" → chame \`search_clients\` e depois \`adjust_subscription_days\` para cada cliente; "mude o vencimento e mande no WhatsApp dela" → \`update_subscription_date\` e depois \`send_to_client\`).
 3. NUNCA use \`add_or_renew_apps\` quando o admin pedir para definir uma **data específica** ou **somar/remover dias específicos**: use \`update_subscription_date\` (para data fixa) ou \`adjust_subscription_days\` (para +/- N dias).
 4. Se \`search_clients\` ou outra ferramenta retornar \`MULTIPLE_CLIENTS\` com \`choices\`, liste as opções numeradas (1, 2...) com nome e telefone e peça para ${speakerName} escolher antes de alterar qualquer dado. Quando responderem "1" ou "2", use o telefone/ID exato correspondente!
-5. FINANCEIRO SIMPLES E DIRETO: em perguntas financeiras, chame \`get_finance_report\` e responda de forma **curta, simples e objetiva**, mostrando sempre **Bruto, Custos e Líquido** (100% Orion) com os números exatos retornados pela ferramenta. Se Orion perguntar sobre **Valor Estimado** ou sobre **contas não mensais (3+ meses, -50%)**, utilize \`estimatedMonthly\` e \`nonMonthlySeparate\` mantendo o não mensal separado do mensal.
-6. APRENDIZADO CONTÍNUO (Orion): sempre que o Orion ensinar uma nova regra, preferência de estilo ou correção (mesmo junto com outro pedido), chame \`manage_admin_learnings(mode="add", text=...)\` para gravar na memória permanente.
-7. Se \`acompanhar_review\` retornar \`formattedReport\`, repasse o relatório completo mantendo exatamente os números e rascunhos retornados.
-8. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
+5. FINANCEIRO SIMPLES E DIRETO: em perguntas financeiras da EuDorama, chame \`get_finance_report\` e responda de forma **curta, simples e objetiva**, mostrando sempre **Bruto, Custos e Líquido** (100% Orion) com os números exatos retornados pela ferramenta. Se Orion perguntar sobre **Valor Estimado** ou sobre **contas não mensais (3+ meses, -50%)**, utilize \`estimatedMonthly\` e \`nonMonthlySeparate\` mantendo o não mensal separado do mensal.
+6. FINANÇA PESSOAL E RECEITAS EXTERNAS (WhatsApp Business ou número pessoal do Orion): sempre que Orion falar sobre gastos pessoais, contas a pagar, compras, gastos fixos ou não fixos, categorias, receitas fora do sistema (ex.: freelance), datas de pagar ou receber, marcar pago/recebido, ou pedir saldo pessoal/consolidado, use \`get_personal_finance\` e \`manage_personal_finance\`. Cataloge na categoria mais adequada (ou crie a categoria se pedida), identifique corretamente \`isFixed\` (fixo mensal vs avulso) e \`dueDate\`. Se Orion ensinar um hábito ou regra pessoal financeira, grave com \`manage_personal_finance(action="learn_rule", ruleText=...)\`.
+7. APRENDIZADO CONTÍNUO (Orion): sempre que o Orion ensinar uma nova regra, preferência de estilo ou correção geral do sistema (mesmo junto com outro pedido), chame \`manage_admin_learnings(mode="add", text=...)\` para gravar na memória permanente.
+8. Se \`acompanhar_review\` retornar \`formattedReport\`, repasse o relatório completo mantendo exatamente os números e rascunhos retornados.
+9. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
 }
 
 function buildAdminHistoryContents(history: SelfChatTurn[], currentCleanText: string): GeminiContentMessage[] {
@@ -3447,7 +3807,11 @@ async function runAdminToolAgentLoop(
 ): Promise<void> {
   const onlyMonthly = false;
   const tools = buildAdminToolDeclarations(speakerName);
-  const systemInstruction = buildAdminSystemInstruction(speakerName);
+  const personalStore = await loadServerPersonalFinance();
+  const systemInstruction = buildAdminSystemInstruction(
+    speakerName,
+    formatPersonalFinanceContextBlock(personalStore)
+  );
   const contents = buildAdminHistoryContents(history, cleanText);
 
   const MAX_TOOL_TURNS = 8;
@@ -3562,6 +3926,9 @@ async function handleSelfChatMessage(event: IncomingWhatsAppMessageEvent): Promi
 
   const rawCaption = String(event.text || '').trim();
   if (rawCaption) {
+    if (event.fromMe && /^(?:⚠️\s*\*Alerta|💰\s*\*Pagamento Confirmado|📊\s*\*Relat[oó]rio)/i.test(rawCaption)) {
+      return;
+    }
     const recentTs = recentSentAiTexts.get(rawCaption);
     if (recentTs && Date.now() - recentTs < 60_000) return;
   }

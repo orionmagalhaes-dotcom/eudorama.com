@@ -1,6 +1,12 @@
 
 import { createClient } from '@supabase/supabase-js';
 import { User, ClientDBRow, Dorama, AdminUserDBRow, SubscriptionDetail, HistoryLog, HistorySettings } from '../types';
+import {
+  PERSONAL_FINANCE_SETTING_KEY,
+  createEmptyPersonalFinanceStore,
+  normalizePersonalFinanceStore,
+  type PersonalFinanceStoreV1
+} from './personalFinanceConfig';
 
 // --- CONFIGURAÇÃO DO SUPABASE ---
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || 'https://mhiormzpctfoyjbrmxfz.supabase.co';
@@ -1817,6 +1823,46 @@ export const updateHistorySetting = async (key: string, value: string): Promise<
     const { error } = await supabase.from('history_settings').upsert({ key, value });
     return !error;
   } catch (e) { return false; }
+};
+
+export const loadPersonalFinanceStore = async (): Promise<PersonalFinanceStoreV1> => {
+  try {
+    const { data, error } = await supabase
+      .from('history_settings')
+      .select('value')
+      .eq('key', PERSONAL_FINANCE_SETTING_KEY)
+      .maybeSingle();
+
+    if (!error && data?.value) {
+      const store = normalizePersonalFinanceStore(data.value);
+      try {
+        localStorage.setItem(PERSONAL_FINANCE_SETTING_KEY, JSON.stringify(store));
+      } catch { }
+      return store;
+    }
+  } catch { }
+
+  try {
+    const cached = localStorage.getItem(PERSONAL_FINANCE_SETTING_KEY);
+    if (cached) return normalizePersonalFinanceStore(cached);
+  } catch { }
+
+  return createEmptyPersonalFinanceStore();
+};
+
+export const savePersonalFinanceStore = async (store: PersonalFinanceStoreV1): Promise<boolean> => {
+  const serialized = JSON.stringify(store);
+  try {
+    localStorage.setItem(PERSONAL_FINANCE_SETTING_KEY, serialized);
+  } catch { }
+  try {
+    const { error } = await supabase
+      .from('history_settings')
+      .upsert({ key: PERSONAL_FINANCE_SETTING_KEY, value: serialized }, { onConflict: 'key' });
+    return !error;
+  } catch {
+    return false;
+  }
 };
 
 export const enforceHistoryRetention = async (): Promise<void> => {

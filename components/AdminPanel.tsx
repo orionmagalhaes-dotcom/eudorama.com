@@ -171,6 +171,7 @@ import {
     computeNonMonthlyFinanceStats
 } from '../services/financeConfig';
 import { ChargeWhatsappAutomationPanel } from './ChargeWhatsappAutomationPanel';
+import { PersonalFinancePanel } from './PersonalFinancePanel';
 
 const toLocalInput = (isoString: string) => {
     if (!isoString) return '';
@@ -613,6 +614,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         console.log("DIAGNOSTICO: PAINEL ADMIN CARREGADO EM " + new Date().toISOString());
     }, []);
     const [activeTab, setActiveTab] = useState<'clients' | 'credentials' | 'buscar_login' | 'danger' | 'finances' | 'trash' | 'history' | 'charge_whatsapp'>('clients');
+    const [financeSubTab, setFinanceSubTab] = useState<'system' | 'personal'>('system');
     const [clientFilterStatus, setClientFilterStatus] = useState<'all' | 'expiring' | 'debtor' | 'tolerance'>('all');
     const [clientSortByExpiry, setClientSortByExpiry] = useState(false);
     const [darkMode, setDarkMode] = useState(false);
@@ -3260,6 +3262,38 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
 
                 {activeTab === 'finances' && (
                     <div className="space-y-8 animate-fade-in pb-32">
+                        <div className="bg-white dark:bg-slate-900 p-2 rounded-[2rem] border border-gray-100 dark:border-slate-800 shadow-sm flex flex-wrap gap-2">
+                            <button
+                                type="button"
+                                onClick={() => setFinanceSubTab('system')}
+                                className={`flex-1 min-w-[200px] py-3.5 px-5 rounded-2xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all ${
+                                    financeSubTab === 'system'
+                                        ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-200 dark:shadow-none'
+                                        : 'text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-slate-800'
+                                }`}
+                            >
+                                <BarChart3 size={16} /> Finanças EuDorama (Sistema)
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setFinanceSubTab('personal')}
+                                className={`flex-1 min-w-[200px] py-3.5 px-5 rounded-2xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 transition-all ${
+                                    financeSubTab === 'personal'
+                                        ? 'bg-gradient-to-r from-teal-600 to-emerald-600 text-white shadow-lg shadow-teal-200 dark:shadow-none'
+                                        : 'text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-slate-800'
+                                }`}
+                            >
+                                <Wallet size={16} /> Finança Pessoal (Gastos & Externas)
+                            </button>
+                        </div>
+
+                        {financeSubTab === 'personal' ? (
+                            <PersonalFinancePanel
+                                eudoramaMonthlyNet={financeStats.totalProfit}
+                                eudoramaEstimatedNet={financeStats.estimated.estimatedMonthlyNet}
+                            />
+                        ) : (
+                        <div className="space-y-8">
                         <div className="bg-white dark:bg-slate-900 p-8 rounded-[2.5rem] border-4 border-indigo-600/10 dark:border-indigo-500/10 shadow-sm space-y-6">
                             <div className="flex items-center gap-3 mb-2">
                                 <div className="p-3 bg-indigo-600 text-white rounded-2xl shadow-lg shadow-indigo-200"><Filter size={24} /></div>
@@ -4295,6 +4329,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                 </div>
                             </div>
                         </div>
+                        </div>
+                        )}
                     </div>
                 )}
 
