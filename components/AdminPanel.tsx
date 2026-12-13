@@ -166,7 +166,9 @@ import {
     getAccountExpiryDate,
     getAccountDaysRemaining,
     getAccountStatus,
-    computeRealAccountExpensesForPeriod
+    computeRealAccountExpensesForPeriod,
+    computeEstimatedFinanceMetrics,
+    computeNonMonthlyFinanceStats
 } from '../services/financeConfig';
 import { ChargeWhatsappAutomationPanel } from './ChargeWhatsappAutomationPanel';
 
@@ -658,6 +660,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
     }>({ accounts: 0, orionAccounts: 0, adSpend: 0, orionAdSpend: 0, days: 0 });
     const [totalPeriod, setTotalPeriod] = useState(0);
     const [orionPeriod, setOrionPeriod] = useState(0);
+    const [periodEstimated, setPeriodEstimated] = useState<{ gross: number; net: number; count: number }>({
+        gross: 0,
+        net: 0,
+        count: 0
+    });
     const [hasConsulted, setHasConsulted] = useState(false);
     const [showIndividualAccounts, setShowIndividualAccounts] = useState(false);
     const [showAdminPassModal, setShowAdminPassModal] = useState(false);
@@ -1058,11 +1065,27 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         const finalGrouped = Object.values(clientMap).sort((a, b) => a.name.localeCompare(b.name));
         expiringAccounts.sort((a, b) => a.expiryDate.getTime() - b.expiryDate.getTime());
 
+        const periodEstimatedMetrics = computeEstimatedFinanceMetrics({
+            clients: activeClients,
+            historyLogs,
+            totalMonthlyAccountCosts: 0,
+            monthlyAdSpend: 0,
+            periodStart: start,
+            periodEnd: end,
+            periodAccountCosts: totalAccCost,
+            periodAdSpend
+        });
+
         setFlatVencimentos(allExpiringAccounts);
         setGroupedVencimentos(finalGrouped);
         setPeriodAccounts(expiringAccounts);
         setTotalPeriod(globalSum);
         setOrionPeriod(orionPeriodRevenue);
+        setPeriodEstimated({
+            gross: periodEstimatedMetrics.estimatedPeriodGross,
+            net: periodEstimatedMetrics.estimatedPeriodNet,
+            count: periodEstimatedMetrics.estimatedPeriodCount
+        });
         setPeriodCosts({
             accounts: totalAccCost,
             orionAccounts: orionAccCost,
@@ -1113,7 +1136,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         if (clients.length > 0 && dateStart && dateEnd) {
             handleConsultVencimentos(dateStart, dateEnd);
         }
-    }, [clients.length, credentials.length, adSpendPerDay, adSpendEnabled]);
+    }, [clients.length, credentials.length, historyLogs.length, adSpendPerDay, adSpendEnabled]);
 
     const filteredFlatVencimentos = useMemo(() => {
         return (flatVencimentos || []).filter(item => {
@@ -1590,6 +1613,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
         const avgTicket = totalSubscriptionsCounted > 0 ? grossRevenue / totalSubscriptionsCounted : 0;
         const projection = grossRevenue + (newSubscriptionsSinceReset * avgTicket * projectionMonths);
 
+        const estimated = computeEstimatedFinanceMetrics({
+            clients: activeClients,
+            historyLogs,
+            totalMonthlyAccountCosts: totalAccountCosts,
+            monthlyAdSpend
+        });
+
+        const nonMonthly = computeNonMonthlyFinanceStats(activeClients, credentials, SERVICES);
+
         return {
             grossRevenue,
             pendingRevenue,
@@ -1605,6 +1637,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
             totalAccountCosts,
             monthlyAdSpend,
             totalProfit,
+            estimated,
+            nonMonthly,
             orion: {
                 revenue: orionRevenue,
                 costs: orionCosts,
@@ -3323,27 +3357,36 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                 <div className="mt-8 space-y-8 animate-slide-up">
                                     {/* CARD PRINCIPAL DO PERÍODO */}
                                     <div className="bg-indigo-600 p-6 rounded-[2rem] text-white shadow-xl space-y-4">
-                                        <div className="grid grid-cols-2 md:grid-cols-4 gap-4 pb-4 border-b border-indigo-500">
+                                        <div className="grid grid-cols-2 md:grid-cols-5 gap-4 pb-4 border-b border-indigo-500">
                                             <div>
-                                                <p className="text-[10px] font-black uppercase text-indigo-200">Receitas Clientes</p>
-                                                <h4 className="text-3xl font-black">R$ {formatCurrency(totalPeriod)}</h4>
+                                                <p className="text-[10px] font-black uppercase text-indigo-200">Receitas Clientes (Bruto)</p>
+                                                <h4 className="text-2xl lg:text-3xl font-black">R$ {formatCurrency(totalPeriod)}</h4>
                                                 <p className="text-[10px] text-indigo-200">{flatVencimentos.length} contas ({groupedVencimentos.length} clientes)</p>
                                             </div>
                                             <div>
                                                 <p className="text-[10px] font-black uppercase text-indigo-200">Custos Contas Apps</p>
-                                                <h4 className="text-3xl font-black text-red-200">- R$ {formatCurrency(periodCosts.accounts)}</h4>
+                                                <h4 className="text-2xl lg:text-3xl font-black text-red-200">- R$ {formatCurrency(periodCosts.accounts)}</h4>
                                                 <p className="text-[10px] text-indigo-200">{periodAccounts.length} contas vencendo</p>
                                             </div>
                                             <div>
                                                 <p className="text-[10px] font-black uppercase text-indigo-200">Anúncios ({periodCosts.days}d)</p>
-                                                <h4 className="text-3xl font-black text-amber-200">- R$ {formatCurrency(periodCosts.adSpend)}</h4>
+                                                <h4 className="text-2xl lg:text-3xl font-black text-amber-200">- R$ {formatCurrency(periodCosts.adSpend)}</h4>
                                                 <p className="text-[10px] text-indigo-200">{adSpendEnabled ? 'Marketing ativo' : 'Desativado'}</p>
                                             </div>
                                             <div className="bg-white/15 p-3 rounded-2xl flex flex-col justify-center">
                                                 <p className="text-[10px] font-black uppercase text-emerald-200">Lucro Líquido</p>
-                                                <h4 className="text-3xl font-black text-emerald-300">
+                                                <h4 className="text-2xl lg:text-3xl font-black text-emerald-300">
                                                     R$ {formatCurrency(totalPeriod - periodCosts.accounts - periodCosts.adSpend)}
                                                 </h4>
+                                            </div>
+                                            <div className="col-span-2 md:col-span-1 bg-cyan-400/20 border border-cyan-300/30 p-3 rounded-2xl flex flex-col justify-center">
+                                                <p className="text-[10px] font-black uppercase text-cyan-100">Valor Estimado</p>
+                                                <h4 className="text-xl lg:text-2xl font-black text-white">
+                                                    R$ {formatCurrency(periodEstimated.gross)}
+                                                </h4>
+                                                <p className="text-[10px] font-bold text-cyan-200">
+                                                    Líq. Est.: R$ {formatCurrency(periodEstimated.net)} · {periodEstimated.count} contas
+                                                </p>
                                             </div>
                                         </div>
 
@@ -3357,9 +3400,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                     </div>
                                                     <span className="text-[9px] font-bold uppercase text-indigo-200">100% das receitas e 100% dos gastos</span>
                                                 </div>
-                                                <div className="grid grid-cols-3 gap-2 text-center">
+                                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
                                                     <div>
-                                                        <p className="text-[8px] font-bold text-indigo-200 uppercase">Receita</p>
+                                                        <p className="text-[8px] font-bold text-indigo-200 uppercase">Bruto</p>
                                                         <p className="font-bold text-sm">R$ {formatCurrency(orionPeriod)}</p>
                                                     </div>
                                                     <div>
@@ -3369,6 +3412,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                     <div className="bg-white/10 rounded-xl py-1">
                                                         <p className="text-[8px] font-bold text-emerald-200 uppercase">Líquido</p>
                                                         <p className="font-black text-sm text-emerald-300">R$ {formatCurrency(orionPeriod - periodCosts.orionAccounts - periodCosts.orionAdSpend)}</p>
+                                                    </div>
+                                                    <div className="bg-cyan-400/20 rounded-xl py-1">
+                                                        <p className="text-[8px] font-bold text-cyan-100 uppercase">Valor Estimado (Líq.)</p>
+                                                        <p className="font-black text-sm text-cyan-200">R$ {formatCurrency(periodEstimated.net)}</p>
                                                     </div>
                                                 </div>
                                             </div>
@@ -3811,22 +3858,45 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                         <div className="space-y-4">
                             <div className="flex flex-col gap-1 px-4">
                                 <h3 className="text-xl font-black text-gray-900 dark:text-white">Resumo Geral Mensal</h3>
-                                <p className="text-xs font-bold text-indigo-400 uppercase tracking-widest">Baseado em assinaturas recorrentes de 1 mês</p>
+                                <p className="text-xs font-bold text-indigo-400 uppercase tracking-widest">Baseado em assinaturas recorrentes de 1 mês (Bruto, Líquido e Valor Estimado)</p>
                             </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                <div className="bg-gradient-to-br from-indigo-600 to-purple-700 p-8 rounded-[2.5rem] shadow-xl relative overflow-hidden group">
-                                    <div className="absolute -right-4 -top-4 opacity-10 group-hover:rotate-12 transition-transform"><Banknote size={120} className="text-white" /></div>
-                                    <p className="text-[10px] font-black text-white/60 uppercase tracking-widest">Faturamento Mensal Recebido</p>
-                                    <h4 className="text-4xl font-black text-white mt-1">R$ {financeStats.grossRevenue.toFixed(2).replace('.', ',')}</h4>
+                            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+                                <div className="bg-gradient-to-br from-indigo-600 to-purple-700 p-7 rounded-[2.5rem] shadow-xl relative overflow-hidden group">
+                                    <div className="absolute -right-4 -top-4 opacity-10 group-hover:rotate-12 transition-transform"><Banknote size={110} className="text-white" /></div>
+                                    <p className="text-[10px] font-black text-white/60 uppercase tracking-widest">Faturamento Mensal (Bruto)</p>
+                                    <h4 className="text-3xl font-black text-white mt-1">R$ {formatCurrency(financeStats.grossRevenue)}</h4>
                                     <div className="mt-4 flex items-center gap-1.5 text-xs font-bold text-indigo-100">
-                                        <CheckCircle2 size={14} /> <span>Soma das assinaturas de 1 mês ativas</span>
+                                        <CheckCircle2 size={14} /> <span>{financeStats.totalClients} assinaturas de 1 mês ativas</span>
                                     </div>
                                 </div>
 
-                                <div className="bg-white dark:bg-slate-900 p-8 rounded-[2.5rem] border border-orange-100 dark:border-slate-800 shadow-sm relative overflow-hidden group">
-                                    <div className="absolute -right-4 -top-4 opacity-5 group-hover:rotate-12 transition-transform"><Clock size={120} className="text-orange-500" /></div>
+                                <div className={`p-7 rounded-[2.5rem] shadow-xl relative overflow-hidden group ${financeStats.totalProfit >= 0 ? 'bg-gradient-to-br from-emerald-600 to-teal-700' : 'bg-gradient-to-br from-red-600 to-rose-700'}`}>
+                                    <div className="absolute -right-4 -top-4 opacity-10 group-hover:rotate-12 transition-transform"><Wallet size={110} className="text-white" /></div>
+                                    <p className="text-[10px] font-black text-white/70 uppercase tracking-widest">Lucro Líquido Mensal</p>
+                                    <h4 className="text-3xl font-black text-white mt-1">R$ {formatCurrency(financeStats.totalProfit)}</h4>
+                                    <div className="mt-4 flex items-center gap-1.5 text-xs font-bold text-emerald-100">
+                                        <TrendingUp size={14} /> <span>Bruto - Contas - Anúncios</span>
+                                    </div>
+                                </div>
+
+                                <div className="bg-gradient-to-br from-cyan-600 to-sky-700 p-7 rounded-[2.5rem] shadow-xl relative overflow-hidden group">
+                                    <div className="absolute -right-4 -top-4 opacity-10 group-hover:rotate-12 transition-transform"><Sparkles size={110} className="text-white" /></div>
+                                    <p className="text-[10px] font-black text-cyan-100 uppercase tracking-widest">Valor Estimado Mensal</p>
+                                    <h4 className="text-3xl font-black text-white mt-1">R$ {formatCurrency(financeStats.estimated.estimatedMonthlyGross)}</h4>
+                                    <p className="text-xs font-black text-cyan-100 mt-1">
+                                        Líquido Estimado: R$ {formatCurrency(financeStats.estimated.estimatedMonthlyNet)}
+                                    </p>
+                                    <div className="mt-3 pt-3 border-t border-white/15 space-y-1 text-[10px] font-bold text-cyan-50">
+                                        <p>1. Renovações: {financeStats.estimated.factors.renewedSubsCount} já renovaram (média {financeStats.estimated.factors.avgRenewals.toFixed(1)}x)</p>
+                                        <p>2. Pós-venc.: {financeStats.estimated.factors.latePayersCount} atrasam (média {financeStats.estimated.factors.avgLateDays.toFixed(1)}d) · {financeStats.estimated.factors.recoverableOverdueCount} recuperáveis</p>
+                                        <p>3. Adiantados: {financeStats.estimated.factors.earlyPayersCount} pagam antes (média {financeStats.estimated.factors.avgEarlyDays.toFixed(1)}d)</p>
+                                    </div>
+                                </div>
+
+                                <div className="bg-white dark:bg-slate-900 p-7 rounded-[2.5rem] border border-orange-100 dark:border-slate-800 shadow-sm relative overflow-hidden group">
+                                    <div className="absolute -right-4 -top-4 opacity-5 group-hover:rotate-12 transition-transform"><Clock size={110} className="text-orange-500" /></div>
                                     <p className="text-[10px] font-black text-orange-400 uppercase tracking-widest">Saldo Mensal Pendente</p>
-                                    <h4 className="text-4xl font-black text-orange-600 mt-1">R$ {financeStats.pendingRevenue.toFixed(2).replace('.', ',')}</h4>
+                                    <h4 className="text-3xl font-black text-orange-600 mt-1">R$ {formatCurrency(financeStats.pendingRevenue)}</h4>
                                     <div className="mt-4 flex items-center gap-1.5 text-xs font-bold text-orange-400">
                                         <AlertTriangle size={14} /> <span>Assinaturas mensais vencidas</span>
                                     </div>
@@ -3856,6 +3926,97 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                                 <td className="px-4 py-4 bg-gray-50 dark:bg-slate-800/50"><span className="font-bold text-sm text-indigo-600">{data.monthlyCount}</span></td>
                                                 <td className="px-4 py-4 bg-gray-50 dark:bg-slate-800/50 text-right font-bold text-orange-400 italic text-xs">R$ {data.pending.toFixed(2).replace('.', ',')}</td>
                                                 <td className="px-4 py-4 rounded-r-2xl bg-gray-50 dark:bg-slate-800/50 text-right font-black text-indigo-600">R$ {data.revenue.toFixed(2).replace('.', ',')}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        {/* SEÇÃO SEPARADA: CONTAS NÃO MENSAIS (3+ MESES · 50% OFF) */}
+                        <div className="bg-white dark:bg-slate-900 p-8 rounded-[2.5rem] border-2 border-purple-200 dark:border-purple-900/40 shadow-sm space-y-6">
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                                <div className="flex flex-col gap-1">
+                                    <h3 className="text-xl font-black text-gray-900 dark:text-white flex items-center gap-2">
+                                        <Layers size={22} className="text-purple-600" />
+                                        Contas Não Mensais (Planos de 3+ Meses)
+                                    </h3>
+                                    <p className="text-xs font-bold text-purple-500 uppercase tracking-widest">
+                                        Cálculo separado das contas mensais · Valor = (Mensal × Meses) - 50% a partir de 3 meses
+                                    </p>
+                                </div>
+                                <span className="self-start sm:self-center px-3 py-1.5 rounded-xl bg-purple-50 dark:bg-purple-900/30 text-purple-700 dark:text-purple-300 text-[10px] font-black uppercase">
+                                    {financeStats.nonMonthly.activeCount} ativos · {financeStats.nonMonthly.expiredCount} vencidos
+                                </span>
+                            </div>
+
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                <div className="bg-gradient-to-br from-purple-600 to-fuchsia-700 p-6 rounded-3xl text-white shadow-lg">
+                                    <p className="text-[10px] font-black uppercase text-purple-100 tracking-widest">Lucro Bruto (Não Mensais)</p>
+                                    <h4 className="text-3xl font-black mt-1">R$ {formatCurrency(financeStats.nonMonthly.grossTotal)}</h4>
+                                    <p className="text-xs font-bold text-purple-100 mt-2">
+                                        Equiv. mensal: R$ {formatCurrency(financeStats.nonMonthly.monthlyEquivalentGross)}/mês
+                                    </p>
+                                </div>
+
+                                <div className="bg-red-50 dark:bg-red-900/20 p-6 rounded-3xl border border-red-100 dark:border-red-900/30">
+                                    <p className="text-[10px] font-black uppercase text-red-500 tracking-widest">Custos Proporcionais (Não Mensais)</p>
+                                    <h4 className="text-3xl font-black text-red-600 mt-1">- R$ {formatCurrency(financeStats.nonMonthly.costTotal)}</h4>
+                                    <p className="text-xs font-bold text-red-400 mt-2">
+                                        Equiv. mensal: - R$ {formatCurrency(financeStats.nonMonthly.monthlyEquivalentCost)}/mês
+                                    </p>
+                                </div>
+
+                                <div className={`p-6 rounded-3xl border ${financeStats.nonMonthly.netTotal >= 0 ? 'bg-emerald-50 dark:bg-emerald-900/20 border-emerald-200 dark:border-emerald-900/30' : 'bg-red-50 dark:bg-red-900/20 border-red-200'}`}>
+                                    <p className="text-[10px] font-black uppercase text-emerald-600 dark:text-emerald-300 tracking-widest">Lucro Líquido (Não Mensais)</p>
+                                    <h4 className={`text-3xl font-black mt-1 ${financeStats.nonMonthly.netTotal >= 0 ? 'text-emerald-700 dark:text-emerald-300' : 'text-red-700'}`}>
+                                        R$ {formatCurrency(financeStats.nonMonthly.netTotal)}
+                                    </h4>
+                                    <p className="text-xs font-bold text-emerald-600 dark:text-emerald-400 mt-2">
+                                        Equiv. mensal: R$ {formatCurrency(financeStats.nonMonthly.monthlyEquivalentNet)}/mês (Orion 100%)
+                                    </p>
+                                </div>
+                            </div>
+
+                            <div className="overflow-x-auto">
+                                <table className="w-full text-left border-separate border-spacing-y-2">
+                                    <thead>
+                                        <tr className="text-[10px] font-black uppercase text-purple-400 tracking-widest">
+                                            <th className="px-4 py-2">App</th>
+                                            <th className="px-4 py-2">Tabela -50% (3M / 6M / 12M)</th>
+                                            <th className="px-4 py-2">Ativos (3M / 6M / 12M+)</th>
+                                            <th className="px-4 py-2 text-right">Bruto Não Mensal</th>
+                                            <th className="px-4 py-2 text-right">Custo Proporcional</th>
+                                            <th className="px-4 py-2 text-right">Líquido Não Mensal</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {financeStats.nonMonthly.byService.map((row) => (
+                                            <tr key={row.service} className="group hover:bg-purple-50/40 dark:hover:bg-slate-800 transition-colors">
+                                                <td className="px-4 py-4 rounded-l-2xl bg-purple-50/50 dark:bg-slate-800/50">
+                                                    <span className="font-black text-sm text-gray-800 dark:text-gray-200">{row.service}</span>
+                                                    <span className="block text-[10px] font-bold text-gray-400">
+                                                        Base mensal: R$ {formatCurrency(row.monthlyUnitPrice)}
+                                                    </span>
+                                                </td>
+                                                <td className="px-4 py-4 bg-purple-50/50 dark:bg-slate-800/50 text-xs font-bold text-purple-700 dark:text-purple-300">
+                                                    R$ {formatCurrency(row.unit3m)} / R$ {formatCurrency(row.unit6m)} / R$ {formatCurrency(row.unit12m)}
+                                                </td>
+                                                <td className="px-4 py-4 bg-purple-50/50 dark:bg-slate-800/50 text-xs font-bold text-gray-700 dark:text-gray-300">
+                                                    <span className="font-black text-purple-700 dark:text-purple-300">{row.activeCount}</span>
+                                                    <span className="text-[10px] text-gray-400 ml-1.5">
+                                                        ({row.tier3Count} / {row.tier6Count} / {row.tier12PlusCount})
+                                                    </span>
+                                                </td>
+                                                <td className="px-4 py-4 bg-purple-50/50 dark:bg-slate-800/50 text-right font-black text-purple-700 dark:text-purple-300">
+                                                    R$ {formatCurrency(row.grossTotal)}
+                                                </td>
+                                                <td className="px-4 py-4 bg-purple-50/50 dark:bg-slate-800/50 text-right font-bold text-red-500 text-xs">
+                                                    - R$ {formatCurrency(row.costTotal)}
+                                                </td>
+                                                <td className={`px-4 py-4 rounded-r-2xl bg-purple-50/50 dark:bg-slate-800/50 text-right font-black ${row.netTotal >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600'}`}>
+                                                    R$ {formatCurrency(row.netTotal)}
+                                                </td>
                                             </tr>
                                         ))}
                                     </tbody>
@@ -4109,9 +4270,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
 
                             {/* RESUMO GERAL */}
                             <div className="bg-gradient-to-r from-emerald-500 to-teal-600 p-6 rounded-3xl text-white shadow-xl">
-                                <div className="grid grid-cols-1 md:grid-cols-4 gap-4 text-center">
+                                <div className="grid grid-cols-1 md:grid-cols-5 gap-4 text-center items-center">
                                     <div>
-                                        <p className="text-[10px] font-black uppercase text-emerald-100">Receita Total</p>
+                                        <p className="text-[10px] font-black uppercase text-emerald-100">Receita Total (Bruto)</p>
                                         <p className="text-2xl font-black">R$ {formatCurrency(financeStats.grossRevenue)}</p>
                                     </div>
                                     <div>
@@ -4124,7 +4285,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                                     </div>
                                     <div className="bg-white/20 rounded-2xl p-3">
                                         <p className="text-[10px] font-black uppercase text-white">Lucro Líquido Total</p>
-                                        <p className="text-3xl font-black">R$ {formatCurrency(financeStats.totalProfit)}</p>
+                                        <p className="text-2xl lg:text-3xl font-black">R$ {formatCurrency(financeStats.totalProfit)}</p>
+                                    </div>
+                                    <div className="bg-cyan-900/30 border border-cyan-200/30 rounded-2xl p-3">
+                                        <p className="text-[10px] font-black uppercase text-cyan-100">Valor Estimado (Mensal)</p>
+                                        <p className="text-xl font-black text-white">R$ {formatCurrency(financeStats.estimated.estimatedMonthlyGross)}</p>
+                                        <p className="text-[10px] font-bold text-cyan-100">Líq. Est.: R$ {formatCurrency(financeStats.estimated.estimatedMonthlyNet)}</p>
                                     </div>
                                 </div>
                             </div>

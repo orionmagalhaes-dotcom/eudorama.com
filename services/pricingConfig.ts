@@ -53,6 +53,18 @@ export const getServicePrice = (serviceName: string, duration: number): number =
 };
 
 /**
+ * Retorna o preço total de planos não mensais (a partir de 3 meses):
+ * multiplica o valor mensal da assinatura pela quantidade de meses e reduz 50%.
+ * Mantido separado de getServicePrice para não alterar o cálculo das contas mensais.
+ */
+export const getNonMonthlyServicePrice = (serviceName: string, duration: number): number => {
+  const months = Number(duration);
+  if (!Number.isFinite(months) || months < 3) return 0.00;
+  const monthlyUnit = getServicePrice(serviceName, 1);
+  return Number((monthlyUnit * months * 0.5).toFixed(2));
+};
+
+/**
  * Retorna todos os preços atuais para exibição.
  */
 export const getCurrentPrices = () => {

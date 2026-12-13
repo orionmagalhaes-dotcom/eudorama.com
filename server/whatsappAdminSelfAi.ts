@@ -26,7 +26,9 @@ import {
   getCapacityLimit,
   getCostSplit,
   getRevenueSplit,
-  computeRealAccountExpensesForPeriod
+  computeRealAccountExpensesForPeriod,
+  computeEstimatedFinanceMetrics,
+  computeNonMonthlyFinanceStats
 } from '../services/financeConfig.ts';
 import { rebalanceOverloadedCredentialsWithClient } from '../services/credentialRebalance.ts';
 import { notifyClientsOfCredentialChange } from './whatsappCredentialNotify.ts';
@@ -3009,6 +3011,14 @@ async function executeAdminToolCall(
         };
       }
 
+      const estimatedMetrics = computeEstimatedFinanceMetrics({
+        clients: s.allClients,
+        historyLogs: s.logs,
+        totalMonthlyAccountCosts: s.totalAccountCosts,
+        monthlyAdSpend: 0
+      });
+      const nonMonthlyStats = computeNonMonthlyFinanceStats(s.allClients, s.allCreds);
+
       return {
         ok: true,
         mode: 'monthly',
@@ -3022,6 +3032,22 @@ async function executeAdminToolCall(
         orionGross: s.grossRevenue,
         orionCosts: s.totalAccountCosts,
         orionNet: s.netProfitNoAds,
+        estimatedMonthly: {
+          estimatedGross: estimatedMetrics.estimatedMonthlyGross,
+          estimatedNetNoAds: estimatedMetrics.estimatedMonthlyNet,
+          factors: estimatedMetrics.factors
+        },
+        nonMonthlySeparate: {
+          formula: '(preco_mensal * meses) - 50% (a partir de 3 meses, separado do mensal)',
+          activeCount: nonMonthlyStats.activeCount,
+          expiredCount: nonMonthlyStats.expiredCount,
+          grossTotal: nonMonthlyStats.grossTotal,
+          proportionalCostTotal: nonMonthlyStats.costTotal,
+          netTotal: nonMonthlyStats.netTotal,
+          monthlyEquivalentGross: nonMonthlyStats.monthlyEquivalentGross,
+          monthlyEquivalentNet: nonMonthlyStats.monthlyEquivalentNet,
+          byService: nonMonthlyStats.byService
+        },
         byApp: s.byApp,
         autoTrashed30dCount: s.autoTrashed30dCount,
         newClients30d: s.newClients30d,
@@ -3378,7 +3404,7 @@ ${pendingAcompTxt}
 2. ENCADEIE ferramentas naturalmente quando a tarefa exigir múltiplos passos (ex.: "veja quem vence hoje e adicione 3 dias" → chame \`search_clients\` e depois \`adjust_subscription_days\` para cada cliente; "mude o vencimento e mande no WhatsApp dela" → \`update_subscription_date\` e depois \`send_to_client\`).
 3. NUNCA use \`add_or_renew_apps\` quando o admin pedir para definir uma **data específica** ou **somar/remover dias específicos**: use \`update_subscription_date\` (para data fixa) ou \`adjust_subscription_days\` (para +/- N dias).
 4. Se \`search_clients\` ou outra ferramenta retornar \`MULTIPLE_CLIENTS\` com \`choices\`, liste as opções numeradas (1, 2...) com nome e telefone e peça para ${speakerName} escolher antes de alterar qualquer dado. Quando responderem "1" ou "2", use o telefone/ID exato correspondente!
-5. FINANCEIRO SIMPLES E DIRETO: em perguntas financeiras, chame \`get_finance_report\` e responda de forma **curta, simples e objetiva**, mostrando sempre **Bruto, Custos e Líquido** (100% Orion) com os números exatos retornados pela ferramenta.
+5. FINANCEIRO SIMPLES E DIRETO: em perguntas financeiras, chame \`get_finance_report\` e responda de forma **curta, simples e objetiva**, mostrando sempre **Bruto, Custos e Líquido** (100% Orion) com os números exatos retornados pela ferramenta. Se Orion perguntar sobre **Valor Estimado** ou sobre **contas não mensais (3+ meses, -50%)**, utilize \`estimatedMonthly\` e \`nonMonthlySeparate\` mantendo o não mensal separado do mensal.
 6. APRENDIZADO CONTÍNUO (Orion): sempre que o Orion ensinar uma nova regra, preferência de estilo ou correção (mesmo junto com outro pedido), chame \`manage_admin_learnings(mode="add", text=...)\` para gravar na memória permanente.
 7. Se \`acompanhar_review\` retornar \`formattedReport\`, repasse o relatório completo mantendo exatamente os números e rascunhos retornados.
 8. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
