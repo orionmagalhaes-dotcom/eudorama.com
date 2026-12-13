@@ -7,9 +7,13 @@
  * no painel admin React e no servidor WhatsApp/IA.
  */
 
+import { DAYS_IN_MONTH, getAccountCost, getAccountExpiryDate } from './financeConfig.ts';
+
 export const PERSONAL_FINANCE_SETTING_KEY = 'personal_finance_v1';
 
 export const DEFAULT_PERSONAL_CATEGORIES: string[] = [
+  'Contas EuDorama (Credenciais)',
+  'Anúncios & Marketing',
   'Moradia',
   'Alimentação',
   'Transporte',
@@ -28,6 +32,7 @@ export const DEFAULT_PERSONAL_CATEGORIES: string[] = [
 
 export type PersonalEntryType = 'expense' | 'income';
 export type PersonalEntryStatus = 'pending' | 'paid';
+export type PersonalAutoSource = 'credential' | 'ads';
 
 export interface PersonalFinanceEntry {
   id: string;
@@ -41,6 +46,8 @@ export interface PersonalFinanceEntry {
   status: PersonalEntryStatus;
   paidMonths: string[]; // ['YYYY-MM'] para lançamentos fixos
   notes: string;
+  autoSource?: PersonalAutoSource;
+  autoSourceRef?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -94,6 +101,7 @@ export interface ResolvedPersonalEntry {
   isUpcoming7d: boolean;
   notes: string;
   paidMonths: string[];
+  autoSource?: PersonalAutoSource;
 }
 
 export interface CategoryBreakdownItem {
@@ -132,6 +140,7 @@ export interface PersonalFinanceSummary {
   incomeCategories: CategoryBreakdownItem[];
   personalNetBalance: number;
   eudoramaMonthlyNet: number;
+  autoSystemExpensesTotal: number;
   consolidatedNetBalance: number;
 }
 
@@ -332,6 +341,10 @@ export const normalizePersonalFinanceStore = (raw: unknown): PersonalFinanceStor
         status,
         paidMonths,
         notes: String(item.notes || '').trim(),
+        ...(item.autoSource === 'credential' || item.autoSource === 'ads'
+          ? { autoSource: item.autoSource as PersonalAutoSource }
+          : {}),
+        ...(item.autoSourceRef ? { autoSourceRef: String(item.autoSourceRef) } : {}),
         createdAt: String(item.createdAt || new Date().toISOString()),
         updatedAt: String(item.updatedAt || new Date().toISOString()),
       });
@@ -667,6 +680,7 @@ export const computePersonalFinanceSummary = (
       isUpcoming7d: isPending && daysUntilDue >= 0 && daysUntilDue <= 7,
       notes: entry.notes,
       paidMonths: entry.paidMonths,
+      ...(entry.autoSource ? { autoSource: entry.autoSource } : {}),
     });
   }
 
@@ -682,6 +696,7 @@ export const computePersonalFinanceSummary = (
   let expUp7 = 0;
   let expUp7Count = 0;
   let expCount = 0;
+  let autoSystemExpensesTotal = 0;
 
   let incTotal = 0;
   let incFixed = 0;
@@ -698,6 +713,9 @@ export const computePersonalFinanceSummary = (
     if (item.type === 'expense') {
       expCount++;
       expTotal += item.amount;
+      if (item.autoSource === 'credential' || item.autoSource === 'ads') {
+        autoSystemExpensesTotal += item.amount;
+      }
       if (item.isFixed) expFixed += item.amount;
       else expVariable += item.amount;
 
@@ -752,9 +770,11 @@ export const computePersonalFinanceSummary = (
 
   const roundedExpTotal = Number(expTotal.toFixed(2));
   const roundedIncTotal = Number(incTotal.toFixed(2));
+  const roundedAutoSys = Number(autoSystemExpensesTotal.toFixed(2));
   const roundedEudoramaNet = Number((Number(eudoramaMonthlyNet) || 0).toFixed(2));
   const personalNetBalance = Number((roundedIncTotal - roundedExpTotal).toFixed(2));
-  const consolidatedNetBalance = Number((roundedEudoramaNet + roundedIncTotal - roundedExpTotal).toFixed(2));
+  // Evita abater duas vezes credenciais e anúncios que já foram descontados de eudoramaMonthlyNet
+  const consolidatedNetBalance = Number((roundedEudoramaNet + roundedAutoSys + roundedIncTotal - roundedExpTotal).toFixed(2));
 
   return {
     monthKey,
@@ -785,6 +805,159 @@ export const computePersonalFinanceSummary = (
     incomeCategories: toCatBreakdown(incCatMap, roundedIncTotal),
     personalNetBalance,
     eudoramaMonthlyNet: roundedEudoramaNet,
+    autoSystemExpensesTotal: roundedAutoSys,
     consolidatedNetBalance,
+  };
+};
+
+export interface SystemCredentialExpenseInput {
+  id: string;
+  service: string;
+  email?: string;
+  publishedAt?: string;
+  published_at?: string;
+  isVisible?: boolean;
+  is_visible?: boolean;
+}
+
+export interface SyncSystemExpensesParams {
+  credentials: SystemCredentialExpenseInput[];
+  adSpend?: {
+    enabled: boolean;
+    perDay: number;
+  };
+}
+
+/**
+ * Sincroniza automaticamente os gastos com credenciais (contas dos apps) e anúncios
+ * dentro da Finança Pessoal, adicionando novos, atualizando datas/valores quando mudam
+ * e removendo os que foram ocultados/excluídos/desativados.
+ */
+export const syncSystemExpensesIntoPersonalStore = (
+  store: PersonalFinanceStoreV1,
+  params: SyncSystemExpensesParams
+): { store: PersonalFinanceStoreV1; changed: boolean } => {
+  const nowIso = new Date().toISOString();
+  const existingById = new Map<string, PersonalFinanceEntry>();
+  for (const e of store.entries) {
+    existingById.set(e.id, e);
+  }
+
+  let nextCategories = [...store.categories];
+  const ensureCat = (label: string) => {
+    if (!nextCategories.some((c) => c.toLowerCase() === label.toLowerCase())) {
+      nextCategories.push(label);
+    }
+  };
+
+  // Mantém todos os lançamentos manuais intactos
+  const manualEntries = store.entries.filter(
+    (e) => e.autoSource !== 'credential' && e.autoSource !== 'ads' && !e.id.startsWith('auto_cred_') && e.id !== 'auto_ads_monthly'
+  );
+
+  const nextAutoCredEntries: PersonalFinanceEntry[] = [];
+  for (const cred of params.credentials || []) {
+    const visible = cred.isVisible !== undefined ? cred.isVisible : cred.is_visible;
+    if (!visible) continue;
+    const email = String(cred.email || '').trim();
+    if (!email || email.toLowerCase().includes('demo')) continue;
+    const cost = getAccountCost(cred.service);
+    if (cost <= 0) continue;
+
+    const pubRaw = cred.publishedAt || cred.published_at || '';
+    const expiry = getAccountExpiryDate(pubRaw, cred.service);
+    const dueDateIso = Number.isNaN(expiry.getTime())
+      ? getCurrentBrasiliaDateIso()
+      : `${expiry.getFullYear()}-${pad2(expiry.getMonth() + 1)}-${pad2(expiry.getDate())}`;
+    const dueDay = clampDay(parseInt(dueDateIso.slice(8, 10), 10));
+
+    const entryId = `auto_cred_${cred.id}`;
+    const prev = existingById.get(entryId);
+    const sameDueDate = prev && prev.dueDate === dueDateIso;
+
+    ensureCat('Contas EuDorama (Credenciais)');
+    nextAutoCredEntries.push({
+      id: entryId,
+      type: 'expense',
+      title: `Conta ${cred.service} (${email})`,
+      category: 'Contas EuDorama (Credenciais)',
+      amount: Number(cost.toFixed(2)),
+      isFixed: false,
+      dueDate: dueDateIso,
+      dueDay,
+      status: sameDueDate ? prev.status : 'pending',
+      paidMonths: [],
+      notes: 'Sincronizado automaticamente do sistema',
+      autoSource: 'credential',
+      autoSourceRef: String(cred.id),
+      createdAt: prev?.createdAt || nowIso,
+      updatedAt: prev && prev.title === `Conta ${cred.service} (${email})` && prev.amount === Number(cost.toFixed(2)) && sameDueDate
+        ? prev.updatedAt
+        : nowIso,
+    });
+  }
+
+  let nextAutoAdsEntry: PersonalFinanceEntry | null = null;
+  const prevAds = existingById.get('auto_ads_monthly') || null;
+  if (params.adSpend !== undefined) {
+    if (params.adSpend.enabled && Number(params.adSpend.perDay) > 0) {
+      const perDay = Number(params.adSpend.perDay);
+      const monthlyAmount = Number((perDay * DAYS_IN_MONTH).toFixed(2));
+      const dueDate = prevAds?.dueDate || `${getCurrentBrasiliaMonthKey()}-01`;
+      const dueDay = prevAds?.dueDay || 1;
+      const notes = `R$ ${perDay.toFixed(2).replace('.', ',')}/dia × ${DAYS_IN_MONTH} dias (automático)`;
+
+      ensureCat('Anúncios & Marketing');
+      nextAutoAdsEntry = {
+        id: 'auto_ads_monthly',
+        type: 'expense',
+        title: 'Anúncios EuDorama (Tráfego Pago)',
+        category: 'Anúncios & Marketing',
+        amount: monthlyAmount,
+        isFixed: true,
+        dueDate,
+        dueDay,
+        status: 'pending',
+        paidMonths: prevAds?.paidMonths || [],
+        notes,
+        autoSource: 'ads',
+        autoSourceRef: 'admin_ad_spend',
+        createdAt: prevAds?.createdAt || nowIso,
+        updatedAt: prevAds && prevAds.amount === monthlyAmount && prevAds.notes === notes ? prevAds.updatedAt : nowIso,
+      };
+    }
+  } else if (prevAds) {
+    nextAutoAdsEntry = prevAds;
+  }
+
+  const nextEntries = [
+    ...manualEntries,
+    ...nextAutoCredEntries,
+    ...(nextAutoAdsEntry ? [nextAutoAdsEntry] : []),
+  ];
+
+  // Detecta mudança real comparando campos relevantes
+  const sig = (list: PersonalFinanceEntry[]) =>
+    list
+      .map((e) => `${e.id}|${e.title}|${e.category}|${e.amount}|${e.isFixed}|${e.dueDate}|${e.status}|${e.paidMonths.join(',')}|${e.notes}|${e.autoSource || ''}`)
+      .sort()
+      .join(';;');
+
+  const changed =
+    sig(store.entries) !== sig(nextEntries) ||
+    nextCategories.length !== store.categories.length;
+
+  if (!changed) {
+    return { store, changed: false };
+  }
+
+  return {
+    store: {
+      ...store,
+      categories: nextCategories,
+      entries: nextEntries,
+      updatedAt: nowIso,
+    },
+    changed: true,
   };
 };

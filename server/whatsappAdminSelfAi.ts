@@ -60,6 +60,7 @@ import {
   removePersonalCategory,
   removePersonalLearnedRule,
   setPersonalFinanceEntryMonthStatus,
+  syncSystemExpensesIntoPersonalStore,
   updatePersonalFinanceEntry,
   type PersonalFinanceStoreV1
 } from '../services/personalFinanceConfig.ts';
@@ -427,24 +428,41 @@ function loadLocalPersonalFinanceFallback(): PersonalFinanceStoreV1 {
 }
 
 async function loadServerPersonalFinance(): Promise<PersonalFinanceStoreV1> {
+  let baseStore = loadLocalPersonalFinanceFallback();
   try {
-    const { data, error } = await supabase
-      .from('history_settings')
-      .select('value')
-      .eq('key', PERSONAL_FINANCE_SETTING_KEY)
-      .maybeSingle();
+    const [{ data, error }, { data: credsData }] = await Promise.all([
+      supabase
+        .from('history_settings')
+        .select('value')
+        .eq('key', PERSONAL_FINANCE_SETTING_KEY)
+        .maybeSingle(),
+      supabase
+        .from('credentials')
+        .select('id,service,email,published_at,is_visible')
+    ]);
 
     if (!error && data?.value) {
-      const store = normalizePersonalFinanceStore(data.value);
-      try {
-        const dir = path.dirname(PERSONAL_FINANCE_FILE);
-        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(PERSONAL_FINANCE_FILE, JSON.stringify(store, null, 2), 'utf-8');
-      } catch { }
-      return store;
+      baseStore = normalizePersonalFinanceStore(data.value);
+    }
+
+    if (Array.isArray(credsData)) {
+      const synced = syncSystemExpensesIntoPersonalStore(baseStore, {
+        credentials: credsData
+      });
+      if (synced.changed) {
+        baseStore = synced.store;
+        await saveServerPersonalFinance(baseStore);
+      } else {
+        try {
+          const dir = path.dirname(PERSONAL_FINANCE_FILE);
+          if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(PERSONAL_FINANCE_FILE, JSON.stringify(baseStore, null, 2), 'utf-8');
+        } catch { }
+      }
+      return baseStore;
     }
   } catch { }
-  return loadLocalPersonalFinanceFallback();
+  return baseStore;
 }
 
 async function saveServerPersonalFinance(store: PersonalFinanceStoreV1): Promise<boolean> {
@@ -3545,6 +3563,7 @@ async function executeAdminToolCall(
         incomes: summary.incomes,
         personalNetBalance: summary.personalNetBalance,
         eudoramaNetNoAds: summary.eudoramaMonthlyNet,
+        autoSystemExpensesTotal: summary.autoSystemExpensesTotal,
         consolidatedNetBalance: summary.consolidatedNetBalance,
         expenseCategories: summary.expenseCategories,
         incomeCategories: summary.incomeCategories,

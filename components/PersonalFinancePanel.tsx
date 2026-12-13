@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { formatCurrency } from '../services/financeConfig';
 import { loadPersonalFinanceStore, savePersonalFinanceStore } from '../services/clientService';
+import type { AppCredential } from '../types';
 import {
   DEFAULT_PERSONAL_CATEGORIES,
   addPersonalCategory,
@@ -37,6 +38,7 @@ import {
   removePersonalCategory,
   removePersonalLearnedRule,
   setPersonalFinanceEntryMonthStatus,
+  syncSystemExpensesIntoPersonalStore,
   updatePersonalFinanceEntry,
   type PersonalEntryStatus,
   type PersonalEntryType,
@@ -47,6 +49,9 @@ import {
 interface PersonalFinancePanelProps {
   eudoramaMonthlyNet: number;
   eudoramaEstimatedNet: number;
+  credentials: AppCredential[];
+  adSpendEnabled: boolean;
+  adSpendPerDay: number;
 }
 
 type EntryFilterMode = 'all' | 'expense' | 'income' | 'fixed' | 'variable' | 'pending' | 'paid';
@@ -78,6 +83,9 @@ const formatMonthLabelBr = (monthKey: string): string => {
 export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
   eudoramaMonthlyNet,
   eudoramaEstimatedNet,
+  credentials,
+  adSpendEnabled,
+  adSpendPerDay,
 }) => {
   const [store, setStore] = useState<PersonalFinanceStoreV1>(() => createEmptyPersonalFinanceStore());
   const [loading, setLoading] = useState(true);
@@ -114,7 +122,14 @@ export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
     if (!silent) setLoading(true);
     try {
       const loaded = await loadPersonalFinanceStore();
-      setStore(loaded);
+      const synced = syncSystemExpensesIntoPersonalStore(loaded, {
+        credentials,
+        adSpend: { enabled: adSpendEnabled, perDay: adSpendPerDay },
+      });
+      setStore(synced.store);
+      if (synced.changed) {
+        await savePersonalFinanceStore(synced.store);
+      }
       if (!silent) {
         setSyncMessage('Sincronizado com o Supabase e WhatsApp');
         setTimeout(() => setSyncMessage(null), 2500);
@@ -123,6 +138,16 @@ export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    setStore((prev) => {
+      const synced = syncSystemExpensesIntoPersonalStore(prev, {
+        credentials,
+        adSpend: { enabled: adSpendEnabled, perDay: adSpendPerDay },
+      });
+      return synced.changed ? synced.store : prev;
+    });
+  }, [credentials, adSpendEnabled, adSpendPerDay]);
 
   useEffect(() => {
     void refreshStore(false);
@@ -461,7 +486,12 @@ export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
             </h4>
             <div className="mt-3 pt-3 border-t border-white/15 text-[11px] font-bold text-indigo-100 space-y-0.5">
               <p>Líquido EuDorama: R$ {formatCurrency(eudoramaMonthlyNet)}</p>
-              <p>Com Líq. Estimado: R$ {formatCurrency(eudoramaEstimatedNet + summary.personalNetBalance)}</p>
+              <p>Com Líq. Estimado: R$ {formatCurrency(eudoramaEstimatedNet + summary.autoSystemExpensesTotal + summary.personalNetBalance)}</p>
+              {summary.autoSystemExpensesTotal > 0 && (
+                <p className="text-[10px] text-cyan-200">
+                  * Sem abater em dobro R$ {formatCurrency(summary.autoSystemExpensesTotal)} de credenciais/anúncios
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -984,7 +1014,14 @@ export const PersonalFinancePanel: React.FC<PersonalFinancePanelProps> = ({
                       </td>
 
                       <td className="px-3 py-3.5">
-                        <div className="font-black text-sm text-gray-900 dark:text-white">{item.title}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-black text-sm text-gray-900 dark:text-white">{item.title}</span>
+                          {item.autoSource && (
+                            <span className="px-2 py-0.5 rounded-md bg-cyan-100 dark:bg-cyan-900/40 text-cyan-800 dark:text-cyan-200 text-[9px] font-black uppercase">
+                              Automático
+                            </span>
+                          )}
+                        </div>
                         {item.notes && (
                           <div className="text-[11px] text-gray-500 dark:text-gray-400">{item.notes}</div>
                         )}

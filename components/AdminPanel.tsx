@@ -31,6 +31,8 @@ import {
     updateHistorySetting,
     getHistorySettings,
     enforceHistoryRetention,
+    loadPersonalFinanceStore,
+    savePersonalFinanceStore,
     submitVikiTvAutomationRequest,
     getVikiTvAutomationStatus,
     submitIqiyiTvAutomationRequest,
@@ -172,6 +174,7 @@ import {
 } from '../services/financeConfig';
 import { ChargeWhatsappAutomationPanel } from './ChargeWhatsappAutomationPanel';
 import { PersonalFinancePanel } from './PersonalFinancePanel';
+import { syncSystemExpensesIntoPersonalStore } from '../services/personalFinanceConfig';
 
 const toLocalInput = (isoString: string) => {
     if (!isoString) return '';
@@ -835,6 +838,28 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
     useEffect(() => {
         localStorage.setItem('admin_ad_spend_per_day', String(adSpendPerDay));
     }, [adSpendPerDay]);
+
+    // Mantém credenciais e gastos com anúncios sincronizados automaticamente na Finança Pessoal
+    useEffect(() => {
+        if (credentials.length === 0) return;
+        let cancelled = false;
+        const timer = setTimeout(async () => {
+            try {
+                const store = await loadPersonalFinanceStore();
+                const synced = syncSystemExpensesIntoPersonalStore(store, {
+                    credentials,
+                    adSpend: { enabled: adSpendEnabled, perDay: adSpendPerDay }
+                });
+                if (!cancelled && synced.changed) {
+                    await savePersonalFinanceStore(synced.store);
+                }
+            } catch { }
+        }, 400);
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
+    }, [credentials, adSpendEnabled, adSpendPerDay]);
     useEffect(() => {
         localStorage.setItem('admin_promo_message_template', promoMessageTemplate);
     }, [promoMessageTemplate]);
@@ -3291,6 +3316,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onLogout }) => {
                             <PersonalFinancePanel
                                 eudoramaMonthlyNet={financeStats.totalProfit}
                                 eudoramaEstimatedNet={financeStats.estimated.estimatedMonthlyNet}
+                                credentials={credentials}
+                                adSpendEnabled={adSpendEnabled}
+                                adSpendPerDay={adSpendPerDay}
                             />
                         ) : (
                         <div className="space-y-8">
