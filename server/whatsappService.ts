@@ -50,11 +50,69 @@ export type StoredChatMessage = {
 };
 
 const chatHistoryByKey = new Map<string, StoredChatMessage[]>();
+const contactNamesByKey = new Map<string, string>();
 const autoBackfilledChats = new Set<string>();
 const transcribedMediaMsgIds = new Set<string>();
 let mediaTranscribeChain: Promise<void> = Promise.resolve();
 const historySyncWaiters = new Set<() => void>();
 let chatHistorySupabaseSynced = false;
+
+function rememberContactInfo(contact: any) {
+  if (!contact || typeof contact !== 'object') return;
+  const rawName = String(contact.name || contact.notify || contact.verifiedName || '').trim();
+  if (!rawName || /^\+?\d[\d\s()-]*$/.test(rawName)) return;
+
+  const keys = new Set<string>();
+  const addId = (val?: string | null) => {
+    const s = String(val || '').trim();
+    if (!s) return;
+    keys.add(s);
+    const digits = s.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (digits.length >= 8) {
+      keys.add(digits);
+      if (!s.endsWith('@lid')) {
+        for (const v of getPhoneDigitsVariants(digits)) keys.add(v);
+      }
+    }
+  };
+
+  addId(contact.phoneNumber);
+  addId(contact.pn);
+  addId(contact.id);
+  addId(contact.lid);
+
+  for (const k of keys) {
+    // Prioriza nome salvo na agenda (contact.name) sobre notify
+    if (contact.name || !contactNamesByKey.has(k)) {
+      contactNamesByKey.set(k, rawName);
+    }
+  }
+}
+
+export function getKnownWhatsAppContactName(phoneOrJid: string): string | null {
+  const input = String(phoneOrJid || '').trim();
+  if (!input) return null;
+
+  if (contactNamesByKey.has(input)) {
+    return contactNamesByKey.get(input) || null;
+  }
+
+  const digits = input.split('@')[0].split(':')[0].replace(/\D/g, '');
+  if (digits) {
+    if (contactNamesByKey.has(digits)) return contactNamesByKey.get(digits) || null;
+    for (const v of getPhoneDigitsVariants(digits)) {
+      if (contactNamesByKey.has(v)) return contactNamesByKey.get(v) || null;
+    }
+  }
+
+  // Fallback para pushName salvo no histórico de conversas
+  const transcript = getChatTranscript(input);
+  for (let i = transcript.length - 1; i >= 0; i--) {
+    const p = String(transcript[i]?.pushName || '').trim();
+    if (p && !/^\+?\d[\d\s()-]*$/.test(p)) return p;
+  }
+  return null;
+}
 
 try {
   if (fs.existsSync(CHAT_HISTORY_FILE)) {
@@ -1068,18 +1126,39 @@ export function registerGroupMentionHandler(
   groupMentionHandler = handler;
 }
 
+export type GroupParticipantJoinEvent = {
+  groupJid: string;
+  participantJid: string;
+  lidJid?: string;
+  phoneDigits: string;
+  hintName?: string;
+};
+
+let groupParticipantJoinHandler: ((event: GroupParticipantJoinEvent) => void | Promise<void>) | null = null;
+
+export function registerGroupParticipantJoinHandler(
+  handler: (event: GroupParticipantJoinEvent) => void | Promise<void>
+) {
+  groupParticipantJoinHandler = handler;
+}
+
 export async function replyToGroupMessage(
   groupJid: string,
   text: string,
-  quotedMessage?: proto.IWebMessageInfo
+  quotedMessage?: proto.IWebMessageInfo,
+  mentions?: string[]
 ): Promise<{ success: boolean; error?: string; messageId?: string }> {
   if (!sock || currentStatus !== 'connected') {
     return { success: false, error: 'WhatsApp não conectado.' };
   }
   try {
+    const contentPayload: any = { text };
+    if (Array.isArray(mentions) && mentions.length > 0) {
+      contentPayload.mentions = mentions;
+    }
     const sent = await sock.sendMessage(
       groupJid,
-      { text },
+      contentPayload,
       quotedMessage ? { quoted: quotedMessage } : undefined
     );
       storeSentMessage(sent?.key?.id, sent?.message);
@@ -1315,7 +1394,106 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
         saveChatLabelsToFile();
       });
 
-      sock.ev.on('messaging-history.set', ({ messages }) => {
+      sock.ev.on('contacts.upsert', (contacts: any[]) => {
+        if (!Array.isArray(contacts)) return;
+        for (const c of contacts) rememberContactInfo(c);
+      });
+
+      sock.ev.on('contacts.update', (updates: any[]) => {
+        if (!Array.isArray(updates)) return;
+        for (const c of updates) rememberContactInfo(c);
+      });
+
+      sock.ev.on('group-participants.update', async (update: any) => {
+        try {
+          const groupJid = String(update?.id || '').trim();
+          if (!groupJid.endsWith('@g.us') || update?.action !== 'add' || !groupParticipantJoinHandler) {
+            return;
+          }
+
+          const rawParticipants: any[] = Array.isArray(update?.participants) ? update.participants : [];
+          if (rawParticipants.length === 0) return;
+
+          const groupMeta = await sock?.groupMetadata?.(groupJid).catch(() => null);
+          if (groupMeta?.isCommunityAnnounce) return;
+
+          const metaByKey = new Map<string, any>();
+          if (Array.isArray(groupMeta?.participants)) {
+            for (const gp of groupMeta.participants) {
+              rememberContactInfo(gp);
+              if (gp?.id) metaByKey.set(String(gp.id), gp);
+              if ((gp as any)?.lid) metaByKey.set(String((gp as any).lid), gp);
+              if ((gp as any)?.phoneNumber) metaByKey.set(String((gp as any).phoneNumber), gp);
+            }
+          }
+
+          const myPhoneDigits = String(connectedUserPhone || '').replace(/\D/g, '');
+          const myLidRaw = String((sock?.user as any)?.lid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+          const myIds = new Set<string>([
+            ...getPhoneDigitsVariants(myPhoneDigits),
+            ...(myLidRaw ? [myLidRaw] : [])
+          ].filter(Boolean));
+
+          for (const rawPart of rawParticipants) {
+            const pObj: any = typeof rawPart === 'string' ? { id: rawPart } : rawPart || {};
+            rememberContactInfo(pObj);
+
+            const idStr = String(pObj.id || pObj.jid || '').trim();
+            const meta = metaByKey.get(idStr) || (pObj.lid ? metaByKey.get(String(pObj.lid)) : undefined);
+            if (meta) rememberContactInfo(meta);
+
+            const lidJid =
+              String(pObj.lid || meta?.lid || (idStr.endsWith('@lid') ? idStr : '')).trim() || undefined;
+            const pnCandidate = String(
+              pObj.phoneNumber ||
+              pObj.pn ||
+              meta?.phoneNumber ||
+              (idStr.endsWith('@s.whatsapp.net') ? idStr : '')
+            ).trim();
+
+            let phoneDigits = pnCandidate ? pnCandidate.split('@')[0].split(':')[0].replace(/\D/g, '') : '';
+            if (!phoneDigits && lidJid) {
+              const lidDigits = lidJid.split('@')[0].split(':')[0].replace(/\D/g, '');
+              phoneDigits = resolveLidToPhoneDigits(lidDigits) || '';
+              if (!phoneDigits) {
+                try {
+                  const mappedPn = await (sock as any)?.signalRepository?.lidMapping?.getPNForLID?.(lidJid);
+                  if (mappedPn) {
+                    phoneDigits = String(mappedPn).split('@')[0].split(':')[0].replace(/\D/g, '');
+                  }
+                } catch { }
+              }
+            }
+
+            const participantDigits = idStr.split('@')[0].split(':')[0].replace(/\D/g, '');
+            if ((phoneDigits && myIds.has(phoneDigits)) || (participantDigits && myIds.has(participantDigits))) {
+              continue;
+            }
+
+            const participantJid = pnCandidate || idStr || lidJid || '';
+            if (!participantJid) continue;
+
+            const hintName = String(
+              pObj.name || pObj.notify || pObj.verifiedName || meta?.name || meta?.notify || ''
+            ).trim() || undefined;
+
+            await groupParticipantJoinHandler({
+              groupJid,
+              participantJid,
+              lidJid,
+              phoneDigits,
+              hintName
+            });
+          }
+        } catch (err: any) {
+          console.warn('[WhatsApp Server] Erro ao processar entrada no grupo:', err?.message || err);
+        }
+      });
+
+      sock.ev.on('messaging-history.set', ({ messages, contacts }: any) => {
+        if (Array.isArray(contacts)) {
+          for (const c of contacts) rememberContactInfo(c);
+        }
         if (!Array.isArray(messages) || messages.length === 0) return;
         let saved = 0;
         for (const msg of messages) {
@@ -1631,6 +1809,15 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
               documentFileName,
               rawMessage: msg
             };
+
+            if (!eventPayload.fromMe && eventPayload.pushName) {
+              rememberContactInfo({
+                id: eventPayload.jid,
+                phoneNumber: phoneDigits ? `${phoneDigits}@s.whatsapp.net` : undefined,
+                lid: remoteJid.endsWith('@lid') ? remoteJid : undefined,
+                notify: eventPayload.pushName
+              });
+            }
 
             try {
               const dbgLine = JSON.stringify({

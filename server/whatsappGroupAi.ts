@@ -1,10 +1,174 @@
 import {
+  getKnownWhatsAppContactName,
+  getPhoneDigitsVariants,
   registerGroupMentionHandler,
+  registerGroupParticipantJoinHandler,
   replyToGroupMessage,
+  type GroupParticipantJoinEvent,
   type IncomingGroupMentionEvent
 } from './whatsappService.ts';
+import { getServerSupabase } from './supabaseServer.ts';
+import { getLeadsNotPurchasedList } from './whatsappLeadManager.ts';
 import { callGeminiWithFallback, getGeminiApiKey } from './geminiClient.ts';
-import { isBlockedAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
+import { isAuthorizedAdminPhone, isBlockedAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
+
+export const GROUP_WELCOME_TEMPLATE = `Oi, {nome}! Seja muito bem-vinda à *Comunidade EuDorama*! 💖✨
+
+Este é o nosso cantinho especial com clientes e amigas dorameiras para conversar e trocar recomendações! 🍿💬
+
+Ainda não maratona com a gente? Confira nossos planos mensais (sem anúncios, legendados em português, no celular ou TV e com acesso garantido):
+
+🌸 *Viki:* R$ 24,90
+🌸 *iQIYI:* R$ 19,90
+🌸 *WeTV, Kocowa, DramaBox e Youku:* R$ 16,90 cada
+
+Há mais de 3 anos conectando você às suas histórias favoritas! Para ativar seu plano ou tirar dúvidas, chame um admin no privado. ❤️`;
+
+const supabase = getServerSupabase();
+const WELCOME_DEDUP_TTL_MS = 5 * 60 * 1000;
+const recentGroupWelcomes = new Map<string, number>();
+
+const INVALID_DISPLAY_NAMES = new Set([
+  'sem nome',
+  'null',
+  'undefined',
+  'cliente whatsapp',
+  'cliente',
+  'lead',
+  'dorameira',
+  'usuario',
+  'usuário',
+  'desconhecido',
+]);
+
+export function cleanPersonDisplayName(rawName?: string | null): string | null {
+  let clean = String(rawName || '')
+    .replace(/\([^)]*\)\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return null;
+  if (/^\+?\d[\d\s()-]*$/.test(clean)) return null;
+  if (INVALID_DISPLAY_NAMES.has(clean.toLowerCase())) return null;
+  const letterCount = (clean.match(/[A-Za-zÀ-ÖØ-öø-ÿ]/g) || []).length;
+  if (letterCount < 2) return null;
+
+  const isAllUpper = clean === clean.toUpperCase() && clean !== clean.toLowerCase();
+  const isAllLower = clean === clean.toLowerCase() && clean !== clean.toUpperCase();
+  if (isAllUpper || isAllLower) {
+    const keepLower = new Set(['da', 'de', 'do', 'das', 'dos', 'e']);
+    clean = clean
+      .split(' ')
+      .map((word, idx) => {
+        const lower = word.toLowerCase();
+        if (idx > 0 && keepLower.has(lower)) return lower;
+        return lower.charAt(0).toUpperCase() + lower.slice(1);
+      })
+      .join(' ');
+  }
+  return clean;
+}
+
+export function formatGroupWelcomeMessage(name?: string | null): string {
+  const cleanName = cleanPersonDisplayName(name) || 'Dorameira';
+  return GROUP_WELCOME_TEMPLATE.replace(/\{nome\}/gi, cleanName);
+}
+
+async function resolveJoiningMemberName(event: GroupParticipantJoinEvent): Promise<string> {
+  const phoneVariants = new Set<string>(
+    event.phoneDigits ? getPhoneDigitsVariants(event.phoneDigits) : []
+  );
+
+  // 1. Dados da cliente no Supabase (clientes ativas e ex-clientes)
+  if (phoneVariants.size > 0) {
+    try {
+      const { data, error } = await supabase
+        .from('clients')
+        .select('client_name, phone_number, deleted')
+        .order('deleted', { ascending: true });
+
+      if (!error && Array.isArray(data)) {
+        const matched = data.filter((row: any) => {
+          const digits = String(row?.phone_number || '').replace(/\D/g, '');
+          if (!digits) return false;
+          return getPhoneDigitsVariants(digits).some((v) => phoneVariants.has(v));
+        });
+        for (const row of matched) {
+          const candidate = cleanPersonDisplayName(row?.client_name);
+          if (candidate) return candidate;
+        }
+      }
+    } catch (err: any) {
+      console.warn('[Grupo IA] Falha ao consultar cliente no Supabase para boas-vindas:', err?.message || err);
+    }
+  }
+
+  // 2. Base de leads do WhatsApp
+  try {
+    const leads = await getLeadsNotPurchasedList();
+    if (Array.isArray(leads)) {
+      for (const lead of leads) {
+        const leadDigits = String(lead?.phoneNumber || '').replace(/\D/g, '');
+        const matchesPhone =
+          phoneVariants.size > 0 &&
+          leadDigits &&
+          getPhoneDigitsVariants(leadDigits).some((v) => phoneVariants.has(v));
+        const matchesJid =
+          (event.participantJid && lead?.jid === event.participantJid) ||
+          (event.lidJid && lead?.jid === event.lidJid);
+        if (matchesPhone || matchesJid) {
+          const candidate = cleanPersonDisplayName(lead?.name);
+          if (candidate) return candidate;
+        }
+      }
+    }
+  } catch { }
+
+  // 3. Contatos e histórico de conversas do WhatsApp (pushName / agenda)
+  const lookupKeys = [event.phoneDigits, event.participantJid, event.lidJid].filter(Boolean) as string[];
+  for (const key of lookupKeys) {
+    const cached = cleanPersonDisplayName(getKnownWhatsAppContactName(key));
+    if (cached) return cached;
+  }
+
+  const hintCandidate = cleanPersonDisplayName(event.hintName);
+  if (hintCandidate) return hintCandidate;
+
+  // 4. Fallback acolhedor
+  return 'Dorameira';
+}
+
+async function handleGroupParticipantJoin(event: GroupParticipantJoinEvent): Promise<void> {
+  const checkPhoneOrJid = event.phoneDigits || event.participantJid;
+  if (isBlockedAiPhone(checkPhoneOrJid) || (event.phoneDigits && isAuthorizedAdminPhone(event.phoneDigits))) {
+    return;
+  }
+
+  const memberKey = `${event.groupJid}::${event.phoneDigits || event.lidJid || event.participantJid}`;
+  const now = Date.now();
+  for (const [k, ts] of recentGroupWelcomes.entries()) {
+    if (now - ts > WELCOME_DEDUP_TTL_MS) recentGroupWelcomes.delete(k);
+  }
+  const prevTs = recentGroupWelcomes.get(memberKey);
+  if (prevTs && now - prevTs < WELCOME_DEDUP_TTL_MS) {
+    return;
+  }
+  recentGroupWelcomes.set(memberKey, now);
+
+  // Pausa natural para aparecer logo abaixo da entrada no grupo
+  await new Promise((resolve) => setTimeout(resolve, 1800));
+
+  const memberName = await resolveJoiningMemberName(event);
+  const welcomeText = formatGroupWelcomeMessage(memberName);
+  const sent = await replyToGroupMessage(event.groupJid, welcomeText);
+
+  if (sent.success) {
+    console.log(
+      `[Grupo IA] 👋 Boas-vindas enviada no grupo ${event.groupJid} para "${memberName}" (${event.phoneDigits || event.participantJid}).`
+    );
+  } else {
+    console.warn(`[Grupo IA] ❌ Falha ao enviar boas-vindas no grupo ${event.groupJid}:`, sent.error);
+  }
+}
 
 const COOLDOWN_MS = 15 * 1000;
 const senderCooldowns = new Map<string, number>();
@@ -103,4 +267,5 @@ async function handleGroupMention(event: IncomingGroupMentionEvent): Promise<voi
 
 export function initWhatsAppGroupAi() {
   registerGroupMentionHandler(handleGroupMention);
+  registerGroupParticipantJoinHandler(handleGroupParticipantJoin);
 }
