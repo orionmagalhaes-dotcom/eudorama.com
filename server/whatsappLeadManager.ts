@@ -19,23 +19,17 @@ import {
 const supabase = getServerSupabase();
 const LEADS_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-leads.json');
 
-export const LEAD_WELCOME_MESSAGE = `Olá! 😊 Seja bem-vinda ao atendimento oficial da página *@euu.dorama*.
+export const LEAD_WELCOME_MESSAGE = `Seja muito bem-vinda à *Comunidade EuDorama*! 💖✨
 
-Aqui você encontra seus Doramas favoritos pelo menor preço, suporte rápido e acesso imediato pelos *aplicativos oficiais* para assistir no *celular, computador ou na Smart TV!*
+Este é o nosso cantinho especial com clientes e amigas dorameiras para conversar e trocar recomendações! 🍿💬
 
-📌 *Valores MENSAIS:*
+Ainda não maratona com a gente? Confira nossos planos mensais (sem anúncios, legendados em português, no celular ou TV e com acesso garantido):
 
-• Viki Pass Plus – R$ 24,90
-• IQIYI - R$19,90
-• WeTV – R$ 16,90
-• Kocowa+ - R$16,90
-• DramaBox – R$ 16,90
-• Youku - R$ 16,90
+🌸 *Viki:* R$ 24,90
+🌸 *iQIYI:* R$ 19,90
+🌸 *WeTV, Kocowa, DramaBox e Youku:* R$ 16,90 cada
 
-*Somos 100% transparentes e confiáveis!* Você mesma pode entrar no nosso grupo de clientes reais e falar com elas sobre nós, fique a vontade, tá?!
- https://chat.whatsapp.com/BQajwUEVnSxAHJXzrKJTZ9
-
-Fique a vontade também para tirar qualquer dúvida! 🫰🏻`;
+Há mais de 3 anos conectando você às suas histórias favoritas! Para ativar seu plano ou tirar dúvidas, chame um admin no privado. ❤️`;
 
 export const LEAD_STEP1_MESSAGE = `Olá! Tudo bem?☺️
 
