@@ -50,6 +50,7 @@ export type StoredChatMessage = {
 };
 
 const chatHistoryByKey = new Map<string, StoredChatMessage[]>();
+const whatsappOwnProfileNames = new Map<string, string>();
 const contactNamesByKey = new Map<string, string>();
 const autoBackfilledChats = new Set<string>();
 const transcribedMediaMsgIds = new Set<string>();
@@ -57,11 +58,7 @@ let mediaTranscribeChain: Promise<void> = Promise.resolve();
 const historySyncWaiters = new Set<() => void>();
 let chatHistorySupabaseSynced = false;
 
-function rememberContactInfo(contact: any) {
-  if (!contact || typeof contact !== 'object') return;
-  const rawName = String(contact.name || contact.notify || contact.verifiedName || '').trim();
-  if (!rawName || /^\+?\d[\d\s()-]*$/.test(rawName)) return;
-
+function buildContactLookupKeys(contact: { id?: string | null; lid?: string | null; phoneNumber?: string | null; pn?: string | null }): string[] {
   const keys = new Set<string>();
   const addId = (val?: string | null) => {
     const s = String(val || '').trim();
@@ -75,43 +72,95 @@ function rememberContactInfo(contact: any) {
       }
     }
   };
-
   addId(contact.phoneNumber);
   addId(contact.pn);
   addId(contact.id);
   addId(contact.lid);
+  return Array.from(keys);
+}
 
-  for (const k of keys) {
-    // Prioriza nome salvo na agenda (contact.name) sobre notify
-    if (contact.name || !contactNamesByKey.has(k)) {
+function rememberOwnWhatsAppProfileName(params: {
+  id?: string | null;
+  lid?: string | null;
+  phoneNumber?: string | null;
+  pn?: string | null;
+  notify?: string | null;
+  verifiedName?: string | null;
+}) {
+  const ownName = String(params.notify || params.verifiedName || '').trim();
+  if (!ownName || /^\+?\d[\d\s()-]*$/.test(ownName)) return;
+  for (const k of buildContactLookupKeys(params)) {
+    whatsappOwnProfileNames.set(k, ownName);
+  }
+}
+
+function rememberContactInfo(contact: any) {
+  if (!contact || typeof contact !== 'object') return;
+  rememberOwnWhatsAppProfileName(contact);
+
+  const rawName = String(contact.notify || contact.verifiedName || contact.name || '').trim();
+  if (!rawName || /^\+?\d[\d\s()-]*$/.test(rawName)) return;
+
+  for (const k of buildContactLookupKeys(contact)) {
+    if (contact.notify || contact.verifiedName || !contactNamesByKey.has(k)) {
       contactNamesByKey.set(k, rawName);
     }
   }
 }
 
-export function getKnownWhatsAppContactName(phoneOrJid: string): string | null {
-  const input = String(phoneOrJid || '').trim();
-  if (!input) return null;
-
-  if (contactNamesByKey.has(input)) {
-    return contactNamesByKey.get(input) || null;
-  }
-
-  const digits = input.split('@')[0].split(':')[0].replace(/\D/g, '');
-  if (digits) {
-    if (contactNamesByKey.has(digits)) return contactNamesByKey.get(digits) || null;
-    for (const v of getPhoneDigitsVariants(digits)) {
-      if (contactNamesByKey.has(v)) return contactNamesByKey.get(v) || null;
+export function getOwnWhatsAppProfileName(keys: Array<string | undefined | null>): string | null {
+  const expanded = new Set<string>();
+  for (const raw of keys) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    expanded.add(s);
+    const digits = s.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (digits) {
+      expanded.add(digits);
+      if (!s.endsWith('@lid')) {
+        for (const v of getPhoneDigitsVariants(digits)) expanded.add(v);
+      }
     }
   }
 
-  // Fallback para pushName salvo no histórico de conversas
-  const transcript = getChatTranscript(input);
-  for (let i = transcript.length - 1; i >= 0; i--) {
-    const p = String(transcript[i]?.pushName || '').trim();
-    if (p && !/^\+?\d[\d\s()-]*$/.test(p)) return p;
+  for (const k of expanded) {
+    const val = whatsappOwnProfileNames.get(k);
+    if (val) return val;
   }
+
+  for (const k of expanded) {
+    const transcript = getChatTranscript(k);
+    for (let i = transcript.length - 1; i >= 0; i--) {
+      const p = String(transcript[i]?.pushName || '').trim();
+      if (p && !/^\+?\d[\d\s()-]*$/.test(p)) return p;
+    }
+  }
+
+  for (const k of expanded) {
+    const fallback = contactNamesByKey.get(k);
+    if (fallback) return fallback;
+  }
+
   return null;
+}
+
+export async function fetchWhatsAppProfileNameFromNetwork(jid: string): Promise<string | null> {
+  if (!sock || currentStatus !== 'connected' || !jid) return null;
+  try {
+    const bizPromise = sock.getBusinessProfile(jid).catch(() => null);
+    const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500));
+    const biz: any = await Promise.race([bizPromise, timeoutPromise]);
+    const bizName = String(biz?.verified_name || biz?.verifiedName || '').trim();
+    if (bizName && !/^\+?\d[\d\s()-]*$/.test(bizName)) {
+      rememberOwnWhatsAppProfileName({ id: jid, verifiedName: bizName });
+      return bizName;
+    }
+  } catch { }
+  return null;
+}
+
+export function getKnownWhatsAppContactName(phoneOrJid: string): string | null {
+  return getOwnWhatsAppProfileName([phoneOrJid]);
 }
 
 try {
@@ -1129,6 +1178,7 @@ export function registerGroupMentionHandler(
 export type GroupParticipantJoinEvent = {
   groupJid: string;
   participantJid: string;
+  mentionJid: string;
   lidJid?: string;
   phoneDigits: string;
   hintName?: string;
@@ -1364,6 +1414,39 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
         }
       });
 
+      // Captura atributo notify/display_name diretamente da stanza w:gp2 antes do Baileys v7 descartá-lo
+      currentSock.ws.on('CB:notification', (node: any) => {
+        try {
+          if (node?.attrs?.type !== 'w:gp2') return;
+          const topNotify = String(node?.attrs?.notify || '').trim();
+          const actingJid = node?.attrs?.participant;
+          const actingPn = node?.attrs?.participant_pn;
+          if (topNotify && (actingJid || actingPn)) {
+            rememberOwnWhatsAppProfileName({
+              id: actingJid,
+              phoneNumber: actingPn,
+              notify: topNotify
+            });
+          }
+          const children = Array.isArray(node?.content) ? node.content : [];
+          for (const child of children) {
+            const subNodes = Array.isArray(child?.content) ? child.content : [];
+            for (const sub of subNodes) {
+              if (sub?.tag !== 'participant' || !sub?.attrs) continue;
+              const subNotify = String(sub.attrs.notify || sub.attrs.display_name || '').trim();
+              if (subNotify) {
+                rememberOwnWhatsAppProfileName({
+                  id: sub.attrs.jid,
+                  lid: sub.attrs.lid,
+                  phoneNumber: sub.attrs.phone_number,
+                  notify: subNotify
+                });
+              }
+            }
+          }
+        } catch { }
+      });
+
       sock.ev.on('labels.edit', (label) => {
         if (!label?.id) return;
         labelsById.set(String(label.id), {
@@ -1472,14 +1555,22 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
 
             const participantJid = pnCandidate || idStr || lidJid || '';
             if (!participantJid) continue;
+            const mentionJid = idStr || lidJid || pnCandidate || participantJid;
 
             const hintName = String(
-              pObj.name || pObj.notify || pObj.verifiedName || meta?.name || meta?.notify || ''
+              pObj.notify ||
+              pObj.verifiedName ||
+              meta?.notify ||
+              meta?.verifiedName ||
+              pObj.name ||
+              meta?.name ||
+              ''
             ).trim() || undefined;
 
             await groupParticipantJoinHandler({
               groupJid,
               participantJid,
+              mentionJid,
               lidJid,
               phoneDigits,
               hintName

@@ -1,5 +1,6 @@
 import {
-  getKnownWhatsAppContactName,
+  fetchWhatsAppProfileNameFromNetwork,
+  getOwnWhatsAppProfileName,
   getPhoneDigitsVariants,
   registerGroupMentionHandler,
   registerGroupParticipantJoinHandler,
@@ -7,7 +8,6 @@ import {
   type GroupParticipantJoinEvent,
   type IncomingGroupMentionEvent
 } from './whatsappService.ts';
-import { getServerSupabase } from './supabaseServer.ts';
 import { getLeadsNotPurchasedList } from './whatsappLeadManager.ts';
 import { callGeminiWithFallback, getGeminiApiKey } from './geminiClient.ts';
 import { isAuthorizedAdminPhone, isBlockedAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
@@ -24,7 +24,6 @@ Ainda não maratona com a gente? Confira nossos planos mensais (sem anúncios, l
 
 Há mais de 3 anos conectando você às suas histórias favoritas! Para ativar seu plano ou tirar dúvidas, chame um admin no privado. ❤️`;
 
-const supabase = getServerSupabase();
 const WELCOME_DEDUP_TTL_MS = 5 * 60 * 1000;
 const recentGroupWelcomes = new Map<string, number>();
 
@@ -69,40 +68,42 @@ export function cleanPersonDisplayName(rawName?: string | null): string | null {
 }
 
 export function formatGroupWelcomeMessage(name?: string | null): string {
-  const cleanName = cleanPersonDisplayName(name) || 'Dorameira';
+  const raw = String(name || '').trim();
+  if (raw.startsWith('@') && raw.length > 2) {
+    return GROUP_WELCOME_TEMPLATE.replace(/\{nome\}/gi, raw);
+  }
+  const cleanName = cleanPersonDisplayName(raw) || 'Dorameira';
   return GROUP_WELCOME_TEMPLATE.replace(/\{nome\}/gi, cleanName);
 }
 
-async function resolveJoiningMemberName(event: GroupParticipantJoinEvent): Promise<string> {
+async function resolveJoiningWhatsAppName(event: GroupParticipantJoinEvent): Promise<{
+  displayToken: string;
+  mentions?: string[];
+  source: string;
+}> {
+  // 1. Nome do próprio perfil cadastrado no WhatsApp (notify / verifiedName / pushName capturado ao vivo)
+  const ownProfileName = cleanPersonDisplayName(
+    getOwnWhatsAppProfileName([
+      event.participantJid,
+      event.lidJid,
+      event.mentionJid,
+      event.phoneDigits
+    ])
+  );
+  if (ownProfileName) {
+    return { displayToken: ownProfileName, source: 'whatsapp_profile' };
+  }
+
+  // 2. Hint direto do evento ou metadados do grupo
+  const hintCandidate = cleanPersonDisplayName(event.hintName);
+  if (hintCandidate) {
+    return { displayToken: hintCandidate, source: 'group_hint' };
+  }
+
+  // 3. pushName salvo quando a pessoa chamou antes como Lead no WhatsApp
   const phoneVariants = new Set<string>(
     event.phoneDigits ? getPhoneDigitsVariants(event.phoneDigits) : []
   );
-
-  // 1. Dados da cliente no Supabase (clientes ativas e ex-clientes)
-  if (phoneVariants.size > 0) {
-    try {
-      const { data, error } = await supabase
-        .from('clients')
-        .select('client_name, phone_number, deleted')
-        .order('deleted', { ascending: true });
-
-      if (!error && Array.isArray(data)) {
-        const matched = data.filter((row: any) => {
-          const digits = String(row?.phone_number || '').replace(/\D/g, '');
-          if (!digits) return false;
-          return getPhoneDigitsVariants(digits).some((v) => phoneVariants.has(v));
-        });
-        for (const row of matched) {
-          const candidate = cleanPersonDisplayName(row?.client_name);
-          if (candidate) return candidate;
-        }
-      }
-    } catch (err: any) {
-      console.warn('[Grupo IA] Falha ao consultar cliente no Supabase para boas-vindas:', err?.message || err);
-    }
-  }
-
-  // 2. Base de leads do WhatsApp
   try {
     const leads = await getLeadsNotPurchasedList();
     if (Array.isArray(leads)) {
@@ -117,24 +118,33 @@ async function resolveJoiningMemberName(event: GroupParticipantJoinEvent): Promi
           (event.lidJid && lead?.jid === event.lidJid);
         if (matchesPhone || matchesJid) {
           const candidate = cleanPersonDisplayName(lead?.name);
-          if (candidate) return candidate;
+          if (candidate) return { displayToken: candidate, source: 'lead_pushName' };
         }
       }
     }
   } catch { }
 
-  // 3. Contatos e histórico de conversas do WhatsApp (pushName / agenda)
-  const lookupKeys = [event.phoneDigits, event.participantJid, event.lidJid].filter(Boolean) as string[];
-  for (const key of lookupKeys) {
-    const cached = cleanPersonDisplayName(getKnownWhatsAppContactName(key));
-    if (cached) return cached;
+  // 4. Consulta rápida na rede para perfis WhatsApp Business
+  const networkTarget = event.participantJid || event.mentionJid;
+  if (networkTarget) {
+    const bizName = cleanPersonDisplayName(await fetchWhatsAppProfileNameFromNetwork(networkTarget));
+    if (bizName) {
+      return { displayToken: bizName, source: 'whatsapp_business_profile' };
+    }
   }
 
-  const hintCandidate = cleanPersonDisplayName(event.hintName);
-  if (hintCandidate) return hintCandidate;
+  // 5. Fallback nativo: menção @ no grupo (o WhatsApp exibe o nome do perfil da pessoa automaticamente)
+  const mentionJid = String(event.mentionJid || event.participantJid || '').trim();
+  const mentionUser = mentionJid.split('@')[0].split(':')[0].trim();
+  if (mentionJid && mentionUser) {
+    return {
+      displayToken: `@${mentionUser}`,
+      mentions: [mentionJid],
+      source: 'whatsapp_mention'
+    };
+  }
 
-  // 4. Fallback acolhedor
-  return 'Dorameira';
+  return { displayToken: 'Dorameira', source: 'fallback' };
 }
 
 async function handleGroupParticipantJoin(event: GroupParticipantJoinEvent): Promise<void> {
@@ -157,13 +167,13 @@ async function handleGroupParticipantJoin(event: GroupParticipantJoinEvent): Pro
   // Pausa natural para aparecer logo abaixo da entrada no grupo
   await new Promise((resolve) => setTimeout(resolve, 1800));
 
-  const memberName = await resolveJoiningMemberName(event);
-  const welcomeText = formatGroupWelcomeMessage(memberName);
-  const sent = await replyToGroupMessage(event.groupJid, welcomeText);
+  const resolved = await resolveJoiningWhatsAppName(event);
+  const welcomeText = formatGroupWelcomeMessage(resolved.displayToken);
+  const sent = await replyToGroupMessage(event.groupJid, welcomeText, undefined, resolved.mentions);
 
   if (sent.success) {
     console.log(
-      `[Grupo IA] 👋 Boas-vindas enviada no grupo ${event.groupJid} para "${memberName}" (${event.phoneDigits || event.participantJid}).`
+      `[Grupo IA] 👋 Boas-vindas enviada no grupo ${event.groupJid} para "${resolved.displayToken}" (fonte=${resolved.source}, phone=${event.phoneDigits || 'lid'}).`
     );
   } else {
     console.warn(`[Grupo IA] ❌ Falha ao enviar boas-vindas no grupo ${event.groupJid}:`, sent.error);
