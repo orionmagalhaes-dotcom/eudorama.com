@@ -1164,7 +1164,7 @@ Valores mensais atuais sem desconto:
 ${catalogLines}
 
 Regras de interpretação ("intent"):
-1. "interested_general": quando ela responder "sim", "tenho interesse", "quero", "quanto é", "quais os valores", "como funciona", "me explica" ou demonstrar interesse SEM ainda especificar quais apps quer.
+1. "interested_general": quando ela responder qualquer coisa demonstrando interesse ou abertura para saber sobre a promoção (ex.: "sim", "tenho interesse", "quero", "quanto é", "quais os valores", "como funciona", "me explica", "pode falar", "quero saber", "oi, tenho sim", "gostaria") SEM ainda especificar quais apps quer.
 2. "selected_apps": quando ela responder citando quais aplicativos tem interesse ou quer contratar (1, 2, 3 ou mais apps entre: viki, iqiyi, wetv, kocowa, dramabox, youku). Preencha "selectedApps" com as chaves exatas!
 3. "question_pix": quando ela pedir a chave PIX ou forma de pagamento após ver a proposta.
 4. "none": quando não for resposta à promoção, quando ela recusar ("não tenho interesse"), ou quando um atendente humano já estiver conduzindo.
@@ -1192,7 +1192,7 @@ Responda APENAS JSON válido:
 
     await replyPrivate(
       event,
-      `${greet}Que alegria ter você de volta por aqui! 💖✨\n\nHoje os valores mensais normais das nossas assinaturas são:\n\n${pricesBlock}\n\n🎁 E para você voltar com condição especial:\n• *1 app:* 25% de desconto\n• *2 apps:* 35% de desconto no total\n• *3 apps:* 45% de desconto no total\n\nQuais desses aplicativos você tem interesse? Me diga aqui que já calculo o valor certinho com o desconto para você! 😊`
+      `${greet}Que alegria falar com você novamente! 💖✨\n\nHoje os valores mensais atuais das nossas assinaturas (sem desconto) são:\n\n${pricesBlock}\n\nQuais desses aplicativos você tem interesse? Assim que você escolher os apps, eu já aplico o desconto especial no valor para você! 😊`
     );
     console.log(`[Privado IA] 🎁 Valores atuais enviados para ex-cliente ${exClient.client_name} (pós-1ª msg promo).`);
     return true;
