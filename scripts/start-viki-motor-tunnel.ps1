@@ -87,14 +87,18 @@ function New-MotorToken() {
 }
 
 function Has-CloudflareApiToken() {
-  return -not [string]::IsNullOrWhiteSpace($env:CLOUDFLARE_API_TOKEN)
+  if (-not [string]::IsNullOrWhiteSpace($env:CLOUDFLARE_API_TOKEN)) {
+    return $true
+  }
+  $wranglerOAuthConfig = Join-Path $env:APPDATA "xdg.config\.wrangler\config\default.toml"
+  return (Test-Path $wranglerOAuthConfig)
 }
 
 function Ensure-CloudflareApiToken() {
   if (Has-CloudflareApiToken) {
     return
   }
-  throw "CLOUDFLARE_API_TOKEN nao esta definido. Defina-o antes de rodar este script para permitir comandos 'wrangler'. Veja https://developers.cloudflare.com/fundamentals/api/get-started/create-token/."
+  throw "CLOUDFLARE_API_TOKEN nao esta definido e nao ha login OAuth do wrangler em $env:APPDATA\xdg.config\.wrangler\config\default.toml. Rode 'npx wrangler login' ou defina CLOUDFLARE_API_TOKEN."
 }
 
 function Stop-MotorOnPort($port) {
