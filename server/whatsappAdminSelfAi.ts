@@ -721,8 +721,10 @@ export async function runCredentialExpiryAlertCheck(force = false): Promise<numb
   const myPhone = String(status.userPhone || '').replace(/\D/g, '');
   if (status.state !== 'connected' || !myPhone) return 0;
 
-  const brasiliaHour = new Date(Date.now() - 3 * 60 * 60 * 1000).getUTCHours();
-  if (!force && (brasiliaHour < 8 || brasiliaHour >= 22)) return 0;
+  const brasilia = new Date(Date.now() - 3 * 60 * 60 * 1000);
+  const brasiliaDay = brasilia.getUTCDay(); // 0 = Domingo
+  const brasiliaHour = brasilia.getUTCHours();
+  if (!force && (brasiliaDay === 0 || brasiliaHour < 15 || brasiliaHour >= 20)) return 0;
 
   credAlertRunning = true;
   try {

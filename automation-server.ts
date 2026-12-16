@@ -1113,15 +1113,16 @@ server.listen(PORT, '0.0.0.0', async () => {
   void connectWhatsApp();
   startArtifactsBackupLoop();
 
-  // Inicia o agendador de cobranças e a verificação diária de leads (1x por dia SOMENTE entre 15h e 20h Brasília)
+  // Inicia o agendador de cobranças e a verificação diária de leads (Seg-Sáb SOMENTE entre 15h e 20h Brasília)
   startDailyChargeScheduler();
   startPixBroadcastScheduler();
   let lastLeadCycleDay = '';
   const checkDailyLeadCycle = () => {
     const brasilia = new Date(Date.now() - 3 * 60 * 60 * 1000);
     const dayKey = brasilia.toISOString().slice(0, 10);
+    const dayOfWeek = brasilia.getUTCDay(); // 0 = Domingo
     const hour = brasilia.getUTCHours();
-    if (hour >= 15 && hour < 20 && lastLeadCycleDay !== dayKey) {
+    if (dayOfWeek !== 0 && hour >= 15 && hour < 20 && lastLeadCycleDay !== dayKey) {
       if (getWhatsAppStatus().state !== 'connected') return;
       lastLeadCycleDay = dayKey;
       void runLeadAutomationCycle();

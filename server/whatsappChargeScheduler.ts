@@ -1751,10 +1751,10 @@ export async function runDailyChargeCycle(manualTrigger: boolean = false): Promi
 }
 
 // Inicia o agendador em segundo plano:
-// Cobranças e Leads: todos os dias (Seg-Dom), 15h às 20h Brasília
-// Promoções automáticas: Seg-Sáb, 15h às 20h Brasília (pausadas aos domingos e feriados)
+// Cobranças: todos os dias (Seg-Dom), 15h às 20h Brasília
+// Todas as demais mensagens automáticas (Promoções, Leads, Acompanhar, Alertas): Seg-Sáb, 15h às 20h Brasília (pausadas aos domingos e feriados)
 export function startDailyChargeScheduler() {
-  console.log('[Scheduler] Agendador ativado. Cobranças/Leads: todos os dias 15h-20h | Promoções: Seg-Sáb 15h-20h exceto domingos e feriados (Brasília).');
+  console.log('[Scheduler] Agendador ativado. Cobranças: todos os dias 15h-20h | Demais automações (Promoções/Leads/Acompanhar): Seg-Sáb 15h-20h (Brasília).');
 
   // Limpeza inicial nas conversas atuais assim que o WhatsApp conectar
   let initialLabelCleanupDone = false;

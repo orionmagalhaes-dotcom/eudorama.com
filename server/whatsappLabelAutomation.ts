@@ -234,10 +234,10 @@ function getOrCreateEntry(phoneDigits: string, jid: string): LabelAutomationEntr
 
 export function isBrasiliaFollowUpWindow(now: Date = new Date()): boolean {
   const sp = new Date(now.toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
+  const day = sp.getDay(); // 0 = Domingo
   const hour = sp.getHours();
-  const minute = sp.getMinutes();
-  const totalMinutes = hour * 60 + minute;
-  return totalMinutes >= 8 * 60 && totalMinutes <= 21 * 60 + 30;
+  if (day === 0) return false;
+  return hour >= 15 && hour < 20;
 }
 
 export type ApagarDecision = 'delete' | 'clear_removed' | 'blocked_pause' | 'wait';

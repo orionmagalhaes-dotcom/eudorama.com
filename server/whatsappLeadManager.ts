@@ -492,8 +492,10 @@ export async function runLeadAutomationCycle(options?: { force?: boolean }): Pro
   const initialClientVariants = await getAllClientPhoneVariants(true);
   if (syncLabeledLeadsFromWhatsApp(initialClientVariants)) saveLeadsToFile();
   if (!options?.force) {
-    const brasiliaHour = new Date(Date.now() - 3 * 60 * 60 * 1000).getUTCHours();
-    if (brasiliaHour < 15 || brasiliaHour >= 20) {
+    const brasilia = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    const brasiliaDay = brasilia.getUTCDay(); // 0 = Domingo
+    const brasiliaHour = brasilia.getUTCHours();
+    if (brasiliaDay === 0 || brasiliaHour < 15 || brasiliaHour >= 20) {
       return { checked: 0, step1Sent: 0, step2Sent: 0, deleted: 0, converted: 0 };
     }
   }
