@@ -568,15 +568,21 @@ async function handleTvPhotoFlow(event: IncomingWhatsAppMessageEvent, client: an
     return false;
   }
 
-  const { transcriptText } = buildRecentConversationBlock(event);
+  const { transcriptText, lastMessageMinutesAgo, hasRecentGreeting } = buildRecentConversationBlock(event);
+  const isOngoingChat = isOngoingConversationContext(lastMessageMinutesAgo, hasRecentGreeting);
   const prompt = `Contexto recente da conversa:\n${transcriptText}\n\nAnalise a imagem enviada agora pela cliente no WhatsApp.
-1. "isTvCodeScreen": true SOMENTE se a foto mostrar literalmente a tela de login/pareamento de uma TV exibindo um código curto de ativação (4-8 letras/números) junto de instruções como viki.com/samsungtv, viki.com/lgtv, viki.com/androidtv, iq.com/tv ou QR Code de login na TV.
-   IMPORTANTE: Comprovantes PIX, prints de conversa, telas de erro/loja de aplicativos ("app indisponível"), cenas/capas de doramas ou telas pedindo assinatura = SEMPRE false!
-2. "app": "viki" (tela AZUL da Rakuten Viki / viki.com) ou "iqiyi" (tela escura/verde/branca iQIYI / iq.com/tv).
-3. Se "viki", "tvModel": "samsung" (/samsungtv), "lg" (/lgtv), senão "android".
-4. "tvCode": SOMENTE o código alfanumérico de ativação (4-8 caracteres, NUNCA o nome do app ou da marca).
+Classifique em EXATAMENTE UM "screenType":
+1. "viki_sair": A imagem mostra uma tela do aplicativo Rakuten Viki na TV (ex.: menu, perfil, configurações ou conta já logada no Viki) onde existe na parte inferior um botão escrito "Sair" (ou "Sign Out" / "Desconectar"), SEM exibir código curto de pareamento.
+2. "viki_entrar": A imagem mostra a tela inicial/de acesso do Rakuten Viki na TV onde existe um botão escrito "Entrar" (ou "Iniciar sessão" / "Log in" / "Sign in"), SEM exibir código curto de pareamento ainda.
+3. "tv_code": A foto mostra literalmente a tela de login/pareamento de uma TV exibindo um código curto de ativação (4-8 letras/números) junto de instruções como viki.com/samsungtv, viki.com/lgtv, viki.com/androidtv, iq.com/tv ou QR Code de login na TV.
+4. "other": Comprovantes PIX, prints de conversa, telas de erro/loja de aplicativos ("app indisponível"), cenas/capas de doramas ou qualquer outra tela.
+
+Regras adicionais:
+- "app": "viki" (tela AZUL/escura da Rakuten Viki / viki.com) ou "iqiyi" (tela escura/verde/branca iQIYI / iq.com/tv) ou null.
+- Se "tv_code" e "viki", "tvModel": "samsung" (/samsungtv), "lg" (/lgtv), senão "android".
+- Se "tv_code", "tvCode": SOMENTE o código alfanumérico de ativação (4-8 caracteres, NUNCA o nome do app ou da marca).
 Legenda da imagem: "${event.text || ''}"
-JSON: {"isTvCodeScreen": boolean, "app": "viki"|"iqiyi"|null, "tvModel": "samsung"|"lg"|"android"|null, "tvCode": string|null}`;
+JSON: {"screenType": "tv_code"|"viki_sair"|"viki_entrar"|"other", "app": "viki"|"iqiyi"|null, "tvModel": "samsung"|"lg"|"android"|null, "tvCode": string|null}`;
 
   const parsed = await callGeminiJson([
     { text: prompt },
@@ -588,7 +594,31 @@ JSON: {"isTvCodeScreen": boolean, "app": "viki"|"iqiyi"|null, "tvModel": "samsun
     }
   ], 'privado_tv');
 
-  if (!parsed?.isTvCodeScreen || !parsed?.app || !parsed?.tvCode) return false;
+  if (parsed?.screenType === 'viki_sair') {
+    event.mediaHandled = true;
+    const firstName = String(client.client_name || '').trim().split(' ')[0];
+    const intro = isOngoingChat || !firstName ? 'Vi aqui na foto da sua TV' : `Oi, ${firstName}! Vi aqui na foto da sua TV`;
+    await replyPrivate(
+      event,
+      `${intro} que o Viki ainda aparece com o botão *Sair* na parte de baixo da tela. 😊\n\nPor favor, clique nesse botão *Sair* usando o controle da TV e me mande uma nova foto da tela logo em seguida para eu continuar a conexão! 📺✨`
+    );
+    console.log(`[Privado IA] 📺 Botão "Sair" identificado na foto do Viki para ${client.client_name}.`);
+    return true;
+  }
+
+  if (parsed?.screenType === 'viki_entrar') {
+    event.mediaHandled = true;
+    const firstName = String(client.client_name || '').trim().split(' ')[0];
+    const intro = isOngoingChat || !firstName ? 'Perfeito! Agora aparece o botão *Entrar*' : `Oi, ${firstName}! Agora aparece o botão *Entrar*`;
+    await replyPrivate(
+      event,
+      `${intro} aí na tela do Viki. 😊\n\nClique nesse botão *Entrar* com o controle remoto (se pedir, escolha entrar com código / vincular TV) e me mande uma nova foto da tela com o código que aparecer para eu conectar sua TV na hora! 📺💜`
+    );
+    console.log(`[Privado IA] 📺 Botão "Entrar" identificado na foto do Viki para ${client.client_name}.`);
+    return true;
+  }
+
+  if (parsed?.screenType !== 'tv_code' || !parsed?.app || !parsed?.tvCode) return false;
 
   const app = parsed.app === 'viki' ? 'viki' : parsed.app === 'iqiyi' ? 'iqiyi' : null;
   const tvCode = String(parsed.tvCode || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 8);
@@ -1032,6 +1062,175 @@ function buildClientOwnMonthlySubsSummary(client: any): Array<{
   return out;
 }
 
+const REACTIVATION_CATALOG_APPS: Array<{ canonicalKey: string; serviceName: string }> = [
+  { canonicalKey: 'viki', serviceName: 'Viki Pass' },
+  { canonicalKey: 'iqiyi', serviceName: 'iQIYI' },
+  { canonicalKey: 'wetv', serviceName: 'WeTV' },
+  { canonicalKey: 'kocowa', serviceName: 'Kocowa+' },
+  { canonicalKey: 'dramabox', serviceName: 'DramaBox' },
+  { canonicalKey: 'youku', serviceName: 'Youku' }
+];
+
+export function computeReactivationDiscountQuote(selectedAppKeys: string[]): {
+  items: Array<{ canonicalKey: string; serviceName: string; regularPrice: number }>;
+  count: number;
+  discountPercent: number;
+  subtotal: number;
+  discountedTotal: number;
+  savings: number;
+} | null {
+  const seen = new Set<string>();
+  const items: Array<{ canonicalKey: string; serviceName: string; regularPrice: number }> = [];
+  for (const rawKey of selectedAppKeys || []) {
+    const k = getCanonicalServiceKey(rawKey);
+    if (!k || seen.has(k)) continue;
+    const found = REACTIVATION_CATALOG_APPS.find((a) => a.canonicalKey === k);
+    if (!found) continue;
+    seen.add(k);
+    items.push({
+      canonicalKey: found.canonicalKey,
+      serviceName: found.serviceName,
+      regularPrice: getServicePrice(found.serviceName, 1)
+    });
+  }
+  if (items.length === 0) return null;
+
+  const count = items.length;
+  const discountPercent = count === 1 ? 25 : count === 2 ? 35 : 45;
+  const subtotal = Math.round(items.reduce((acc, item) => acc + item.regularPrice, 0) * 100) / 100;
+  const discountedTotal = Math.round(subtotal * (1 - discountPercent / 100) * 100) / 100;
+  const savings = Math.round((subtotal - discountedTotal) * 100) / 100;
+
+  return {
+    items,
+    count,
+    discountPercent,
+    subtotal,
+    discountedTotal,
+    savings
+  };
+}
+
+async function findReactivationExClientByPhone(phoneDigits: string): Promise<any | null> {
+  if (!phoneDigits || phoneDigits.length < 10) return null;
+  const variants = new Set(getPhoneDigitsVariants(phoneDigits));
+  const { data, error } = await supabase
+    .from('clients')
+    .select('id,client_name,phone_number,deleted,game_progress,subscriptions')
+    .eq('deleted', true);
+  if (error || !Array.isArray(data)) return null;
+
+  return (
+    data.find((row: any) => {
+      const p = String(row.phone_number || '').trim();
+      if (!p) return false;
+      return getPhoneDigitsVariants(p).some((v) => variants.has(v));
+    }) || null
+  );
+}
+
+async function handleReactivationExClientFlow(
+  event: IncomingWhatsAppMessageEvent,
+  exClient: any,
+  queryText: string
+): Promise<boolean> {
+  const gp = exClient?.game_progress || {};
+  if (!gp._reactivation_campaign_sent_at) return false;
+  const clean = String(queryText || '').trim();
+  if (!clean || clean.length < 2) return false;
+
+  const ctx = buildRecentConversationBlock(event);
+  if (ctx.lastHumanAttendantMinutesAgo !== null && ctx.lastHumanAttendantMinutesAgo <= 5) {
+    return false;
+  }
+
+  const firstName = String(exClient.client_name || '').trim().split(' ')[0];
+  const isOngoingChat = isOngoingConversationContext(ctx.lastMessageMinutesAgo, ctx.hasRecentGreeting);
+  const catalogLines = REACTIVATION_CATALOG_APPS.map(
+    (a) => `- ${a.serviceName} (chave "${a.canonicalKey}"): R$ ${getServicePrice(a.serviceName, 1).toFixed(2).replace('.', ',')}/mês`
+  ).join('\n');
+
+  const prompt = `Você é o atendimento acolhedor e humano da *EuDorama* no WhatsApp falando com a ex-cliente *${firstName || 'Dorameira'}*.
+Ela recebeu a primeira mensagem da nossa campanha promocional de retorno ("Você teria interesse em saber mais sobre a nossa promoção?") e respondeu agora.
+Estado do diálogo: ${isOngoingChat ? 'CONVERSA JÁ EM ANDAMENTO (não repita "Oi/Olá" no começo)' : 'RETOMADA (pode cumprimentar com leveza)'}.
+
+Histórico recente:
+${ctx.transcriptText}
+
+Nova mensagem dela:
+"${clean}"
+
+Valores mensais atuais sem desconto:
+${catalogLines}
+
+Regras de interpretação ("intent"):
+1. "interested_general": quando ela responder "sim", "tenho interesse", "quero", "quanto é", "quais os valores", "como funciona", "me explica" ou demonstrar interesse SEM ainda especificar quais apps quer.
+2. "selected_apps": quando ela responder citando quais aplicativos tem interesse ou quer contratar (1, 2, 3 ou mais apps entre: viki, iqiyi, wetv, kocowa, dramabox, youku). Preencha "selectedApps" com as chaves exatas!
+3. "question_pix": quando ela pedir a chave PIX ou forma de pagamento após ver a proposta.
+4. "none": quando não for resposta à promoção, quando ela recusar ("não tenho interesse"), ou quando um atendente humano já estiver conduzindo.
+
+Responda APENAS JSON válido:
+{
+  "intent": "interested_general" | "selected_apps" | "question_pix" | "none",
+  "selectedApps": Array<"viki"|"iqiyi"|"wetv"|"kocowa"|"dramabox"|"youku">
+}`;
+
+  const parsed = await callGeminiJson([{ text: prompt }], 'privado_credenciais', 350);
+  const intent = String(parsed?.intent || 'none');
+  if (intent === 'none') return false;
+
+  const lastAt = privateCredCooldowns.get(exClient.id) || 0;
+  if (Date.now() - lastAt < 10 * 1000) return false;
+  privateCredCooldowns.set(exClient.id, Date.now());
+
+  const greet = !isOngoingChat && firstName ? `Oi, ${firstName}! ` : '';
+
+  if (intent === 'interested_general') {
+    const pricesBlock = REACTIVATION_CATALOG_APPS.map(
+      (a) => `🌸 *${a.serviceName}:* R$ ${getServicePrice(a.serviceName, 1).toFixed(2).replace('.', ',')}/mês`
+    ).join('\n');
+
+    await replyPrivate(
+      event,
+      `${greet}Que alegria ter você de volta por aqui! 💖✨\n\nHoje os valores mensais normais das nossas assinaturas são:\n\n${pricesBlock}\n\n🎁 E para você voltar com condição especial:\n• *1 app:* 25% de desconto\n• *2 apps:* 35% de desconto no total\n• *3 apps:* 45% de desconto no total\n\nQuais desses aplicativos você tem interesse? Me diga aqui que já calculo o valor certinho com o desconto para você! 😊`
+    );
+    console.log(`[Privado IA] 🎁 Valores atuais enviados para ex-cliente ${exClient.client_name} (pós-1ª msg promo).`);
+    return true;
+  }
+
+  if (intent === 'selected_apps') {
+    const selectedKeys: string[] = Array.isArray(parsed?.selectedApps) ? parsed.selectedApps : [];
+    const quote = computeReactivationDiscountQuote(selectedKeys);
+    if (!quote) return false;
+
+    const itemsLines = quote.items
+      .map((i) => `• *${i.serviceName}* (R$ ${i.regularPrice.toFixed(2).replace('.', ',')})`)
+      .join('\n');
+    const subFmt = quote.subtotal.toFixed(2).replace('.', ',');
+    const totalFmt = quote.discountedTotal.toFixed(2).replace('.', ',');
+    const savingsFmt = quote.savings.toFixed(2).replace('.', ',');
+
+    await replyPrivate(
+      event,
+      `${greet}Ótima escolha! 💜\n\n${itemsLines}\n\n💰 Valor normal: ~R$ ${subFmt}~\n🎁 *Desconto especial de ${quote.discountPercent}%* (-R$ ${savingsFmt})\n✨ *Total com desconto: R$ ${totalFmt}*\n\nSe quiser ativar agora, é só fazer o PIX na chave *CPF 02446198325* (em nome de *Orion Saimon Magalhães*) e mandar o comprovante aqui mesmo! Qualquer dúvida estou por aqui. 😊🍿`
+    );
+    console.log(
+      `[Privado IA] 🎁 Orçamento com ${quote.discountPercent}% OFF enviado para ${exClient.client_name}: ${quote.items.map((i) => i.serviceName).join(', ')} → R$ ${totalFmt}`
+    );
+    return true;
+  }
+
+  if (intent === 'question_pix') {
+    await replyPrivate(
+      event,
+      `${greet}Nossa chave PIX é o *CPF 02446198325*, em nome de *Orion Saimon Magalhães*. 💜\n\nAssim que fizer o pagamento, é só enviar o comprovante aqui mesmo para eu liberar seu acesso! 😊`
+    );
+    return true;
+  }
+
+  return false;
+}
+
 async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Promise<void> {
   if (event.fromMe || !getGeminiApiKey()) return;
   if (!event.phoneDigits || isAuthorizedAdminPhone(event.phoneDigits) || isBlockedAiPhone(event.phoneDigits)) return;
@@ -1046,7 +1245,20 @@ async function handlePrivateMessageAi(event: IncomingWhatsAppMessageEvent): Prom
   }
 
   const client = await findActiveClientByPhone(event.phoneDigits);
-  if (!client) return; // Não é cliente ativo (segue apenas o fluxo de leads)
+  if (!client) {
+    const exClient = await findReactivationExClientByPhone(event.phoneDigits);
+    if (exClient) {
+      let exText = String(event.text || '').trim();
+      if (!exText && event.audioBase64) {
+        exText = await transcribeClientAudio(event);
+        if (mentionsNonMonthlyPlan(exText)) return;
+      }
+      if (exText) {
+        await handleReactivationExClientFlow(event, exClient, exText);
+      }
+    }
+    return;
+  }
 
   // Se o cliente possui APENAS assinaturas não mensais (duration > 1), a IA permanece em silêncio
   const rawSubs = normalizeSubscriptions(client.subscriptions || [], client.duration_months || 1);
