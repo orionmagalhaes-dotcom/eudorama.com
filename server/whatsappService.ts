@@ -1192,6 +1192,21 @@ export function registerGroupParticipantJoinHandler(
   groupParticipantJoinHandler = handler;
 }
 
+export type LabelAssociationEvent = {
+  chatId: string;
+  phoneDigits: string;
+  labelName: string;
+  type: 'add' | 'remove';
+};
+
+const labelAssociationHandlers = new Set<(event: LabelAssociationEvent) => void | Promise<void>>();
+
+export function registerLabelAssociationHandler(
+  handler: (event: LabelAssociationEvent) => void | Promise<void>
+) {
+  labelAssociationHandlers.add(handler);
+}
+
 export async function replyToGroupMessage(
   groupJid: string,
   text: string,
@@ -1475,6 +1490,40 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
           }
         }
         saveChatLabelsToFile();
+
+        const chatId = String(association.chatId || '').trim();
+        const lbl = labelsById.get(String(association.labelId));
+        if (
+          labelAssociationHandlers.size > 0 &&
+          chatId &&
+          !chatId.endsWith('@g.us') &&
+          lbl?.name &&
+          !lbl.deleted &&
+          (type === 'add' || type === 'remove')
+        ) {
+          let phoneDigits = chatId.split('@')[0].split(':')[0].replace(/\D/g, '');
+          if (chatId.endsWith('@lid')) {
+            const resolvedPn = resolveLidToPhoneDigits(phoneDigits);
+            if (resolvedPn) {
+              phoneDigits = resolvedPn.startsWith('55') ? resolvedPn : `55${resolvedPn}`;
+            } else {
+              phoneDigits = '';
+            }
+          } else if (phoneDigits.length >= 10 && !phoneDigits.startsWith('55')) {
+            phoneDigits = `55${phoneDigits}`;
+          }
+          const ev: LabelAssociationEvent = {
+            chatId,
+            phoneDigits,
+            labelName: lbl.name.trim(),
+            type
+          };
+          for (const h of labelAssociationHandlers) {
+            Promise.resolve(h(ev)).catch((err) => {
+              console.warn('[WhatsApp Server] Erro no listener de labels.association:', err?.message || err);
+            });
+          }
+        }
       });
 
       sock.ev.on('contacts.upsert', (contacts: any[]) => {

@@ -644,7 +644,7 @@ export async function getChargeQueue(): Promise<ChargeQueueItem[]> {
 
   for (const client of clients as ClientDBRow[]) {
     if (!client.phone_number) continue;
-    if (isAutomationPausedForContact(client.phone_number)) continue;
+    // Regra atual: etiqueta "pause" pausa leads, promoções e promo cliente, mas MANTÉM cobranças.
 
     const subs = normalizeSubscriptions(client.subscriptions);
     const progress = client.game_progress || {};
@@ -784,14 +784,7 @@ export async function sendSingleCharge(
   );
 
   if (!target) {
-    const { data: row } = await supabase.from('clients').select('phone_number').eq('id', clientId).maybeSingle();
-    if (row?.phone_number && isAutomationPausedForContact(row.phone_number)) {
-      return { success: false, message: 'Automação pausada para este contato (etiqueta pause).' };
-    }
     return { success: false, message: 'Cliente/assinatura não elegível para cobrança no momento.' };
-  }
-  if (isAutomationPausedForContact(target.phoneNumber)) {
-    return { success: false, message: 'Automação pausada para este contato (etiqueta pause).' };
   }
 
   const result = await sendWhatsAppTextMessage(target.phoneNumber, target.message, { labelName: 'Cobrança' });

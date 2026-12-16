@@ -76,7 +76,9 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
   * Sem resposta em 2 dias úteis → envia follow-up 1 e muda para "lead-2".
   * Sem resposta em +2 dias úteis → envia mensagem final ("waiting_delete") e após 2 dias corridos apaga o chat automaticamente.
   * Os leads são salvos no Supabase (history_settings, chave whatsapp_leads_v1) e também sincronizados a partir das etiquetas lead-1/lead-2 do WhatsApp; a verificação diária roda todos os dias a partir das 15h junto com cobranças e promoções.
-- Regra global da etiqueta "pause": TODAS as automações (cobranças, reativação, promoção cliente, leads, IAs privadas e exclusão automática) SÓ param se a conversa estiver etiquetada como "pause". Com qualquer outra etiqueta (Cobrança, Promoção, ACOMPANHAR, etc.) e até mesmo se a conversa não existir mais no WhatsApp, a automação continua funcionando normalmente.
+- Regra global da etiqueta "pause": pausa os envios automáticos de LEADS, PROMOÇÕES (reativação), PROMOÇÕES PARA CLIENTES (promo cliente), IAs privadas e exclusões automáticas (inclusive de "Acompanhar"), MAS CONTINUA normalmente com as mensagens de COBRANÇA.
+- Etiqueta "Apagar": sempre que marcada e mantida na conversa, apaga automaticamente o chat do WhatsApp após 1 dia (24h), removendo antes todas as etiquetas e respeitando verificação atual das etiquetas.
+- Etiqueta "Acompanhar": sempre que marcada e mantida na conversa e fizer mais de 1 dia (24h) sem resposta da cliente, envia automaticamente uma mensagem simpática e amigável perguntando se está tudo bem ou se ficou alguma dúvida; se após esse envio passarem 2 dias (48h) sem resposta, a conversa é apagada automaticamente (exceto se estiver marcada com "pause"). Sempre verifica as etiquetas atuais antes de agir.
 - Limpeza obrigatória antes de apagar conversas: antes de executar qualquer exclusão automática de conversa no WhatsApp, o sistema remove TODAS as etiquetas (tanto da conversa quanto de mensagens) para evitar que a conversa ressurja com etiquetas.
   * Na aba Leads do painel é possível ver todos os leads e excluir qualquer um (removendo lead-1/lead-2 para permitir boas-vindas novamente).
 

@@ -355,12 +355,22 @@ function isAutomatedSystemOutgoingText(text: string): boolean {
   );
 }
 
+export function isOngoingConversationContext(
+  lastMessageMinutesAgo: number | null,
+  hasRecentGreeting: boolean
+): boolean {
+  if (hasRecentGreeting) return true;
+  return lastMessageMinutesAgo !== null && lastMessageMinutesAgo <= 180;
+}
+
 function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
   transcriptText: string;
   lastOutgoingMinutesAgo: number | null;
   lastAiOutgoingMinutesAgo: number | null;
   lastHumanAttendantMinutesAgo: number | null;
   lastHumanAttendantTs: number;
+  lastMessageMinutesAgo: number | null;
+  hasRecentGreeting: boolean;
   recentClientMediaMinutesAgo: number | null;
   labels: string[];
 } {
@@ -370,8 +380,21 @@ function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
   let lastAiOutgoingTs = 0;
   let lastHumanAttendantTs = 0;
   let lastClientMediaTs = 0;
+  let lastAnyMsgTs = 0;
+  let hasRecentGreeting = false;
+
+  const recentSlice = msgs.slice(-8);
+  const now = Date.now();
+  for (const m of recentSlice) {
+    if (m.fromMe && now - m.timestampMs <= 6 * 3600 * 1000) {
+      if (/^\s*(?:oi+|ol[aá]+|bom\s+dia|boa\s+tarde|boa\s+noite)\b/i.test(String(m.text || ''))) {
+        hasRecentGreeting = true;
+      }
+    }
+  }
 
   for (const m of msgs) {
+    if (m.timestampMs > lastAnyMsgTs) lastAnyMsgTs = m.timestampMs;
     if (m.fromMe) {
       if (m.timestampMs > lastOutgoingTs) lastOutgoingTs = m.timestampMs;
       const isHumanVoice = Boolean(m.mediaLabel && /áudio/i.test(m.mediaLabel));
@@ -386,11 +409,11 @@ function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
     }
   }
 
-  const now = Date.now();
   const lastOutgoingMinutesAgo = lastOutgoingTs > 0 ? Math.max(0, Math.round((now - lastOutgoingTs) / 60_000)) : null;
   const lastAiOutgoingMinutesAgo = lastAiOutgoingTs > 0 ? Math.max(0, Math.round((now - lastAiOutgoingTs) / 60_000)) : null;
   const lastHumanAttendantMinutesAgo =
     lastHumanAttendantTs > 0 ? Math.max(0, Math.round((now - lastHumanAttendantTs) / 60_000)) : null;
+  const lastMessageMinutesAgo = lastAnyMsgTs > 0 ? Math.max(0, Math.round((now - lastAnyMsgTs) / 60_000)) : null;
   const recentClientMediaMinutesAgo =
     lastClientMediaTs > 0 ? Math.max(0, Math.round((now - lastClientMediaTs) / 60_000)) : null;
 
@@ -401,6 +424,8 @@ function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
       lastAiOutgoingMinutesAgo,
       lastHumanAttendantMinutesAgo,
       lastHumanAttendantTs,
+      lastMessageMinutesAgo,
+      hasRecentGreeting,
       recentClientMediaMinutesAgo,
       labels
     };
@@ -426,6 +451,8 @@ function buildRecentConversationBlock(event: IncomingWhatsAppMessageEvent): {
     lastAiOutgoingMinutesAgo,
     lastHumanAttendantMinutesAgo,
     lastHumanAttendantTs,
+    lastMessageMinutesAgo,
+    hasRecentGreeting,
     recentClientMediaMinutesAgo,
     labels
   };
@@ -643,7 +670,7 @@ function shouldRunContextualClientAi(
   const hasExplicitTvCodeIntent =
     candidateCodes.length > 0 && /\b(c[oó]digo|cod|conectar|parear|ativar|viki\.com|iq\.com)\b/i.test(clean);
   const hasCredOrAccountQuestionSignal =
-    /\b(venc\w*|validade|expir\w*|renova\w*|quando|que\s+dia|dia\s+(?:de\s+|que\s+)?pagar|pagar|pagamento|quais\s+(?:s[aã]o\s+)?(?:os\s+)?(?:meus?\s+)?(?:apps?|aplicativos?|planos?|assinaturas?)|qual\s+(?:[eé]\s+)?(?:o\s+|a\s+)?(?:meu|minha|chave|pix|valor|pre[çc]o|meio|forma|data|dia)|aplicativos?\s+que\s+tenho|meus?\s+apps?|minha\s+assinatura|est[aá]\s+em\s+dia|quantos?\s+dias\s+faltam|falta\s+quanto|acabou|encerrou|ativo|e-?mail|senha|login|meus?\s+acessos?|dados\s+(?:de\s+acesso|do\s+pix|para\s+pagar|para\s+entrar)|credencia\w*|esqueci\s+a?\s*senha|eudorama(?:\.com)?|painel|site|plataforma|4\s*d[ií]gitos|quatro\s*d[ií]gitos|minha\s+conta|entrar\s+n[oa]|conectar\s+no\s+celular|pix|meio\s+de\s+pagamento|forma\s+de\s+pagamento|como\s+(?:pag\w*|entr\w*|acess\w*)|valor\w*|pre[çc]o\w*|quanto\s+(?:custa|[eé]|fica|t[aá]|pago|seria|d[aá]|falta)|(?:manda|envia|passa)\s+(?:o|os|a|as)?\s*(?:do|da|de)?\s*(?:viki|iqiyi|iqyi|kocowa|wetv|dramabox|youku))\b/i.test(
+    /\b(venc\w*|validade|expir\w*|renova\w*|quando|que\s+dia|dia\s+(?:de\s+|que\s+)?pagar|pagar|pagamento|quais\s+(?:s[aã]o\s+)?(?:os\s+)?(?:meus?\s+|seus?\s+|voc[êe]s?\s+)?(?:apps?|aplicativos?|planos?|assinaturas?|valores?|pre[çc]os?|op[çc][õo]es)|apps?\s+(?:que\s+)?(?:voc[êe]s?|eu)\s+(?:t[êe]m|trabalha\w*|tenho)|cat[aá]logo|tabela|qual\s+(?:[eé]\s+)?(?:o\s+|a\s+)?(?:meu|minha|chave|pix|valor|pre[çc]o|meio|forma|data|dia)|aplicativos?\s+que\s+tenho|meus?\s+apps?|minha\s+assinatura|est[aá]\s+em\s+dia|quantos?\s+dias\s+faltam|falta\s+quanto|acabou|encerrou|ativo|e-?mail|senha|login|meus?\s+acessos?|dados\s+(?:de\s+acesso|do\s+pix|para\s+pagar|para\s+entrar)|credencia\w*|esqueci\s+a?\s*senha|eudorama(?:\.com)?|painel|site|plataforma|4\s*d[ií]gitos|quatro\s*d[ií]gitos|minha\s+conta|entrar\s+n[oa]|conectar\s+no\s+celular|pix|meio\s+de\s+pagamento|forma\s+de\s+pagamento|como\s+(?:pag\w*|entr\w*|acess\w*)|valor\w*|pre[çc]o\w*|quanto\s+(?:custa|[eé]|fica|t[aá]|pago|seria|d[aá]|falta)|(?:manda|envia|passa)\s+(?:o|os|a|as)?\s*(?:do|da|de)?\s*(?:viki|iqiyi|iqyi|kocowa|wetv|dramabox|youku))\b/i.test(
       clean
     );
 
@@ -739,8 +766,11 @@ async function handleUnifiedClientTextFlow(
     ? `\nESTADO PENDENTE DE CONEXÃO DE TV: há poucos instantes a cliente enviou o código validado "${pendingTv.tvCode}" e perguntamos ${pendingTv.stage === 'need_app' ? 'qual é o aplicativo (Viki Pass ou iQIYI)' : 'qual é a marca da TV para o Viki Pass (Samsung, LG ou Android TV)'}. Verifique se a nova mensagem dela responde DIRETAMENTE a essa pergunta; se ela mudou de assunto, reclamou de problema ou está falando de outra coisa, retorne "action": "none"!\n`
     : '';
 
-  const prompt = `Você é a inteligência de autoatendimento da *EuDorama* analisando em profundidade o contexto completo da conversa no WhatsApp com a cliente *${firstName}* (${client.phone_number}).
+  const isOngoingChat = isOngoingConversationContext(ctx.lastMessageMinutesAgo, ctx.hasRecentGreeting);
+
+  const prompt = `Você é o atendimento super acolhedor, simpático e natural da *EuDorama* conversando no WhatsApp com a cliente *${firstName}* (${client.phone_number}).
 Hoje é ${new Date().toLocaleDateString('pt-BR')}. Etiquetas do chat: [${ctx.labels.join(', ') || 'nenhuma'}].${ctx.lastHumanAttendantMinutesAgo !== null ? ` Última mensagem de ATENDENTE HUMANO há ${ctx.lastHumanAttendantMinutesAgo} min.` : ''}
+Estado do diálogo agora: ${isOngoingChat ? 'CONVERSA JÁ EM ANDAMENTO (NÃO comece com "Oi, ' + firstName + '", "Olá, ' + firstName + '" nem saudações repetidas — responda direto na continuação natural do papo!)' : 'INÍCIO DE CONVERSA OU RETOMADA APÓS HORAS (pode usar uma saudação leve e simpática, sem parecer robô)'}.
 
 === APRENDIZADO CONTÍNUO DE CONTEXTO E DIRETRIZES ===
 ${formatClientLearningsPromptBlock()}
@@ -760,6 +790,12 @@ ${activeCredsDetailed}
 
 Acesso ao Painel EuDorama (para ver logins, senhas e lista de doramas no site):
 ${panelAccessInfo}
+
+=== CATÁLOGO E VALORES MENSAIS OFICIAIS DA EUDORAMA ===
+- *Viki Pass*: R$ 24,90/mês
+- *iQIYI*: R$ 19,90/mês
+- *WeTV, Kocowa+, DramaBox e Youku*: R$ 16,90/mês cada
+(Todos legendados em português, sem anúncios, funcionando no celular ou TV, com acesso garantido.)
 
 === MEIO DE PAGAMENTO OFICIAL DA EUDORAMA (PIX) ===
 - Chave Pix: CPF 02446198325
@@ -787,11 +823,11 @@ SUA MISSÃO: entender o contexto real da conversa e escolher EXATAMENTE UMA aç�
 4. "answer_account_question":
    - Quando o contexto mostrar que a cliente está perguntando sobre:
      (a) Quando terá que pagar / data de vencimento / renovação ou quais apps possui ativos (use os dados exatos acima);
-     (b) Valores de renovação dos planos dela (use os valores exatos listados acima);
+     (b) Quais aplicativos a EuDorama tem / valores dos planos ou renovação dela (use os valores exatos listados acima);
      (c) E-mail e senha de um app ativo junto com outra dúvida (somente dos apps ativos dela acima, NUNCA exponha credencial de app não ativo);
      (d) Como entrar / fazer login no painel *https://eudorama.com* (passe exatamente o link https://eudorama.com, os 4 últimos dígitos do WhatsApp dela e a senha cadastrada do painel ou instrução de criar na hora se estiver sem senha);
      (e) Meio de pagamento / chave PIX (informe a chave CPF *02446198325* no nome de *Orion Saimon Magalhães*, e diga que basta enviar o comprovante aqui mesmo após pagar).
-   - Escreva "replyText" de forma AMIGÁVEL, EDUCADA, OBJETIVA E DIRETA (máximo 5 linhas curtas, respondendo exatamente ao contexto sem citar dados de terceiros).
+   - TOM DE VOZ OBRIGATÓRIO para "replyText": seja super amigável, carinhosa e natural como uma pessoa real atendendo no WhatsApp — NUNCA soe como robô, NUNCA use frases engessadas ("Prezada", "Seguem seus dados abaixo", "Estou à disposição para eventuais dúvidas"), e SE O DIÁLOGO JÁ ESTIVER EM ANDAMENTO, NÃO repita "Oi, ${firstName}" / "Olá, ${firstName}"! Seja direta, clara e objetiva (até 6 linhas curtas).
 
 5. Campo "learnedContextHint":
    - Se você identificou na mensagem/conversa uma forma nova ou coloquial útil de como clientes perguntam algo (sem incluir nomes, telefones, senhas ou dados pessoais!), preencha uma regra genérica curta (ex: "Quando a cliente pergunta 'que dia acerto' ou 'dia do acerto', refere-se à data de vencimento/pagamento da assinatura"). Caso contrário, retorne null.
@@ -907,9 +943,12 @@ Responda APENAS JSON válido:
     const blocks = targetCreds.map(
       (c) => `🎬 *${c.serviceName}*\n📧 E-mail: \`${c.email}\`\n🔑 Senha: \`${c.password}\``
     );
+    const credIntro = isOngoingChat
+      ? `Aqui estão seus acessos certinhos: 🌸`
+      : `Oi, ${firstName}! Aqui estão os seus acessos certinhos: 🌸`;
     await replyPrivate(
       event,
-      `Olá, ${firstName}! Seguem seus dados de acesso ativos: 🌸\n\n${blocks.join('\n\n')}`
+      `${credIntro}\n\n${blocks.join('\n\n')}`
     );
     console.log(`[Privado IA] 🔑 Credenciais enviadas para ${client.client_name} (${targetCreds.length} apps).`);
     return true;

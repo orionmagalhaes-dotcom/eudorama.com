@@ -1901,7 +1901,7 @@ function buildAdminToolDeclarations(speakerName: 'Orion'): GeminiFunctionDeclara
     },
     {
       name: 'send_to_client',
-      description: 'Envia credenciais (em mensagens separadas fáceis de copiar e colar) OU uma mensagem personalizada diretamente no WhatsApp de uma cliente/número.',
+      description: 'Envia credenciais (em mensagens separadas fáceis de copiar e colar, lendo o contexto da conversa para não repetir saudações) OU uma mensagem personalizada diretamente no WhatsApp de uma cliente/número. Se for mandar custom_message, chame read_whatsapp_chat antes para adaptar o tom ao contexto da conversa.',
       parameters: {
         type: 'OBJECT',
         properties: {
@@ -2987,14 +2987,78 @@ async function executeAdminToolCall(
         return { ok: false, error: 'NO_CREDENTIAL', message: 'Qual aplicativo ou e-mail de credencial deseja enviar?' };
       }
 
+      // Lê o histórico recente da conversa com essa cliente para adaptar o tom e NÃO repetir "Olá, Fulana" em conversa em andamento
+      const transcript = getChatTranscript(targetPhone);
+      const nowMs = Date.now();
+      const lastMsg = transcript[transcript.length - 1] || null;
+      const lastMsgMinutesAgo = lastMsg ? Math.max(0, Math.round((nowMs - lastMsg.timestampMs) / 60_000)) : null;
+      const hasRecentGreeting = transcript.slice(-8).some(
+        (m) =>
+          m.fromMe &&
+          nowMs - m.timestampMs <= 6 * 3600 * 1000 &&
+          /^\s*(?:oi+|ol[aá]+|bom\s+dia|boa\s+tarde|boa\s+noite)\b/i.test(String(m.text || ''))
+      );
+      const isOngoingChat = hasRecentGreeting || (lastMsgMinutesAgo !== null && lastMsgMinutesAgo <= 180);
+
+      const appListLabel = credsToSend.map((c) => `*${c.appLabel}*`).join(', ');
+      let introMessage = credsToSend.length === 1
+        ? isOngoingChat
+          ? `Aqui está o seu acesso do *${credsToSend[0].appLabel}* (mandei o e-mail e a senha separados logo abaixo para você copiar e colar facinho): 🌸`
+          : `Oi${firstName ? `, ${firstName}` : ''}! Aqui está o seu acesso do *${credsToSend[0].appLabel}* (mandei o e-mail e a senha separados logo abaixo para você copiar e colar facinho): 🌸`
+        : isOngoingChat
+          ? `Aqui estão os seus acessos (${appListLabel}) — mandei o e-mail e a senha de cada um separados logo abaixo para ficar bem fácil de copiar: 🌸`
+          : `Oi${firstName ? `, ${firstName}` : ''}! Aqui estão os seus acessos (${appListLabel}) — mandei o e-mail e a senha de cada um separados logo abaixo para ficar bem fácil de copiar: 🌸`;
+
+      if (transcript.length > 0) {
+        try {
+          const recentCtx = transcript.slice(-10).map((m) => {
+            const who = m.fromMe ? 'EuDorama' : 'Cliente';
+            const content = [m.mediaLabel, m.text, m.aiSummary ? `[${m.aiSummary}]` : ''].filter(Boolean).join(' ').trim();
+            return `${who}: ${content.slice(0, 220)}`;
+          }).join('\n');
+
+          const introPrompt = `Você é o atendimento humano e super simpático da *EuDorama* no WhatsApp.
+Você vai enviar agora os dados de acesso (e-mail e senha em mensagens separadas logo abaixo) de: ${credsToSend.map((c) => c.appLabel).join(', ')}.
+${firstName ? `Nome da cliente: ${firstName}.` : ''}
+Conversa em andamento recentemente: ${isOngoingChat ? 'SIM' : 'NÃO'}.
+
+Últimas mensagens do chat:
+${recentCtx}
+
+Escreva APENAS 1 frase curta e natural (máximo 2 linhas) introduzindo o envio do(s) acesso(s) (avisando de forma leve que o e-mail e a senha estão separados logo abaixo para copiar fácil).
+Regras obrigatórias:
+- ${isOngoingChat ? 'NÃO comece com "Oi", "Olá", "Bom dia" nem com o nome da cliente — continue o assunto naturalmente!' : 'Pode cumprimentar com leveza e simpatia natural, sem soar como robô.'}
+- NÃO inclua o e-mail nem a senha nesta frase (eles serão enviados nas mensagens seguintes).
+- Retorne apenas o texto pronto para WhatsApp, sem aspas.`;
+
+          const aiIntro = await callGeminiWithFallback({
+            feature: 'privado_credenciais',
+            parts: [{ text: introPrompt }],
+            temperature: 0.4,
+            maxOutputTokens: 140,
+            jsonMode: false
+          });
+          const candidate = String(aiIntro.text || '').trim().replace(/^["']|["']$/g, '');
+          if (candidate && candidate.length >= 15 && candidate.length <= 280) {
+            introMessage = candidate;
+          }
+        } catch { }
+      }
+
+      const rIntro = await sendWhatsAppTextMessage(targetPhone, introMessage);
+      if (!rIntro.success) return { ok: false, error: 'SEND_FAILED', message: rIntro.error || 'Falha no envio WhatsApp' };
+
       for (const item of credsToSend) {
-        const intro = `Olá${firstName ? `, ${firstName}` : ''}! 🌸 Seguem os seus dados de acesso do *${item.appLabel}* (enviei o e-mail e a senha separados abaixo para você só tocar, copiar e colar facilmente):`;
-        const r1 = await sendWhatsAppTextMessage(targetPhone, intro);
-        if (!r1.success) return { ok: false, error: 'SEND_FAILED', message: r1.error || 'Falha no envio WhatsApp' };
-        await new Promise((r) => setTimeout(r, 550));
-        await sendWhatsAppTextMessage(targetPhone, String(item.email).trim());
-        await new Promise((r) => setTimeout(r, 550));
-        await sendWhatsAppTextMessage(targetPhone, String(item.password).trim());
+        if (credsToSend.length > 1) {
+          await new Promise((r) => setTimeout(r, 450));
+          await sendWhatsAppTextMessage(targetPhone, `🎬 *${item.appLabel}*`);
+        }
+        await new Promise((r) => setTimeout(r, 500));
+        const rEmail = await sendWhatsAppTextMessage(targetPhone, String(item.email).trim());
+        if (!rEmail.success) return { ok: false, error: 'SEND_FAILED', message: rEmail.error || 'Falha no envio do e-mail' };
+        await new Promise((r) => setTimeout(r, 500));
+        const rPass = await sendWhatsAppTextMessage(targetPhone, String(item.password).trim());
+        if (!rPass.success) return { ok: false, error: 'SEND_FAILED', message: rPass.error || 'Falha no envio da senha' };
       }
 
       return { ok: true, phone: formatBrazilianPhone(targetPhone), clientName: rawName || null, sentCredentials: credsToSend };
@@ -3811,7 +3875,8 @@ ${pendingAcompTxt}
 6. FINANÇA PESSOAL E RECEITAS EXTERNAS (WhatsApp Business ou número pessoal do Orion): sempre que Orion falar sobre gastos pessoais, contas a pagar, compras, gastos fixos ou não fixos, categorias, receitas fora do sistema (ex.: freelance), datas de pagar ou receber, marcar pago/recebido, ou pedir saldo pessoal/consolidado, use \`get_personal_finance\` e \`manage_personal_finance\`. Cataloge na categoria mais adequada (ou crie a categoria se pedida), identifique corretamente \`isFixed\` (fixo mensal vs avulso) e \`dueDate\`. Se Orion ensinar um hábito ou regra pessoal financeira, grave com \`manage_personal_finance(action="learn_rule", ruleText=...)\`.
 7. APRENDIZADO CONTÍNUO (Orion): sempre que o Orion ensinar uma nova regra, preferência de estilo ou correção geral do sistema (mesmo junto com outro pedido), chame \`manage_admin_learnings(mode="add", text=...)\` para gravar na memória permanente.
 8. Se \`acompanhar_review\` retornar \`formattedReport\`, repasse o relatório completo mantendo exatamente os números e rascunhos retornados.
-9. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
+9. ENVIO PARA CLIENTES (CONTEXTO E TOM HUMANO): sempre que Orion pedir via WhatsApp Business para enviar mensagem, e-mail ou login/senha para uma cliente (\`send_to_client\`), consulte primeiro o contexto recente da conversa com \`read_whatsapp_chat\` (quando mandar \`custom_message\`) para adaptar a resposta de forma super simpática, educada e natural — NUNCA pareça um robô e NUNCA comece com "Oi, Fulana" / "Olá, Fulana" se a conversa já estiver em andamento. No modo \`credentials\`, o envio já agrupa os apps com uma única introdução contextualizada e manda cada e-mail e senha separados sem repetir "Olá, Fulana" para cada aplicativo.
+10. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
 }
 
 function buildAdminHistoryContents(history: SelfChatTurn[], currentCleanText: string): GeminiContentMessage[] {
