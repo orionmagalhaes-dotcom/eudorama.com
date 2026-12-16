@@ -26,6 +26,9 @@ export const LEAD_WELCOME_MESSAGE = `Seja muito bem-vinda à *Comunidade EuDoram
 
 Este é o nosso cantinho especial com clientes e amigas dorameiras para conversar e trocar recomendações! 🍿💬
 
+👉 Entre no nosso grupo do WhatsApp por este link:
+https://chat.whatsapp.com/BQajwUEVnSxAHJXzrKJTZ9
+
 Ainda não maratona com a gente? Confira nossos planos mensais (sem anúncios, legendados em português, no celular ou TV e com acesso garantido):
 
 🌸 *Viki:* R$ 24,90
