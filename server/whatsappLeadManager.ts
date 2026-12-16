@@ -22,18 +22,14 @@ import {
 const supabase = getServerSupabase();
 const LEADS_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-leads.json');
 
-export const LEAD_WELCOME_MESSAGE = `Oi! Tudo bem? Seja muito bem-vinda à *EuDorama*! 💖✨
-
-Aqui você encontra os melhores aplicativos de doramas (sem anúncios, legendados em português, no celular ou TV e com acesso garantido):
-
-🌸 *Viki:* R$ 24,90/mês
-🌸 *iQIYI:* R$ 19,90/mês
-🌸 *WeTV, Kocowa, DramaBox e Youku:* R$ 16,90/mês cada
-
-Também temos nosso grupo no WhatsApp com clientes e amigas dorameiras para conversar e trocar recomendações! 🍿💬
-👉 https://chat.whatsapp.com/BQajwUEVnSxAHJXzrKJTZ9
-
-Qual aplicativo ou dorama você tem interesse em assistir? Estou por aqui para te ajudar! ❤️`;
+export const LEAD_WELCOME_MESSAGE = `Oi! Tudo bem? 😊 Seja muito bem-vinda à *Comunidade EuDorama*!
+Por aqui você garante seu acesso aos melhores apps de doramas com legendas em português, sem anúncios e com suporte rápido no WhatsApp:
+🎬 *Viki:* R$ 24,90/mês
+🎬 *iQIYI:* R$ 19,90/mês
+🎬 *WeTV, Kocowa, DramaBox e Youku:* R$ 16,90/mês (cada)
+Se quiser conhecer melhor antes de assinar, entra no nosso grupo gratuito no WhatsApp! Lá tem várias clientes e dorameiras trocando dicas e você pode tirar dúvidas direto com quem já assina e confia no nosso trabalho 👇
+https://chat.whatsapp.com/BQajwUEVnSxAHJXzrKJTZ9
+Qual app você tem interesse em assistir hoje? 💕`;
 
 export const LEAD_STEP1_MESSAGE = `Olá! Tudo bem?☺️
 

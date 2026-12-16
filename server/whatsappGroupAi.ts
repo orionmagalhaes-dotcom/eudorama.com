@@ -12,17 +12,13 @@ import { getLeadsNotPurchasedList } from './whatsappLeadManager.ts';
 import { callGeminiWithFallback, getGeminiApiKey } from './geminiClient.ts';
 import { isAuthorizedAdminPhone, isBlockedAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 
-export const GROUP_WELCOME_TEMPLATE = `Oi, {nome}! Seja muito bem-vinda à *Comunidade EuDorama*! 💖✨
-
-Este é o nosso cantinho especial com clientes e amigas dorameiras para conversar e trocar recomendações! 🍿💬
-
-Ainda não maratona com a gente? Confira nossos planos mensais (sem anúncios, legendados em português, no celular ou TV e com acesso garantido):
-
-🌸 *Viki:* R$ 24,90
-🌸 *iQIYI:* R$ 19,90
-🌸 *WeTV, Kocowa, DramaBox e Youku:* R$ 16,90 cada
-
-Há mais de 3 anos conectando você às suas histórias favoritas! Para ativar seu plano ou tirar dúvidas, chame um admin no privado. ❤️`;
+export const GROUP_WELCOME_TEMPLATE = `Seja muito bem-vinda à *Comunidade EuDorama*, {nome}! 💕✨
+Aqui você encontra várias amigas dorameiras e clientes trocando dicas, recomendações e falando sobre os lançamentos do momento! 🎬🍿
+Se você também quiser garantir seu acesso mensal sem anúncios e com legendas em português, trabalhamos com:
+• *Viki:* R$ 24,90/mês
+• *iQIYI:* R$ 19,90/mês
+• *WeTV, Kocowa, DramaBox e Youku:* R$ 16,90/mês (cada)
+Fique à vontade para interagir e, se quiser assinar ou tirar dúvidas, é só me chamar no privado! 🥰`;
 
 const WELCOME_DEDUP_TTL_MS = 5 * 60 * 1000;
 const recentGroupWelcomes = new Map<string, number>();
@@ -168,8 +164,19 @@ async function handleGroupParticipantJoin(event: GroupParticipantJoinEvent): Pro
   await new Promise((resolve) => setTimeout(resolve, 1800));
 
   const resolved = await resolveJoiningWhatsAppName(event);
-  const welcomeText = formatGroupWelcomeMessage(resolved.displayToken);
-  const sent = await replyToGroupMessage(event.groupJid, welcomeText, undefined, resolved.mentions);
+  const mentionJid = String(event.mentionJid || event.participantJid || '').trim();
+  const mentionUser = mentionJid.split('@')[0].split(':')[0].trim();
+  const mentions = resolved.mentions?.length
+    ? resolved.mentions
+    : mentionJid
+      ? [mentionJid]
+      : undefined;
+  const displayWithMention =
+    mentionUser && !resolved.displayToken.startsWith('@') && resolved.displayToken !== 'Dorameira'
+      ? `${resolved.displayToken} (@${mentionUser})`
+      : resolved.displayToken;
+  const welcomeText = formatGroupWelcomeMessage(displayWithMention);
+  const sent = await replyToGroupMessage(event.groupJid, welcomeText, undefined, mentions);
 
   if (sent.success) {
     console.log(
