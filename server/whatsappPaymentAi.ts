@@ -1,8 +1,11 @@
+import fs from 'fs';
+import path from 'path';
 import { getServerSupabase } from './supabaseServer.ts';
 import { isAuthorizedAdminPhone, isBlockedAiPhone, mentionsNonMonthlyPlan } from './adminAccess.ts';
 import {
   applyChatLabelByName,
   applyMessageLabelByName,
+  getChatLabelsForContact,
   getChatTranscript,
   getPhoneDigitsVariants,
   hasChatOrMessageLabel,
@@ -16,7 +19,7 @@ import {
 import { getServicePrice } from '../services/pricingConfig.ts';
 import { callGeminiWithFallback, getGeminiApiKey } from './geminiClient.ts';
 import { markLeadAsConverted } from './whatsappLeadManager.ts';
-import { notifyAdminPaymentSplit } from './whatsappAdminSelfAi.ts';
+import { notifyAdminPaymentSplit, notifyAdminPromoPaymentPending } from './whatsappAdminSelfAi.ts';
 
 const supabase = getServerSupabase();
 
@@ -124,6 +127,152 @@ type RenewedSubWithCred = ClientSubItem & {
 
 const pendingPaymentSelections = new Map<string, PendingPaymentSelection>();
 const processedReceiptKeys = new Set<string>();
+
+const PENDING_PROMO_FILE = path.resolve(process.cwd(), 'artifacts', 'pending-promo-approvals.json');
+
+export type PendingPromoApproval = {
+  id: number;
+  clientId: string | null;
+  isNewClient: boolean;
+  clientName: string;
+  phoneDigits: string;
+  formattedPhone: string;
+  jid: string;
+  amount: number;
+  recipientName: string | null;
+  paidToWrongRecipient: boolean;
+  receiptMessageId?: string;
+  promoLabels: string[];
+  reason: string;
+  existingSubs: Array<{
+    serviceName: string;
+    canonicalKey: string;
+    expiryBr: string;
+    daysRemaining: number;
+  }>;
+  createdAt: string;
+  status: 'pending' | 'completed';
+};
+
+let pendingPromoStore: { nextId: number; items: PendingPromoApproval[] } | null = null;
+
+function loadPendingPromoStore(): { nextId: number; items: PendingPromoApproval[] } {
+  if (pendingPromoStore) return pendingPromoStore;
+  try {
+    if (fs.existsSync(PENDING_PROMO_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(PENDING_PROMO_FILE, 'utf-8'));
+      if (parsed && Array.isArray(parsed.items)) {
+        pendingPromoStore = {
+          nextId: Number(parsed.nextId) || (parsed.items.reduce((m: number, x: any) => Math.max(m, Number(x?.id) || 0), 0) + 1),
+          items: parsed.items
+        };
+        return pendingPromoStore;
+      }
+    }
+  } catch { }
+  pendingPromoStore = { nextId: 1, items: [] };
+  return pendingPromoStore;
+}
+
+function savePendingPromoStore() {
+  if (!pendingPromoStore) return;
+  try {
+    const dir = path.dirname(PENDING_PROMO_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    // Mantém histórico recente (até 100 itens)
+    pendingPromoStore.items = pendingPromoStore.items.slice(-100);
+    const tmp = `${PENDING_PROMO_FILE}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(pendingPromoStore, null, 2), 'utf-8');
+    fs.renameSync(tmp, PENDING_PROMO_FILE);
+  } catch { }
+}
+
+function normalizePromoLabelToken(label: string): string {
+  return String(label || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+export function isPromoLabelName(label: string): boolean {
+  const norm = normalizePromoLabelToken(label);
+  if (!norm) return false;
+  return (
+    norm === 'promocao' ||
+    norm === 'promocao cliente' ||
+    norm === 'promo cliente' ||
+    norm === 'promo' ||
+    norm.startsWith('promocao ')
+  );
+}
+
+export function shouldBlockAutoRenewalForPromo(params: {
+  labels: string[];
+  gameProgress?: Record<string, any> | null;
+}): { required: boolean; matchedLabels: string[]; reason: string } {
+  const matchedLabels = Array.from(
+    new Set((params.labels || []).filter((lbl) => isPromoLabelName(lbl)))
+  );
+  if (matchedLabels.length > 0) {
+    return {
+      required: true,
+      matchedLabels,
+      reason: `Etiqueta(s) de promoção no WhatsApp: ${matchedLabels.join(', ')}`
+    };
+  }
+
+  const gp = params.gameProgress || {};
+  if (
+    gp._promo_manual_approval_locked ||
+    gp._promo_3m_plan ||
+    gp._reactivation_plan?.startedAt ||
+    gp._reactivation_campaign_sent_at ||
+    gp._reactivation_step2_sent_at ||
+    gp._reactivation_step3_sent_at ||
+    gp._client_promo_plan?.sentAt ||
+    gp._client_promo_sent_at
+  ) {
+    return {
+      required: true,
+      matchedLabels: [],
+      reason: 'Cliente vinculada a campanha/etiqueta de promoção (bloqueio permanente de renovação automática)'
+    };
+  }
+
+  return { required: false, matchedLabels: [], reason: '' };
+}
+
+export function hasPromoManualApprovalRequirement(
+  client: any | null,
+  phoneDigits: string,
+  jid?: string
+): { required: boolean; matchedLabels: string[]; reason: string } {
+  const labelCandidates = new Set<string>();
+  for (const ref of [jid, phoneDigits, client?.phone_number]) {
+    if (!ref) continue;
+    for (const lbl of getChatLabelsForContact(String(ref))) {
+      labelCandidates.add(lbl);
+    }
+    for (const checkName of ['Promoção', 'Promoção Cliente', 'promo cliente', 'promocao']) {
+      if (hasChatOrMessageLabel(String(ref), checkName)) {
+        labelCandidates.add(checkName);
+      }
+    }
+  }
+  return shouldBlockAutoRenewalForPromo({
+    labels: Array.from(labelCandidates),
+    gameProgress: client?.game_progress || null
+  });
+}
+
+export function getPendingPromoApprovals(): PendingPromoApproval[] {
+  const store = loadPendingPromoStore();
+  const cutoffMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
+  return store.items.filter(
+    (item) => item.status === 'pending' && new Date(item.createdAt).getTime() >= cutoffMs
+  );
+}
 
 function getPendingKeys(phoneDigits: string, jid?: string, clientId?: string): string[] {
   const keys = new Set<string>();
@@ -333,11 +482,11 @@ async function renewClientSubscriptions(
     } else {
       const parts = subs[item.index].split('|');
       serviceName = parts[0];
-      months = parseInt(parts[3] || '1') || 1;
+      months = item.duration || parseInt(parts[3] || '1') || 1;
       const currentExpiry = calculateExpiry(parts[1], months);
       const daysSinceExpiry = -getDaysRemaining(currentExpiry);
 
-      // Se venceu há mais de 15 dias, renova a partir de hoje; caso contrário, mantém o ciclo somando 30 dias
+      // Se venceu há mais de 15 dias, renova a partir de hoje; caso contrário, mantém o ciclo somando 30 dias * duração
       const nextStart = daysSinceExpiry > 15 ? now : currentExpiry;
       const nextIso = nextStart.toISOString();
       const paidNowIso = now.toISOString();
@@ -452,7 +601,8 @@ function buildFriendlyThankYou(
   renewedItems: RenewedSubWithCred[],
   amount: number,
   paidToWrongRecipient?: boolean,
-  recipientName?: string | null
+  recipientName?: string | null,
+  includeUpsell: boolean = true
 ): string {
   const firstName = String(client.client_name || 'Dorameira').trim().split(' ')[0];
   const amountFmt = `R$ ${amount.toFixed(2).replace('.', ',')}`;
@@ -468,7 +618,7 @@ function buildFriendlyThankYou(
     ...parseClientSubscriptions(client).map((s) => s.canonicalKey),
     ...renewedItems.map((r) => r.canonicalKey)
   ]);
-  const missingApps = ALL_STANDARD_APPS.filter((a) => !ownedKeys.has(a.canonicalKey));
+  const missingApps = includeUpsell ? ALL_STANDARD_APPS.filter((a) => !ownedKeys.has(a.canonicalKey)) : [];
   const subtleUpsell =
     missingApps.length > 0
       ? `\n\n✨ _Caso algum dia tenha interesse em conhecer outros apps que ainda não estão na sua conta (sem compromisso):_\n${missingApps
@@ -477,7 +627,7 @@ function buildFriendlyThankYou(
       : '';
   const wrongRecipientNotice = buildWrongRecipientNotice(paidToWrongRecipient, recipientName);
 
-  return `Pagamento de *${amountFmt}* confirmado com sucesso, ${firstName}! 🎉💜\n\nSua conta já foi atualizada automaticamente e aqui estão seus dados de acesso:\n\n${lines.join('\n\n')}${wrongRecipientNotice}\n\nMuito obrigado pela confiança e preferência de sempre! Qualquer coisa é só me chamar por aqui. Bom dorama! 🌸🍿✨${subtleUpsell}`;
+  return `Pagamento de *${amountFmt}* confirmado com sucesso, ${firstName}! 🎉💜\n\nSua conta já foi atualizada e aqui estão seus dados de acesso:\n\n${lines.join('\n\n')}${wrongRecipientNotice}\n\nMuito obrigado pela confiança e preferência de sempre! Qualquer coisa é só me chamar por aqui. Bom dorama! 🌸🍿✨${subtleUpsell}`;
 }
 
 function isPromotionalPayment(client: any, renewedItems: RenewedSubWithCred[], amount: number): boolean {
@@ -498,22 +648,6 @@ async function finalizePaymentReplyAndNotify(
   paidToWrongRecipient?: boolean
 ) {
   const isPromotional = isPromotionalPayment(client, renewedItems, amount);
-  const gp = client?.game_progress || {};
-  const boughtPromo =
-    isPromotional ||
-    Boolean(gp._promo_3m_plan) ||
-    Boolean(gp._client_promo_plan?.sentAt) ||
-    Boolean(gp._reactivation_plan?.startedAt) ||
-    renewedItems.some((r) => r.isNewAddition);
-
-  if (boughtPromo) {
-    const ref = event.jid || client.phone_number;
-    for (const promoLabel of ['Promoção', 'Promoção Cliente', 'promo cliente']) {
-      if (hasChatOrMessageLabel(ref, promoLabel) || (client.phone_number && hasChatOrMessageLabel(client.phone_number, promoLabel))) {
-        await removeChatLabelByName(ref, promoLabel);
-      }
-    }
-  }
 
   await replyPrivate(event, buildFriendlyThankYou(client, renewedItems, amount, paidToWrongRecipient, recipientName));
 
@@ -775,17 +909,83 @@ JSON: {"isValidReceipt": boolean, "recipientName": string|null, "recipientCpf": 
     `[Pagamento IA] 🧾 Comprovante (${hasPdf ? 'PDF' : 'IMG'}) | valor=R$${amount} | recebedor="${recipientName || '?'}" | orion=${isOrionRecipient} | wrongRecipient=${paidToWrongRecipient}`
   );
 
-  const makeNewSubItem = (serviceName: string, canonicalKey: string, expectedPrice: number): ClientSubItem => ({
+  const makeNewSubItem = (
+    serviceName: string,
+    canonicalKey: string,
+    expectedPrice: number,
+    duration: number = 1
+  ): ClientSubItem => ({
     index: -1,
     serviceName,
     canonicalKey,
     startDate: now.toISOString(),
-    duration: 1,
-    expiryDate: calculateExpiry(now.toISOString(), 1),
-    daysRemaining: 30,
+    duration,
+    expiryDate: calculateExpiry(now.toISOString(), duration),
+    daysRemaining: duration * 30,
     expectedPrice,
     isNewAddition: true
   });
+
+  // ═══════════════════════════════════════════════════
+  // REGRA OBRIGATÓRIA DE PROMOÇÃO ("promoção" / "promoção cliente"):
+  // NUNCA renova automaticamente (independente do valor ou se passaram 2+ meses).
+  // Envia mensagem ao Orion informando o pagamento, valor e apps atuais para ele responder
+  // o que renovar/acrescentar, e só então atualiza e envia UMA única mensagem à cliente.
+  // ═══════════════════════════════════════════════════
+  const promoReq = hasPromoManualApprovalRequirement(client, event.phoneDigits, event.jid);
+  if (promoReq.required) {
+    if (client && !client.game_progress?._promo_manual_approval_locked) {
+      try {
+        await supabase
+          .from('clients')
+          .update({
+            game_progress: {
+              ...(client.game_progress || {}),
+              _promo_manual_approval_locked: true,
+              _promo_locked_since: now.toISOString()
+            }
+          })
+          .eq('id', client.id);
+      } catch { }
+    }
+
+    const parsedSubs = client ? parseClientSubscriptions(client) : [];
+    const displayName = client
+      ? formatClientDisplayName(client.client_name || '')
+      : formatClientDisplayName(String(parsed.payerName || event.pushName || 'Cliente WhatsApp'));
+    const store = loadPendingPromoStore();
+    const approval: PendingPromoApproval = {
+      id: store.nextId++,
+      clientId: client?.id || null,
+      isNewClient: !client,
+      clientName: displayName,
+      phoneDigits: event.phoneDigits,
+      formattedPhone: formatBrazilianPhone(client?.phone_number || event.phoneDigits),
+      jid: event.jid,
+      amount,
+      recipientName,
+      paidToWrongRecipient,
+      receiptMessageId,
+      promoLabels: promoReq.matchedLabels,
+      reason: promoReq.reason,
+      existingSubs: parsedSubs.map((s) => ({
+        serviceName: s.serviceName,
+        canonicalKey: s.canonicalKey,
+        expiryBr: formatExpiryShort(s.expiryDate),
+        daysRemaining: s.daysRemaining
+      })),
+      createdAt: now.toISOString(),
+      status: 'pending'
+    };
+    store.items.push(approval);
+    savePendingPromoStore();
+
+    await notifyAdminPromoPaymentPending(approval);
+    console.log(
+      `[Pagamento IA] 🏷️⏳ Pagamento R$${amount} de ${displayName} bloqueado para renovação automática (${promoReq.reason}). Aguardando definição do Orion (#${approval.id}).`
+    );
+    return true;
+  }
 
   // ═══════════════════════════════════════════════════
   // CASO 1: CLIENTE NOVO (ainda não existe em clients)
@@ -987,7 +1187,8 @@ async function handlePrivatePaymentEvent(event: IncomingWhatsAppMessageEvent): P
   }
 
   const client = await findClientByPhone(event.phoneDigits);
-  if (client) {
+  const isPromoAccount = client ? hasPromoManualApprovalRequirement(client, event.phoneDigits, event.jid).required : false;
+  if (client && !isPromoAccount) {
     const subs = parseClientSubscriptions(client);
     if (subs.length > 0 && subs.every((s) => s.duration > 1)) {
       console.log(`[Pagamento IA] 🤫 Cliente ${client.client_name} possui apenas contas não mensais — permanecendo em silêncio.`);
@@ -1003,6 +1204,209 @@ async function handlePrivatePaymentEvent(event: IncomingWhatsAppMessageEvent): P
   if (event.text) {
     await handlePendingDisambiguationReply(event, client);
   }
+}
+
+export async function resolvePendingPromoApproval(params: {
+  approvalId?: number;
+  clientName?: string;
+  phoneNumber?: string;
+  phoneSuffix?: string;
+  apps: string[];
+  durationMonths?: number;
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  message?: string;
+  choices?: Array<{ id: number; clientName: string; phone: string; amount: number; createdAt: string }>;
+  approvalId?: number;
+  clientName?: string;
+  phone?: string;
+  amount?: number;
+  appliedApps?: Array<{ serviceName: string; action: 'renewed' | 'added'; expiryBr: string; email?: string; password?: string }>;
+}> {
+  const store = loadPendingPromoStore();
+  const pendingList = getPendingPromoApprovals();
+  if (pendingList.length === 0) {
+    return {
+      ok: false,
+      error: 'NOT_FOUND',
+      message: 'Não há nenhum pagamento promocional pendente aguardando definição no momento.'
+    };
+  }
+
+  const rawApps = Array.isArray(params.apps) ? params.apps : [];
+  const requestedKeys = Array.from(new Set(rawApps.map((a) => getCanonicalServiceKey(a)).filter(Boolean)));
+  if (requestedKeys.length === 0) {
+    return {
+      ok: false,
+      error: 'MISSING_APPS',
+      message: 'Informe qual ou quais aplicativos devo renovar ou acrescentar (ex: Viki, iQIYI, WeTV, Kocowa, DramaBox, Youku).'
+    };
+  }
+
+  let matched: PendingPromoApproval[] = pendingList;
+  if (typeof params.approvalId === 'number' && params.approvalId > 0) {
+    matched = pendingList.filter((p) => p.id === params.approvalId);
+  } else if (params.phoneNumber || params.phoneSuffix || params.clientName) {
+    const phoneDigits = String(params.phoneNumber || '').replace(/\D/g, '');
+    const suffix = String(params.phoneSuffix || '').replace(/\D/g, '');
+    const nameQuery = String(params.clientName || '').trim().toLowerCase();
+    matched = pendingList.filter((p) => {
+      if (phoneDigits && getPhoneDigitsVariants(p.phoneDigits).some((v) => getPhoneDigitsVariants(phoneDigits).includes(v))) {
+        return true;
+      }
+      if (suffix && p.phoneDigits.endsWith(suffix)) return true;
+      if (nameQuery && p.clientName.toLowerCase().includes(nameQuery)) return true;
+      return false;
+    });
+  } else if (pendingList.length === 1) {
+    matched = [pendingList[0]];
+  }
+
+  if (matched.length === 0) {
+    return {
+      ok: false,
+      error: 'NOT_FOUND',
+      message: 'Nenhum pagamento promocional pendente corresponde a essa cliente/ID.',
+      choices: pendingList.map((p) => ({
+        id: p.id,
+        clientName: p.clientName,
+        phone: p.formattedPhone,
+        amount: p.amount,
+        createdAt: p.createdAt
+      }))
+    };
+  }
+
+  if (matched.length > 1) {
+    return {
+      ok: false,
+      error: 'MULTIPLE_PENDING',
+      message: 'Existem múltiplos pagamentos promocionais aguardando definição. Informe o ID (#) ou nome/telefone exato.',
+      choices: matched.map((p) => ({
+        id: p.id,
+        clientName: p.clientName,
+        phone: p.formattedPhone,
+        amount: p.amount,
+        createdAt: p.createdAt
+      }))
+    };
+  }
+
+  const approval = matched[0];
+  let client: any = null;
+  if (approval.clientId) {
+    const { data } = await supabase
+      .from('clients')
+      .select('id,client_name,phone_number,subscriptions,duration_months,deleted,game_progress,manual_credentials')
+      .eq('id', approval.clientId)
+      .maybeSingle();
+    client = data || null;
+  }
+  if (!client && approval.phoneDigits) {
+    client = await findClientByPhone(approval.phoneDigits);
+  }
+  if (!client) {
+    client = await createNewClientRecord(approval.phoneDigits, approval.clientName);
+    await removeChatLabelByName(approval.jid, 'lead-1');
+    await removeChatLabelByName(approval.jid, 'lead-2');
+  }
+
+  // Garante bloqueio permanente de promo mesmo após 2+ meses
+  const currentGp = { ...(client.game_progress || {}) };
+  if (!currentGp._promo_manual_approval_locked) {
+    currentGp._promo_manual_approval_locked = true;
+    currentGp._promo_locked_since = currentGp._promo_locked_since || new Date().toISOString();
+    client.game_progress = currentGp;
+  }
+
+  const existingSubs = parseClientSubscriptions(client);
+  const overrideDuration =
+    typeof params.durationMonths === 'number' && params.durationMonths >= 1
+      ? Math.round(params.durationMonths)
+      : undefined;
+  const now = new Date();
+  const itemsToApply: ClientSubItem[] = [];
+
+  for (const key of requestedKeys) {
+    const catalogApp = ALL_STANDARD_APPS.find((a) => a.canonicalKey === key);
+    const existing = existingSubs.find((s) => s.canonicalKey === key);
+    if (existing) {
+      itemsToApply.push({
+        ...existing,
+        duration: overrideDuration || existing.duration || 1,
+        isNewAddition: false
+      });
+    } else if (catalogApp) {
+      const dur = overrideDuration || 1;
+      itemsToApply.push({
+        index: -1,
+        serviceName: catalogApp.serviceName,
+        canonicalKey: catalogApp.canonicalKey,
+        startDate: now.toISOString(),
+        duration: dur,
+        expiryDate: calculateExpiry(now.toISOString(), dur),
+        daysRemaining: dur * 30,
+        expectedPrice: catalogApp.price,
+        isNewAddition: true
+      });
+    }
+  }
+
+  if (itemsToApply.length === 0) {
+    return { ok: false, error: 'INVALID_APPS', message: 'Nenhum aplicativo válido foi reconhecido na solicitação.' };
+  }
+
+  const renewed = await renewClientSubscriptions(client, itemsToApply, approval.receiptMessageId, approval.jid);
+
+  // Envia UMA ÚNICA mensagem à cliente informando os apps, credenciais e agradecendo
+  const singleMessage = buildFriendlyThankYou(
+    client,
+    renewed,
+    approval.amount,
+    approval.paidToWrongRecipient,
+    approval.recipientName,
+    false
+  );
+  const sendTarget = approval.phoneDigits || client.phone_number || approval.jid;
+  const sendRes = await sendWhatsAppTextMessage(sendTarget, singleMessage);
+  if (!sendRes.success) {
+    return {
+      ok: false,
+      error: 'SEND_FAILED',
+      message: `Conta atualizada, mas falhou ao enviar WhatsApp para a cliente: ${sendRes.error || 'erro desconhecido'}`
+    };
+  }
+
+  try {
+    const appList = renewed.map((r) => `${r.serviceName} (${r.isNewAddition ? 'novo' : 'renovado'})`).join(', ');
+    await supabase.from('history_logs').insert({
+      action: 'Assinatura Promo Definida pelo Orion',
+      details: `${client.client_name || approval.clientName} (${approval.formattedPhone}) - Apps: ${appList} - Valor: R$ ${approval.amount.toFixed(2).replace('.', ',')}`
+    });
+  } catch { }
+
+  approval.status = 'completed';
+  savePendingPromoStore();
+
+  console.log(
+    `[Pagamento IA] ✅ Pagamento promo #${approval.id} definido pelo Orion para ${approval.clientName}: ${renewed.map((r) => r.serviceName).join(', ')}`
+  );
+
+  return {
+    ok: true,
+    approvalId: approval.id,
+    clientName: client.client_name || approval.clientName,
+    phone: approval.formattedPhone,
+    amount: approval.amount,
+    appliedApps: renewed.map((r) => ({
+      serviceName: r.serviceName,
+      action: r.isNewAddition ? 'added' : 'renewed',
+      expiryBr: formatExpiryShort(r.expiryDate),
+      email: r.email,
+      password: r.password
+    }))
+  };
 }
 
 export function initWhatsAppPaymentAi() {

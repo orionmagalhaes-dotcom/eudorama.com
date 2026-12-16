@@ -6,12 +6,15 @@ import {
   applyChatLabelByName,
   removeChatLabelByName,
   deleteWhatsAppChat,
+  getAllActiveLabelsWithContacts,
   getJidsWithChatLabel,
   getPhoneDigitsVariants,
   getWhatsAppStatus,
+  hasChatOrMessageLabel,
   isAutomationPausedForContact,
   registerIncomingMessageHandler,
   replyToGroupMessage,
+  resolveLidToPhoneDigits,
   sendWhatsAppTextMessage,
   type IncomingWhatsAppMessageEvent
 } from './whatsappService.ts';
@@ -207,9 +210,64 @@ async function getAllClientPhoneVariants(forceRefresh = false): Promise<Set<stri
   return cachedClientPhoneSet?.variants || variants;
 }
 
-function isKnownClientPhone(phoneDigits: string, clientVariants: Set<string>): boolean {
-  if (!phoneDigits) return false;
-  return getPhoneDigitsVariants(phoneDigits).some((v) => clientVariants.has(v));
+const ACTIVE_CLIENT_SIGNAL_LABELS = [
+  'Pago viki',
+  'Pago IQIYI',
+  'Pago Kocowa',
+  'Pago Dramabox',
+  'Pago WeTV',
+  'Pago Youku',
+  'Cobrança',
+  'Cobranças',
+  'Promoção Cliente',
+  'promo cliente'
+];
+
+function resolveLeadPhoneCandidates(phoneOrJid: string, extraJid?: string): string[] {
+  const variants = new Set<string>();
+  for (const raw of [phoneOrJid, extraJid]) {
+    const str = String(raw || '').trim();
+    if (!str) continue;
+    for (const v of getPhoneDigitsVariants(str)) variants.add(v);
+    const digits = str.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (str.endsWith('@lid') || (digits.length >= 14 && !digits.startsWith('55'))) {
+      const resolved = resolveLidToPhoneDigits(digits);
+      if (resolved) {
+        for (const v of getPhoneDigitsVariants(resolved)) variants.add(v);
+      }
+    }
+  }
+  return Array.from(variants);
+}
+
+function isKnownClientPhone(phoneDigits: string, clientVariants: Set<string>, extraJid?: string): boolean {
+  const candidates = resolveLeadPhoneCandidates(phoneDigits, extraJid);
+  if (candidates.length === 0) return false;
+  return candidates.some((v) => clientVariants.has(v));
+}
+
+function hasActiveClientSignals(phoneDigits: string, extraJid?: string): boolean {
+  for (const ref of [phoneDigits, extraJid]) {
+    if (!ref) continue;
+    for (const lbl of ACTIVE_CLIENT_SIGNAL_LABELS) {
+      if (hasChatOrMessageLabel(ref, lbl)) return true;
+    }
+  }
+  return false;
+}
+
+async function stripLeadLabelsSafe(jidOrPhone: string) {
+  if (!jidOrPhone) return;
+  try {
+    await removeChatLabelByName(jidOrPhone, 'lead-1');
+    await removeChatLabelByName(jidOrPhone, 'lead-2');
+  } catch { }
+}
+
+async function checkIsKnownOrActiveClientLive(phoneDigits: string, jid?: string): Promise<boolean> {
+  if (hasActiveClientSignals(phoneDigits, jid)) return true;
+  const freshVariants = await getAllClientPhoneVariants(true);
+  return isKnownClientPhone(phoneDigits, freshVariants, jid);
 }
 
 function findLeadByEvent(phoneDigits: string, jid: string): WhatsAppLeadRecord | null {
@@ -243,7 +301,9 @@ async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent):
   if (!event.fromMe && (isAuthorizedAdminPhone(event.phoneDigits) || isBlockedAiPhone(event.phoneDigits))) return;
   loadLeadsFromFile();
   const clientVariants = await getAllClientPhoneVariants();
-  const knownClient = isKnownClientPhone(event.phoneDigits, clientVariants);
+  const knownClient =
+    isKnownClientPhone(event.phoneDigits, clientVariants, event.jid) ||
+    hasActiveClientSignals(event.phoneDigits, event.jid);
   const existingLead = findLeadByEvent(event.phoneDigits, event.jid);
 
   if (knownClient) {
@@ -314,12 +374,12 @@ async function handleIncomingWhatsAppEvent(event: IncomingWhatsAppMessageEvent):
           if (!latestLead || latestLead.stage !== 'lead-1' || latestLead.lastOutgoingAt) return;
           if (isAutomationPausedForContact(event.phoneDigits, event.jid)) return;
 
-          const latestClients = await getAllClientPhoneVariants(true);
-          if (isKnownClientPhone(event.phoneDigits, latestClients)) {
+          if (await checkIsKnownOrActiveClientLive(event.phoneDigits, event.jid)) {
             latestLead.stage = 'converted';
             latestLead.updatedAt = new Date().toISOString();
             leadsMap.set(latestLead.id, latestLead);
             saveLeadsToFile();
+            await stripLeadLabelsSafe(event.jid || event.phoneDigits);
             return;
           }
 
@@ -359,42 +419,64 @@ export function initWhatsAppLeadListener() {
   registerIncomingMessageHandler(handleIncomingWhatsAppEvent);
 }
 
-function syncLabeledLeadsFromWhatsApp(): boolean {
+function syncLabeledLeadsFromWhatsApp(clientVariants?: Set<string>): boolean {
   let added = false;
   const nowIso = new Date().toISOString();
-  const pairs: Array<{ label: string; stage: 'lead-1' | 'lead-2' }> = [
-    { label: 'lead-1', stage: 'lead-1' },
-    { label: 'lead-2', stage: 'lead-2' }
-  ];
-  for (const { label, stage } of pairs) {
-    for (const jid of getJidsWithChatLabel(label)) {
-      if (!jid || jid.endsWith('@g.us')) continue;
-      const phoneDigits = jid.split('@')[0].split(':')[0].replace(/\D/g, '');
-      if (phoneDigits.length < 8) continue;
-      if (findLeadByEvent(phoneDigits, jid)) continue;
-      const leadId = normalizeLeadPhone(phoneDigits, jid);
-      leadsMap.set(leadId, {
-        id: leadId,
-        phoneNumber: phoneDigits,
-        jid,
-        name: phoneDigits,
-        stage,
-        firstMessageAt: nowIso,
-        lastIncomingAt: nowIso,
-        lastOutgoingAt: null,
-        lastMessageText: '',
-        step1DueAt: nowIso,
-        step1SentAt: stage === 'lead-2' ? nowIso : null,
-        step2DueAt: stage === 'lead-2' ? nowIso : null,
-        step2SentAt: null,
-        deleteDueAt: null,
-        chatDeletedAt: null,
-        repliedAfterFollowup: false,
-        updatedAt: nowIso
-      });
-      added = true;
+  const activeGroups = getAllActiveLabelsWithContacts();
+
+  const processContact = (jid: string, rawPhoneDigits: string, stage: 'lead-1' | 'lead-2') => {
+    if (!jid || jid.endsWith('@g.us')) return;
+    let phoneDigits = rawPhoneDigits || jid.split('@')[0].split(':')[0].replace(/\D/g, '');
+    if (jid.endsWith('@lid')) {
+      const resolved = resolveLidToPhoneDigits(phoneDigits);
+      if (resolved) phoneDigits = resolved.startsWith('55') ? resolved : `55${resolved}`;
+    }
+    if (phoneDigits.length < 8) return;
+    if (clientVariants && isKnownClientPhone(phoneDigits, clientVariants, jid)) return;
+    if (hasActiveClientSignals(phoneDigits, jid)) return;
+    if (findLeadByEvent(phoneDigits, jid)) return;
+
+    const leadId = normalizeLeadPhone(phoneDigits, jid);
+    leadsMap.set(leadId, {
+      id: leadId,
+      phoneNumber: phoneDigits,
+      jid,
+      name: phoneDigits,
+      stage,
+      firstMessageAt: nowIso,
+      lastIncomingAt: nowIso,
+      lastOutgoingAt: null,
+      lastMessageText: '',
+      step1DueAt: nowIso,
+      step1SentAt: stage === 'lead-2' ? nowIso : null,
+      step2DueAt: stage === 'lead-2' ? nowIso : null,
+      step2SentAt: null,
+      deleteDueAt: null,
+      chatDeletedAt: null,
+      repliedAfterFollowup: false,
+      updatedAt: nowIso
+    });
+    added = true;
+  };
+
+  for (const grp of activeGroups) {
+    const norm = grp.labelName.toLowerCase().trim();
+    if (norm !== 'lead-1' && norm !== 'lead-2') continue;
+    const stage: 'lead-1' | 'lead-2' = norm === 'lead-2' ? 'lead-2' : 'lead-1';
+    for (const c of grp.contacts) {
+      processContact(c.jid, c.phoneDigits, stage);
     }
   }
+
+  for (const { label, stage } of [
+    { label: 'lead-1', stage: 'lead-1' as const },
+    { label: 'lead-2', stage: 'lead-2' as const }
+  ]) {
+    for (const jid of getJidsWithChatLabel(label)) {
+      processContact(jid, '', stage);
+    }
+  }
+
   return added;
 }
 
@@ -407,7 +489,8 @@ export async function runLeadAutomationCycle(options?: { force?: boolean }): Pro
 }> {
   loadLeadsFromFile();
   await syncLeadsFromSupabase();
-  if (syncLabeledLeadsFromWhatsApp()) saveLeadsToFile();
+  const initialClientVariants = await getAllClientPhoneVariants(true);
+  if (syncLabeledLeadsFromWhatsApp(initialClientVariants)) saveLeadsToFile();
   if (!options?.force) {
     const brasiliaHour = new Date(Date.now() - 3 * 60 * 60 * 1000).getUTCHours();
     if (brasiliaHour < 15 || brasiliaHour >= 20) {
@@ -438,17 +521,26 @@ export async function runLeadAutomationCycle(options?: { force?: boolean }): Pro
       if (lead.stage === 'converted' || lead.stage === 'chat_deleted') continue;
       checked++;
 
-      if (isKnownClientPhone(lead.phoneNumber, clientVariants)) {
+      if (isKnownClientPhone(lead.phoneNumber, clientVariants, lead.jid) || hasActiveClientSignals(lead.phoneNumber, lead.jid)) {
         lead.stage = 'converted';
         lead.updatedAt = now.toISOString();
         converted++;
         changed = true;
+        await stripLeadLabelsSafe(lead.jid || lead.phoneNumber);
         continue;
       }
 
       if (isAutomationPausedForContact(lead.phoneNumber, lead.jid)) continue;
 
       if (lead.stage === 'lead-1' && nowMs >= new Date(lead.step1DueAt).getTime()) {
+        if (await checkIsKnownOrActiveClientLive(lead.phoneNumber, lead.jid)) {
+          lead.stage = 'converted';
+          lead.updatedAt = now.toISOString();
+          converted++;
+          changed = true;
+          await stripLeadLabelsSafe(lead.jid || lead.phoneNumber);
+          continue;
+        }
         const target = /^\d{10,15}$/.test(lead.phoneNumber) ? lead.phoneNumber : lead.jid;
         const sendRes = await sendWhatsAppTextMessage(target, LEAD_STEP1_MESSAGE);
         if (sendRes.success) {
@@ -465,6 +557,14 @@ export async function runLeadAutomationCycle(options?: { force?: boolean }): Pro
           console.log(`[Leads] 📩 Mensagem 1 (lead-1 → lead-2) enviada para ${lead.name} (${lead.phoneNumber}).`);
         }
       } else if (lead.stage === 'lead-2' && lead.step2DueAt && nowMs >= new Date(lead.step2DueAt).getTime()) {
+        if (await checkIsKnownOrActiveClientLive(lead.phoneNumber, lead.jid)) {
+          lead.stage = 'converted';
+          lead.updatedAt = now.toISOString();
+          converted++;
+          changed = true;
+          await stripLeadLabelsSafe(lead.jid || lead.phoneNumber);
+          continue;
+        }
         const target = /^\d{10,15}$/.test(lead.phoneNumber) ? lead.phoneNumber : lead.jid;
         const sendRes = await sendWhatsAppTextMessage(target, LEAD_STEP2_MESSAGE);
         if (sendRes.success) {
@@ -478,6 +578,14 @@ export async function runLeadAutomationCycle(options?: { force?: boolean }): Pro
           console.log(`[Leads] 📩 Mensagem 2 (despedida) enviada para ${lead.name} (${lead.phoneNumber}).`);
         }
       } else if (lead.stage === 'waiting_delete' && lead.deleteDueAt && nowMs >= new Date(lead.deleteDueAt).getTime()) {
+        if (await checkIsKnownOrActiveClientLive(lead.phoneNumber, lead.jid)) {
+          lead.stage = 'converted';
+          lead.updatedAt = now.toISOString();
+          converted++;
+          changed = true;
+          await stripLeadLabelsSafe(lead.jid || lead.phoneNumber);
+          continue;
+        }
         const delRes = await deleteWhatsAppChat(lead.phoneNumber, { jid: lead.jid });
         if (delRes.success) {
           lead.stage = 'chat_deleted';
@@ -503,12 +611,15 @@ export async function getLeadsNotPurchasedList(): Promise<
 > {
   loadLeadsFromFile();
   await syncLeadsFromSupabase();
-  let changed = syncLabeledLeadsFromWhatsApp();
   const clientVariants = await getAllClientPhoneVariants(true);
+  let changed = syncLabeledLeadsFromWhatsApp(clientVariants);
 
   const list: Array<WhatsAppLeadRecord & { isProtectedAcompanhar: boolean }> = [];
   for (const lead of leadsMap.values()) {
-    if (lead.stage !== 'converted' && isKnownClientPhone(lead.phoneNumber, clientVariants)) {
+    if (
+      lead.stage !== 'converted' &&
+      (isKnownClientPhone(lead.phoneNumber, clientVariants, lead.jid) || hasActiveClientSignals(lead.phoneNumber, lead.jid))
+    ) {
       lead.stage = 'converted';
       lead.updatedAt = new Date().toISOString();
       changed = true;

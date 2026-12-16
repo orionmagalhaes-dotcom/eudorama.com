@@ -325,7 +325,7 @@ export function getPhoneDigitsVariants(phoneOrJid: string): string[] {
   return Array.from(variants);
 }
 
-function resolveLidToPhoneDigits(lidDigits: string): string | null {
+export function resolveLidToPhoneDigits(lidDigits: string): string | null {
   if (!lidDigits) return null;
   try {
     const revPath = path.join(AUTH_DIR, `lid-mapping-${lidDigits}_reverse.json`);

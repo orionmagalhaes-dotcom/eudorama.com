@@ -10,6 +10,7 @@ const MAX_COMPRESSED_BYTES = 4 * 1024 * 1024; // 4 MB
 
 const STATE_JSON_FILES = [
   'whatsapp-leads.json',
+  'pending-promo-approvals.json',
   'whatsapp-label-automations.json',
   'whatsapp-labels.json',
   'whatsapp-chat-labels.json',

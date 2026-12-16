@@ -1581,31 +1581,22 @@ export async function cleanupPaidChargeLabels(): Promise<number> {
     }
 
     if (activePromoLabels.length > 0) {
+      // Regra atual: clientes etiquetados como "Promoção" / "Promoção Cliente" permanecem bloqueados
+      // para renovação automática (mesmo após 2+ meses), exigindo definição manual do Orion.
       const gp = (client.game_progress || {}) as Record<string, any>;
-      const clientPromoSentMs = gp._client_promo_plan?.sentAt ? new Date(gp._client_promo_plan.sentAt).getTime() : NaN;
-      const reactSentMs = gp._reactivation_plan?.startedAt ? new Date(gp._reactivation_plan.startedAt).getTime() : NaN;
-      const subStartedAfterPromo = subs.some((sub) => {
-        const startMs = new Date(String(sub.split('|')[1] || '')).getTime();
-        if (Number.isNaN(startMs)) return false;
-        if (!Number.isNaN(clientPromoSentMs) && startMs >= clientPromoSentMs) return true;
-        if (!Number.isNaN(reactSentMs) && startMs >= reactSentMs) return true;
-        return false;
-      });
-
-      const purchasedPromo =
-        Boolean(gp._client_promo_plan?.purchasedAt) ||
-        Boolean(gp._promo_3m_plan) ||
-        gp._reactivation_plan?.step === 'converted' ||
-        subStartedAfterPromo;
-
-      if (purchasedPromo) {
-        for (const lbl of activePromoLabels) {
-          await removeChatLabelByName(client.phone_number, lbl);
-        }
-        removedCount += 1;
-        console.log(
-          `[Scheduler] 🏷️ Etiqueta(s) de promoção removida(s) de ${client.client_name || client.phone_number} (${activePromoLabels.join(', ')}).`
-        );
+      if (!gp._promo_manual_approval_locked) {
+        try {
+          await supabase
+            .from('clients')
+            .update({
+              game_progress: {
+                ...gp,
+                _promo_manual_approval_locked: true,
+                _promo_locked_since: gp._promo_locked_since || new Date().toISOString()
+              }
+            })
+            .eq('id', client.id);
+        } catch { }
       }
     }
   }

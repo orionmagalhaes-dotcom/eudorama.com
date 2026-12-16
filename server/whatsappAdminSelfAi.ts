@@ -45,6 +45,11 @@ import {
   isAuthorizedAdminPhone,
   ORION_NOTIFY_PHONE
 } from './adminAccess.ts';
+import {
+  getPendingPromoApprovals,
+  resolvePendingPromoApproval,
+  type PendingPromoApproval
+} from './whatsappPaymentAi.ts';
 import { EUDORAMA_SYSTEM_KNOWLEDGE } from './eudoramaSystemKnowledge.ts';
 import {
   PERSONAL_FINANCE_SETTING_KEY,
@@ -589,6 +594,68 @@ export async function notifyAdminPaymentSplit(params: {
     }
   } catch (err: any) {
     console.warn('[Admin Self IA] Falha ao notificar pagamento:', err?.message || err);
+  }
+}
+
+/**
+ * Envia notificação automática para Orion sempre que uma cliente etiquetada como "promoção"
+ * ou "promoção cliente" enviar um comprovante de pagamento, aguardando definição dos apps.
+ */
+export async function notifyAdminPromoPaymentPending(approval: PendingPromoApproval) {
+  try {
+    const status = getWhatsAppStatus();
+    const myPhone = String(status.userPhone || '').replace(/\D/g, '');
+    if (status.state !== 'connected' || !myPhone) return;
+
+    const appsBlock =
+      approval.existingSubs.length > 0
+        ? approval.existingSubs
+            .map((s) => {
+              const st =
+                s.daysRemaining < 0
+                  ? `vencido há ${Math.abs(s.daysRemaining)} dia(s)`
+                  : s.daysRemaining === 0
+                    ? 'vence hoje'
+                    : `vence em ${s.expiryBr}`;
+              return `• *${s.serviceName}* (${st})`;
+            })
+            .join('\n')
+        : '• Nenhum app cadastrado ainda (conta nova)';
+
+    const labelStr = approval.promoLabels.length > 0 ? approval.promoLabels.join(', ') : 'Promoção (histórico/bloqueio)';
+    const recipientInfo = approval.recipientName
+      ? /orion/i.test(approval.recipientName) && !/iohanna/i.test(approval.recipientName)
+        ? 'Orion Saimon'
+        : `${approval.recipientName}${approval.paidToWrongRecipient ? ' ⚠️ (outro recebedor)' : ''}`
+      : 'Não identificado no comprovante';
+
+    const msg = [
+      `🏷️ *Pagamento de Cliente em Promoção — Aguardando sua definição* (#${approval.id})`,
+      ``,
+      `👤 *Cliente:* ${approval.clientName} (${approval.formattedPhone})`,
+      `🏷️ *Etiqueta:* ${labelStr}`,
+      `💵 *Valor pago:* *${fmtBrl(approval.amount)}*`,
+      `🏦 *Recebido por:* ${recipientInfo}`,
+      ``,
+      `📱 *Apps atuais na conta:*`,
+      appsBlock,
+      ``,
+      `👉 *Responda aqui* informando qual(is) app(s) devo *renovar ou acrescentar* na conta dela (ex.: "renova Viki e acrescenta WeTV" ou "renovar Viki por 3 meses"). Após sua resposta, eu atualizo a conta e envio uma única mensagem para a cliente com os apps, credenciais e agradecimento.`
+    ].join('\n');
+
+    registerSentSelfText(msg);
+    const bizRes = await sendWhatsAppTextMessage(myPhone, msg);
+    if (bizRes.messageId) registerSentSelfText(msg, bizRes.messageId);
+
+    const isSamePhone = getPhoneDigitsVariants(myPhone).some((v) =>
+      getPhoneDigitsVariants(ORION_NOTIFY_PHONE).includes(v)
+    );
+    if (!isSamePhone) {
+      const orionRes = await sendWhatsAppTextMessage(ORION_NOTIFY_PHONE, msg);
+      if (orionRes.messageId) registerSentSelfText(msg, orionRes.messageId);
+    }
+  } catch (err: any) {
+    console.warn('[Admin Self IA] Falha ao notificar pagamento promocional:', err?.message || err);
   }
 }
 
@@ -2004,6 +2071,22 @@ function buildAdminToolDeclarations(speakerName: 'Orion'): GeminiFunctionDeclara
       }
     },
     {
+      name: 'resolve_promo_payment_approval',
+      description: 'Conclui um pagamento pendente de cliente etiquetada como "promoção" ou "promoção cliente" após Orion definir qual(is) app(s) renovar ou acrescentar, atualizando no sistema e enviando UMA única mensagem à cliente com os apps, credenciais e agradecimento.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          approvalId: { type: 'INTEGER' },
+          clientName: { type: 'STRING' },
+          phoneNumber: { type: 'STRING' },
+          phoneSuffix: { type: 'STRING' },
+          apps: { type: 'ARRAY', items: { type: 'STRING', enum: appsEnum } },
+          durationMonths: { type: 'INTEGER' }
+        },
+        required: ['apps']
+      }
+    },
+    {
       name: 'get_system_status',
       description: 'Consulta status ao vivo do WhatsApp, agendador automático, logs de cobrança, leads pendentes, consumo EC2/Gemini e credenciais vencendo em <= 5 dias.',
       parameters: {
@@ -3398,6 +3481,17 @@ Regras obrigatórias:
       return { ok: true, replyText: sendResult.replyText };
     }
 
+    case 'resolve_promo_payment_approval': {
+      return resolvePendingPromoApproval({
+        approvalId: typeof args.approvalId === 'number' ? args.approvalId : undefined,
+        clientName: args.clientName ? String(args.clientName) : undefined,
+        phoneNumber: args.phoneNumber ? String(args.phoneNumber) : undefined,
+        phoneSuffix: args.phoneSuffix ? String(args.phoneSuffix) : undefined,
+        apps: Array.isArray(args.apps) ? args.apps.map(String) : [],
+        durationMonths: typeof args.durationMonths === 'number' ? args.durationMonths : undefined
+      });
+    }
+
     case 'get_system_status': {
       const ws = getWhatsAppStatus();
       const sched = getSchedulerState();
@@ -3856,6 +3950,16 @@ function buildAdminSystemInstruction(speakerName: 'Orion', personalFinanceContex
     pendingAcomp && pendingAcomp.toSend.length > 0
       ? `\nPlano pendente da etiqueta ACOMPANHAR (${pendingAcomp.toSend.length} mensagens aguardando aprovação): ${pendingAcomp.toSend.map((i) => `${i.index}. ${i.name} (${i.formattedPhone})`).join(', ')}\n`
       : '';
+  const pendingPromoList = getPendingPromoApprovals();
+  const pendingPromoTxt =
+    pendingPromoList.length > 0
+      ? `\nPagamentos de clientes em PROMOÇÃO aguardando sua definição (${pendingPromoList.length}):\n${pendingPromoList
+          .map((p) => {
+            const appsTxt = p.existingSubs.length > 0 ? p.existingSubs.map((s) => `${s.serviceName} (${s.expiryBr})`).join(', ') : 'sem apps';
+            return `• #${p.id} ${p.clientName} (${p.formattedPhone}) — R$ ${p.amount.toFixed(2).replace('.', ',')} | Apps atuais: [${appsTxt}]`;
+          })
+          .join('\n')}\n`
+      : '';
   const personalBlock = personalFinanceContextBlock ? `\n${personalFinanceContextBlock}\n` : '';
 
   return `Você é a inteligência administrativa central da EuDorama (eudorama.com) falando neste momento com *${speakerName}* no WhatsApp.
@@ -3865,7 +3969,7 @@ ${EUDORAMA_SYSTEM_KNOWLEDGE}
 ${personalBlock}
 === ENSINAMENTOS E REGRAS SALVAS DO ORION ===
 ${formatLearningsBlock()}
-${pendingAcompTxt}
+${pendingAcompTxt}${pendingPromoTxt}
 === REGRAS OBRIGATÓRIAS DE EXECUÇÃO COM FERRAMENTAS (FUNCTION CALLING) ===
 1. SEMPRE chame as ferramentas reais para ler dados e executar alterações — NUNCA invente IDs, datas, valores, e-mails, senhas, nem afirme que algo foi atualizado/revertido sem ver {"ok": true} no retorno real da ferramenta.
 2. ENCADEIE ferramentas naturalmente quando a tarefa exigir múltiplos passos (ex.: "veja quem vence hoje e adicione 3 dias" → chame \`search_clients\` e depois \`adjust_subscription_days\` para cada cliente; "mude o vencimento e mande no WhatsApp dela" → \`update_subscription_date\` e depois \`send_to_client\`).
@@ -3876,7 +3980,8 @@ ${pendingAcompTxt}
 7. APRENDIZADO CONTÍNUO (Orion): sempre que o Orion ensinar uma nova regra, preferência de estilo ou correção geral do sistema (mesmo junto com outro pedido), chame \`manage_admin_learnings(mode="add", text=...)\` para gravar na memória permanente.
 8. Se \`acompanhar_review\` retornar \`formattedReport\`, repasse o relatório completo mantendo exatamente os números e rascunhos retornados.
 9. ENVIO PARA CLIENTES (CONTEXTO E TOM HUMANO): sempre que Orion pedir via WhatsApp Business para enviar mensagem, e-mail ou login/senha para uma cliente (\`send_to_client\`), consulte primeiro o contexto recente da conversa com \`read_whatsapp_chat\` (quando mandar \`custom_message\`) para adaptar a resposta de forma super simpática, educada e natural — NUNCA pareça um robô e NUNCA comece com "Oi, Fulana" / "Olá, Fulana" se a conversa já estiver em andamento. No modo \`credentials\`, o envio já agrupa os apps com uma única introdução contextualizada e manda cada e-mail e senha separados sem repetir "Olá, Fulana" para cada aplicativo.
-10. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
+10. PAGAMENTOS DE PROMOÇÃO AGUARDANDO DEFINIÇÃO: sempre que houver pagamento(s) pendente(s) listado(s) acima e Orion responder dizendo qual ou quais apps renovar ou acrescentar (ex: "renova o Viki e acrescenta WeTV", "para #1 renova IQIYI"), chame imediatamente \`resolve_promo_payment_approval\` para atualizar a conta e enviar a mensagem única à cliente com apps, credenciais e agradecimento.
+11. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
 }
 
 function buildAdminHistoryContents(history: SelfChatTurn[], currentCleanText: string): GeminiContentMessage[] {

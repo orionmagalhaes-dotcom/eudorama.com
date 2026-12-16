@@ -48,7 +48,8 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
 
 5. PAGAMENTOS E COMPROVANTES PIX AUTOMÁTICOS (IA)
 - Reconhece comprovantes enviados como imagem/print ou PDF no WhatsApp privado (recebedor válido: Orion Saimon Magalhães Costa).
-- Regras automáticas por valor:
+- Regra absoluta de clientes em promoção: clientes etiquetados como "promoção" ou "promoção cliente" ("promo cliente") NUNCA têm renovação automática (independente do valor pago e mesmo quando passarem 2+ meses após o primeiro pagamento). Ao receber o comprovante, o sistema notifica Orion informando cliente, valor e apps atuais para ele responder qual(is) app(s) renovar ou acrescentar; após a resposta do Orion, atualiza a conta e envia UMA única mensagem à cliente com apps, credenciais e agradecimento.
+- Regras automáticas por valor (para clientes fora de promoção):
   * R$ 23,00 a R$ 26,00 → ativa/renova Viki Pass automaticamente.
   * R$ 19,00 a R$ 21,00 → ativa/renova IQIYI automaticamente.
   * Aplicativos de R$ 16,90 (Kocowa+, WeTV, Youku, DramaBox — faixa R$ 15,50 a R$ 18,99) → NUNCA renova nem ativa automaticamente; a IA sempre pergunta antes para a cliente qual aplicativo deseja comprar ou renovar.
@@ -59,7 +60,7 @@ export const EUDORAMA_SYSTEM_KNOWLEDGE = `=== MANUAL COMPLETO DO SISTEMA EUDORAM
   * Aplica etiqueta "Pago <app>" no chat e na mensagem do comprovante.
   * Envia logins e senhas atualizados para a cliente.
   * Remove etiqueta "Cobrança"/"Cobranças" se não restar nenhum outro app vencido ou a vencer em <= 5 dias.
-  * Remove etiquetas "Promoção", "Promoção Cliente" e "promo cliente" se comprou promoção.
+  * Mantém bloqueio permanente de renovação automática (_promo_manual_approval_locked) para clientes de promoção.
 
 6. COBRANÇAS AUTOMÁTICAS, PROMOÇÕES E LEADS
 - Verificação diária unificada às 15:00 (todos os dias, Seg–Dom, das 15h às 20h Brasília, com intervalo anti-ban de 10–18s):
