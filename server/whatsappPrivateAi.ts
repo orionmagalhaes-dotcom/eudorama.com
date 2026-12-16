@@ -355,6 +355,15 @@ function isAutomatedSystemOutgoingText(text: string): boolean {
   );
 }
 
+export function stripRoboticSignOff(text: string): string {
+  return String(text || '')
+    .replace(
+      /(?:\s*\n+\s*|\s+)(?:com\s+carinho|com\s+amor|atenciosamente|abra[çc]os?|um\s+abra[çc]o|beijos?|bjs|att\.?)[\s,:-]*(?:orion(?:\s+saimon)?|equipe\s+eudorama|eudorama)?[\s!.,💜💖🌸✨😊🥰❤️]*$/i,
+      ''
+    )
+    .trim();
+}
+
 export function isOngoingConversationContext(
   lastMessageMinutesAgo: number | null,
   hasRecentGreeting: boolean
@@ -857,7 +866,7 @@ SUA MISSÃO: entender o contexto real da conversa e escolher EXATAMENTE UMA aç�
      (c) E-mail e senha de um app ativo junto com outra dúvida (somente dos apps ativos dela acima, NUNCA exponha credencial de app não ativo);
      (d) Como entrar / fazer login no painel *https://eudorama.com* (passe exatamente o link https://eudorama.com, os 4 últimos dígitos do WhatsApp dela e a senha cadastrada do painel ou instrução de criar na hora se estiver sem senha);
      (e) Meio de pagamento / chave PIX (informe a chave CPF *02446198325* no nome de *Orion Saimon Magalhães*, e diga que basta enviar o comprovante aqui mesmo após pagar).
-   - TOM DE VOZ OBRIGATÓRIO para "replyText": seja super amigável, carinhosa e natural como uma pessoa real atendendo no WhatsApp — NUNCA soe como robô, NUNCA use frases engessadas ("Prezada", "Seguem seus dados abaixo", "Estou à disposição para eventuais dúvidas"), e SE O DIÁLOGO JÁ ESTIVER EM ANDAMENTO, NÃO repita "Oi, ${firstName}" / "Olá, ${firstName}"! Seja direta, clara e objetiva (até 6 linhas curtas).
+   - TOM DE VOZ OBRIGATÓRIO para "replyText": seja super amigável, carinhosa e natural como uma pessoa real atendendo no WhatsApp — NUNCA soe como robô, NUNCA use frases engessadas ("Prezada", "Seguem seus dados abaixo", "Estou à disposição para eventuais dúvidas"), NUNCA termine com assinatura ou despedida formal como "Com carinho, Orion", "Atenciosamente" ou "Equipe EuDorama" (especialmente se a conversa já tem contexto!), e SE O DIÁLOGO JÁ ESTIVER EM ANDAMENTO, NÃO repita "Oi, ${firstName}" / "Olá, ${firstName}"! Seja direta, clara e objetiva (até 6 linhas curtas).
 
 5. Campo "learnedContextHint":
    - Se você identificou na mensagem/conversa uma forma nova ou coloquial útil de como clientes perguntam algo (sem incluir nomes, telefones, senhas ou dados pessoais!), preencha uma regra genérica curta (ex: "Quando a cliente pergunta 'que dia acerto' ou 'dia do acerto', refere-se à data de vencimento/pagamento da assinatura"). Caso contrário, retorne null.
@@ -989,7 +998,10 @@ Responda APENAS JSON válido:
     const lastAt = privateCredCooldowns.get(client.id) || 0;
     if (Date.now() - lastAt < 15 * 1000) return false;
 
-    const finalReply = String(parsed.replyText).trim();
+    const rawReply = String(parsed.replyText).trim();
+    const finalReply = ctx.transcriptText && !ctx.transcriptText.startsWith('(Sem mensagens')
+      ? stripRoboticSignOff(rawReply) || rawReply
+      : rawReply;
     privateCredCooldowns.set(client.id, Date.now());
     await replyPrivate(event, finalReply);
     console.log(`[Privado IA] 📋 Dúvida contextual respondida para ${client.client_name}.`);

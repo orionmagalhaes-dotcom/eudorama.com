@@ -380,6 +380,7 @@ SUA TAREFA PARA CADA CONTATO:
    - Mensagem para enviar no WhatsApp da pessoa, **muito amigável, leve, educada e natural** (em português brasileiro, com 1 ou 2 emojis suaves como 🌸, 😊 ou 💜).
    - **NÃO faça cobrança dura nem pressione.** Pergunte com carinho se ela ainda tem interesse, se conseguiu fazer o PIX tranquilamente ou se ficou alguma dúvida em que você possa ajudar.
    - Personalize com o primeiro nome da pessoa (se souber o nome real; se o nome for apenas número ou "Dorameira", diga apenas "Oi! Tudo bem? 🌸") e mencione sutilmente o contexto (ex.: o app, o PIX, a promoção ou a renovação) apenas quando você tiver certeza pelo contexto.
+   - NUNCA termine a mensagem com assinatura ou despedida formal como "Com carinho, Orion", "Atenciosamente" ou "Equipe EuDorama" (soa artificial quando a conversa já existe).
 
 CONTATOS PARA ANALISAR:
 ${chunk.map((c, idx) => `--- CONTATO ${idx + 1} ---\n${c.dossierText}`).join('\n\n')}

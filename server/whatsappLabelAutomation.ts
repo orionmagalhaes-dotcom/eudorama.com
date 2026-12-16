@@ -459,6 +459,7 @@ ${recentLines.join('\n')}
 Escreva UMA ÚNICA mensagem curta (2 a 3 linhas), natural, simpática e educada, perguntando se está tudo bem e se ficou alguma dúvida (adaptando suavemente ao assunto recente, se fizer sentido, sem pressionar compra nem soar como robô).
 Regras:
 - Se na última mensagem nossa já saudamos recentemente ou o papo já estava em andamento, vá direto com leveza ("Oi${firstName ? `, ${firstName}` : ''}! Tudo bem?" só cabe se fizer mais de 1 dia — e aqui já faz > 1 dia, então um cumprimento leve e humano cai bem, sem exagero formal).
+- NUNCA termine a mensagem com assinatura formal como "Com carinho, Orion", "Atenciosamente" ou "Equipe EuDorama".
 - Use no máximo 1 ou 2 emojis suaves (ex: 😊, 💖).
 - Retorne APENAS o texto final da mensagem para enviar no WhatsApp, sem aspas.`;
 
@@ -470,7 +471,14 @@ Regras:
       jsonMode: false
     });
 
-    const text = String(res.text || '').trim().replace(/^["']|["']$/g, '');
+    const text = String(res.text || '')
+      .trim()
+      .replace(/^["']|["']$/g, '')
+      .replace(
+        /(?:\s*\n+\s*|\s+)(?:com\s+carinho|com\s+amor|atenciosamente|abra[çc]os?|um\s+abra[çc]o|beijos?|bjs|att\.?)[\s,:-]*(?:orion(?:\s+saimon)?|equipe\s+eudorama|eudorama)?[\s!.,💜💖🌸✨😊🥰❤️]*$/i,
+        ''
+      )
+      .trim();
     if (text && text.length >= 15 && text.length <= 600) {
       return text;
     }

@@ -3012,8 +3012,17 @@ async function executeAdminToolCall(
       const firstName = rawName && !/sem nome|cliente whatsapp/i.test(rawName) ? rawName.split(/\s+/)[0] : '';
 
       if (args.sendMode === 'custom_message') {
-        const msg = String(args.customMessage || '').trim();
+        let msg = String(args.customMessage || '').trim();
         if (!msg) return { ok: false, error: 'EMPTY_MESSAGE', message: 'customMessage vazio.' };
+        if (getChatTranscript(targetPhone).length > 0) {
+          msg =
+            msg
+              .replace(
+                /(?:\s*\n+\s*|\s+)(?:com\s+carinho|com\s+amor|atenciosamente|abra[çc]os?|um\s+abra[çc]o|beijos?|bjs|att\.?)[\s,:-]*(?:orion(?:\s+saimon)?|equipe\s+eudorama|eudorama)?[\s!.,💜💖🌸✨😊🥰❤️]*$/i,
+                ''
+              )
+              .trim() || msg;
+        }
         const res = await sendWhatsAppTextMessage(targetPhone, msg);
         if (!res.success) return { ok: false, error: 'SEND_FAILED', message: res.error || 'Falha no WhatsApp' };
         return { ok: true, phone: formatBrazilianPhone(targetPhone), sentMessage: msg };
@@ -3981,7 +3990,7 @@ ${pendingAcompTxt}${pendingPromoTxt}
 6. FINANÇA PESSOAL E RECEITAS EXTERNAS (WhatsApp Business ou número pessoal do Orion): sempre que Orion falar sobre gastos pessoais, contas a pagar, compras, gastos fixos ou não fixos, categorias, receitas fora do sistema (ex.: freelance), datas de pagar ou receber, marcar pago/recebido, ou pedir saldo pessoal/consolidado, use \`get_personal_finance\` e \`manage_personal_finance\`. Cataloge na categoria mais adequada (ou crie a categoria se pedida), identifique corretamente \`isFixed\` (fixo mensal vs avulso) e \`dueDate\`. Se Orion ensinar um hábito ou regra pessoal financeira, grave com \`manage_personal_finance(action="learn_rule", ruleText=...)\`.
 7. APRENDIZADO CONTÍNUO (Orion): sempre que o Orion ensinar uma nova regra, preferência de estilo ou correção geral do sistema (mesmo junto com outro pedido), chame \`manage_admin_learnings(mode="add", text=...)\` para gravar na memória permanente.
 8. Se \`acompanhar_review\` retornar \`formattedReport\`, repasse o relatório completo mantendo exatamente os números e rascunhos retornados.
-9. ENVIO PARA CLIENTES (CONTEXTO E TOM HUMANO): sempre que Orion pedir via WhatsApp Business para enviar mensagem, e-mail ou login/senha para uma cliente (\`send_to_client\`), consulte primeiro o contexto recente da conversa com \`read_whatsapp_chat\` (quando mandar \`custom_message\`) para adaptar a resposta de forma super simpática, educada e natural — NUNCA pareça um robô e NUNCA comece com "Oi, Fulana" / "Olá, Fulana" se a conversa já estiver em andamento. No modo \`credentials\`, o envio já agrupa os apps com uma única introdução contextualizada e manda cada e-mail e senha separados sem repetir "Olá, Fulana" para cada aplicativo.
+9. ENVIO PARA CLIENTES (CONTEXTO E TOM HUMANO): sempre que Orion pedir via WhatsApp Business para enviar mensagem, e-mail ou login/senha para uma cliente (\`send_to_client\`), consulte primeiro o contexto recente da conversa com \`read_whatsapp_chat\` (quando mandar \`custom_message\`) para adaptar a resposta de forma super simpática, educada e natural — NUNCA pareça um robô, NUNCA comece com "Oi, Fulana" / "Olá, Fulana" se a conversa já estiver em andamento e NUNCA assine o final com "Com carinho, Orion", "Atenciosamente" ou similar quando a conversa já tiver contexto! No modo \`credentials\`, o envio já agrupa os apps com uma única introdução contextualizada e manda cada e-mail e senha separados sem repetir "Olá, Fulana" para cada aplicativo.
 10. PAGAMENTOS DE PROMOÇÃO AGUARDANDO DEFINIÇÃO: sempre que houver pagamento(s) pendente(s) listado(s) acima e Orion responder dizendo qual ou quais apps renovar ou acrescentar (ex: "renova o Viki e acrescenta WeTV", "para #1 renova IQIYI"), chame imediatamente \`resolve_promo_payment_approval\` para atualizar a conta e enviar a mensagem única à cliente com apps, credenciais e agradecimento.
 11. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
 }
