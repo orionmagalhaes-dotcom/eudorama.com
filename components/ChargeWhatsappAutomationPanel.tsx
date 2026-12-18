@@ -463,7 +463,7 @@ export const ChargeWhatsappAutomationPanel: React.FC<ChargePanelProps> = ({ clie
   // Configuração de URL do motor
   const [motorBaseUrl, setMotorBaseUrl] = useState<string>(() => {
     const saved = (localStorage.getItem('whatsapp_motor_base_url') || '').trim();
-    if (!saved || saved === 'https://viki-motor.eudorama.com') {
+    if (!saved || saved === 'https://viki-motor.eudorama.com' || saved === 'https://viki-motor.eudorama.online') {
       return 'https://viki-worker.orionmagalhaes.workers.dev';
     }
     return saved;
@@ -3743,7 +3743,7 @@ pm2 logs viki-motor
 pm2 restart viki-motor
 
 # Verificar se o motor responde
-curl https://viki-motor.eudorama.com/api/whatsapp/status`}
+curl https://viki-motor.eudorama.online/api/whatsapp/status`}
               </pre>
             </div>
           </div>

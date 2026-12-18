@@ -1938,7 +1938,7 @@ export interface KocowaSignupHistoryRecord {
 export const resolveWhatsappMotorBaseUrl = (): string => {
   if (typeof window === 'undefined') return VIKI_WORKER_BASE;
   const saved = (localStorage.getItem('whatsapp_motor_base_url') || '').trim();
-  if (!saved || saved === 'https://viki-motor.eudorama.com') {
+  if (!saved || saved === 'https://viki-motor.eudorama.com' || saved === 'https://viki-motor.eudorama.online') {
     return VIKI_WORKER_BASE;
   }
   return saved.replace(/\/+$/, '');

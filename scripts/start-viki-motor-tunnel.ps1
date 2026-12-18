@@ -3,7 +3,7 @@ param(
   [string]$WorkerDir = "viki-worker",
   [string]$LogDir = "artifacts\patchright-motor-tunnel",
   [string]$NamedTunnel = "eudorama-motor",
-  [string]$PublicMotorUrl = "https://viki-motor.eudorama.com",
+  [string]$PublicMotorUrl = "https://viki-motor.eudorama.online",
   [switch]$SkipMotor,
   [switch]$RestartMotor,
   [switch]$Once
