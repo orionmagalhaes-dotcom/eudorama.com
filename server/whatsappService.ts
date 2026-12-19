@@ -1247,6 +1247,50 @@ export async function replyToGroupMessage(
   }
 }
 
+export async function sendWhatsAppVoiceMessage(
+  targetJidOrPhone: string,
+  oggOpusBuffer: Buffer,
+  quotedMessage?: proto.IWebMessageInfo
+): Promise<{ success: boolean; error?: string; messageId?: string }> {
+  if (!sock || currentStatus !== 'connected') {
+    return { success: false, error: 'WhatsApp não conectado.' };
+  }
+  if (!oggOpusBuffer || oggOpusBuffer.length === 0) {
+    return { success: false, error: 'Áudio vazio.' };
+  }
+  const target = targetJidOrPhone.includes('@')
+    ? targetJidOrPhone
+    : formatPhoneToJid(targetJidOrPhone) || `${String(targetJidOrPhone).replace(/\D/g, '')}@s.whatsapp.net`;
+  try {
+    const sent = await sock.sendMessage(
+      target,
+      {
+        audio: oggOpusBuffer,
+        mimetype: 'audio/ogg; codecs=opus',
+        ptt: true
+      },
+      quotedMessage ? { quoted: quotedMessage } : undefined
+    );
+    storeSentMessage(sent?.key?.id, sent?.message);
+    if (!target.endsWith('@g.us') && sent?.key?.id) {
+      const cKey = resolveCanonicalChatHistoryKey(target);
+      if (cKey) {
+        recordChatMessageEntry(cKey, {
+          id: sent.key.id,
+          remoteJid: target,
+          fromMe: true,
+          timestampMs: parseTimestampMs(sent?.messageTimestamp),
+          text: '[Áudio de voz enviado pela IA]',
+          mediaLabel: '[Áudio]'
+        });
+      }
+    }
+    return { success: true, messageId: sent?.key?.id || undefined };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Falha ao enviar áudio no WhatsApp.' };
+  }
+}
+
 let sock: WASocket | null = null;
 let currentStatus: WhatsAppState = 'disconnected';
 let currentQrCodeDataUrl: string | null = null;
