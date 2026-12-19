@@ -35,7 +35,7 @@ const LABELS_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-labels.json'
 const CHAT_LABELS_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-chat-labels.json');
 const CHAT_HISTORY_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-chat-history.json');
 const SUPABASE_CHAT_HISTORY_KEY = 'whatsapp_chat_transcripts_v1';
-const MAX_MESSAGES_PER_CHAT = 30;
+const MAX_MESSAGES_PER_CHAT = 100;
 const MAX_PERSISTED_CHATS = 450;
 
 export type StoredChatMessage = {

@@ -127,11 +127,16 @@ function formatTranscriptForPrompt(messages: StoredChatMessage[]): string {
     return '(Sem mensagens sincronizadas do aparelho neste momento — baseie-se nas etiquetas, campanhas enviadas e status do Supabase)';
   }
   return messages
-    .slice(-20)
     .map((m) => {
       const who = m.fromMe ? 'EuDorama' : `Cliente${m.pushName ? ` (${m.pushName})` : ''}`;
-      const body = [m.mediaLabel, m.text, m.aiSummary ? `[${m.aiSummary}]` : ''].filter(Boolean).join(' ');
-      return `[${formatTsBrasilia(m.timestampMs)}] ${who}: ${body.slice(0, 420)}`;
+      const body = [
+        m.mediaLabel,
+        m.text,
+        m.aiSummary ? `[conteúdo da mídia/áudio: ${m.aiSummary}]` : ''
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return `[${formatTsBrasilia(m.timestampMs)}] ${who}: ${body.slice(0, 600)}`;
     })
     .join('\n');
 }

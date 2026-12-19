@@ -430,17 +430,36 @@ async function resolveFriendlyClientName(phoneDigits: string, jid: string): Prom
   return null;
 }
 
+function formatTimestampBrasilia(tsMs: number): string {
+  try {
+    return new Date(tsMs).toLocaleString('pt-BR', {
+      timeZone: 'America/Sao_Paulo',
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit'
+    });
+  } catch {
+    return '';
+  }
+}
+
 async function buildAcompanharFollowUpMessage(
   firstName: string | null,
   transcript: StoredChatMessage[]
 ): Promise<string> {
-  const recentLines = transcript.slice(-10).map((m) => {
-    const who = m.fromMe ? 'EuDorama' : 'Cliente';
-    const content = [m.mediaLabel, m.text, m.aiSummary ? `(mídia: ${m.aiSummary})` : '']
+  const recentLines = transcript.map((m) => {
+    const who = m.fromMe ? 'EuDorama' : `Cliente${m.pushName ? ` (${m.pushName})` : ''}`;
+    const content = [
+      m.mediaLabel,
+      m.text,
+      m.aiSummary ? `[conteúdo da mídia/áudio: ${m.aiSummary}]` : ''
+    ]
       .filter(Boolean)
       .join(' ')
       .trim();
-    return `${who}: ${content || '(mensagem)'}`;
+    const ts = formatTimestampBrasilia(m.timestampMs);
+    return `${ts ? `[${ts}] ` : ''}${who}: ${content || '(mensagem)'}`;
   });
 
   const fallback = firstName
@@ -453,7 +472,7 @@ async function buildAcompanharFollowUpMessage(
     const prompt = `Você é o atendimento humano e super acolhedor da *EuDorama* (streaming de doramas) no WhatsApp.
 A conversa está marcada com a etiqueta "Acompanhar" e faz mais de 1 dia que a cliente${firstName ? ` (${firstName})` : ''} não respondeu.
 
-Histórico recente da conversa:
+Histórico completo da conversa (${recentLines.length} mensagens, incluindo transcrições de áudios e descrições de fotos/documentos):
 ${recentLines.join('\n')}
 
 Escreva UMA ÚNICA mensagem curta (2 a 3 linhas), natural, simpática e educada, perguntando se está tudo bem e se ficou alguma dúvida (adaptando suavemente ao assunto recente, se fizer sentido, sem pressionar compra nem soar como robô).
@@ -492,18 +511,21 @@ Regras:
 async function ensureFreshTranscript(entry: LabelAutomationEntry): Promise<StoredChatMessage[]> {
   const lookup = getLookupTarget(entry);
   let transcript = getChatTranscript(lookup);
-  if (transcript.length === 1 && entry.jid) {
-    const anchor = transcript[0];
-    if (anchor?.id) {
+  if (entry.jid && transcript.length > 0 && transcript.length < 50) {
+    for (let round = 0; round < 2; round++) {
+      const oldest = transcript[0];
+      if (!oldest?.id) break;
+      const beforeLen = transcript.length;
       await requestOnDemandChatHistory({
         jid: entry.jid,
-        anchorMsgId: anchor.id,
-        anchorFromMe: anchor.fromMe,
-        anchorTimestampMs: anchor.timestampMs,
-        count: 15,
-        waitMs: 2500
+        anchorMsgId: oldest.id,
+        anchorFromMe: oldest.fromMe,
+        anchorTimestampMs: oldest.timestampMs,
+        count: 50,
+        waitMs: 3000
       }).catch(() => 0);
       transcript = getChatTranscript(lookup);
+      if (transcript.length <= beforeLen || transcript.length >= 100) break;
     }
   }
   return transcript;
