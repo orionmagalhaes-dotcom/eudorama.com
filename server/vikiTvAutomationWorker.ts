@@ -419,12 +419,22 @@ export const runVikiTvAutomationJob = async (
     push(updateStep(status, STEP_KEYS.login, 'running', 'Abrindo pagina de conexao.'));
 
     await page.goto(payload.tvUrl, { waitUntil: 'domcontentloaded', timeout: 120000 });
-    await page.waitForTimeout(1200);
 
     const tvCodeInputSelector = 'input[aria-label^="Character" i], input[autocomplete="one-time-code"], input[placeholder*="Enter code" i], input[name="code"], input[name="linkingCode"], input[id="linkingCode"], input[placeholder*="código" i], input[placeholder*="codigo" i]';
+    const emailInputSelector = 'input[placeholder="Email"], input[type="email"]';
+    const authCtaSelector = 'button:has-text("Log in"), button:has-text("Sign in"), button:has-text("Entrar"), a:has-text("Log in"), a:has-text("Sign in"), a:has-text("Entrar"), button:has-text("Continue with Email"), button:has-text("Continuar com")';
+
+    let emailAlreadyVisible = false;
+    let codeAlreadyVisible = false;
+    for (let waitAttempt = 0; waitAttempt < 30; waitAttempt++) {
+      emailAlreadyVisible = (await page.locator(emailInputSelector).count().catch(() => 0)) > 0;
+      codeAlreadyVisible = (await page.locator(tvCodeInputSelector).count().catch(() => 0)) > 0;
+      const ctaVisible = (await page.locator(authCtaSelector).count().catch(() => 0)) > 0;
+      if (emailAlreadyVisible || codeAlreadyVisible || ctaVisible) break;
+      await page.waitForTimeout(500);
+    }
+
     let codeInput = page.locator(tvCodeInputSelector);
-    const emailAlreadyVisible = (await page.locator('input[placeholder="Email"], input[type="email"]').count()) > 0;
-    const codeAlreadyVisible = (await codeInput.count()) > 0;
     if (!emailAlreadyVisible && !codeAlreadyVisible) {
       let emailLoginCtaClicked = await clickEmailLoginCta(page);
       if (!emailLoginCtaClicked) {
