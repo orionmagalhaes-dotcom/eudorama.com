@@ -22,24 +22,24 @@ import {
 const supabase = getServerSupabase();
 const LEADS_FILE = path.resolve(process.cwd(), 'artifacts/whatsapp-leads.json');
 
-export const LEAD_WELCOME_MESSAGE = `Oi! Seja muito bem-vinda à *EuDorama*! 💕🥰
+export const LEAD_WELCOME_MESSAGE = `Oi! Seja muito bem-vinda à EuDorama! 💕🥰
 
-Que alegria ter você por aqui! Nossa comunidade reúne mais de 200 apaixonadas por Doramas, compartilhando indicações, novidades, resenhas e experiências. 🫰🏻
+Nossa comunidade já reúne mais de 200 apaixonadas por Doramas, compartilhando indicações, novidades e experiências. 🫰🏻
 
-Além da comunidade, também oferecemos acesso a aplicativos de streaming com Doramas completos, legendas em português, sem anúncios e suporte rápido pelo WhatsApp.
+Também oferecemos acesso a aplicativos de streaming com Doramas completos, legendas em português, sem anúncios e suporte pelo WhatsApp.
 
-🎬 *Confira nossas opções:*
+🎬 *Confira nossos valores:*
 
-• *Viki:* R$ 24,90/mês
-• *iQIYI:* R$ 19,90/mês
-• *WeTV, Kocowa, DramaBox e Youku:* R$ 16,90/mês cada.
+• Viki: R$ 24,90/mês
+• iQIYI: R$ 19,90/mês
+• WeTV, Kocowa, DramaBox e Youku: R$ 16,90/mês cada.
 
 💗 *Entre gratuitamente na nossa comunidade:*
 https://chat.whatsapp.com/BQajwUEVnSxAHJXzrKJTZ9
 
-Nosso grupo também conta com clientes que já utilizam nossos serviços. Fique à vontade para conversar com elas, conhecer suas experiências, tirar dúvidas e perguntar sobre a confiança no nosso trabalho. Será um prazer receber você!
+O grupo também conta com clientes que já utilizam nossos serviços. Fique à vontade para conversar com elas, conhecer suas experiências e tirar dúvidas sobre a nossa confiança e atendimento!
 
-Me conta: qual aplicativo você tem interesse em conhecer melhor? 😊`;
+Qual aplicativo você gostaria de conhecer melhor? 😊`;
 
 export const LEAD_STEP1_MESSAGE = `Olá! Tudo bem?☺️
 
