@@ -3992,7 +3992,8 @@ ${pendingAcompTxt}${pendingPromoTxt}
 8. Se \`acompanhar_review\` retornar \`formattedReport\`, repasse o relatório completo mantendo exatamente os números e rascunhos retornados.
 9. ENVIO PARA CLIENTES (CONTEXTO E TOM HUMANO): sempre que Orion pedir via WhatsApp Business para enviar mensagem, e-mail ou login/senha para uma cliente (\`send_to_client\`), consulte primeiro o contexto recente da conversa com \`read_whatsapp_chat\` (quando mandar \`custom_message\`) para adaptar a resposta de forma super simpática, educada e natural — NUNCA pareça um robô, NUNCA comece com "Oi, Fulana" / "Olá, Fulana" se a conversa já estiver em andamento e NUNCA assine o final com "Com carinho, Orion", "Atenciosamente" ou similar quando a conversa já tiver contexto! No modo \`credentials\`, o envio já agrupa os apps com uma única introdução contextualizada e manda cada e-mail e senha separados sem repetir "Olá, Fulana" para cada aplicativo.
 10. PAGAMENTOS DE PROMOÇÃO AGUARDANDO DEFINIÇÃO: sempre que houver pagamento(s) pendente(s) listado(s) acima e Orion responder dizendo qual ou quais apps renovar ou acrescentar (ex: "renova o Viki e acrescenta WeTV", "para #1 renova IQIYI"), chame imediatamente \`resolve_promo_payment_approval\` para atualizar a conta e enviar a mensagem única à cliente com apps, credenciais e agradecimento.
-11. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
+11. MENSAGEM SELECIONADA/CITADA NO WHATSAPP (PRIORIDADE MÁXIMA): quando a mensagem do Orion incluir \`[MENSAGEM SELECIONADA/CITADA POR ORION NO WHATSAPP]\`, considere **exatamente essa mensagem citada** como o assunto, cliente e ID (#) alvo da resposta — NUNCA use uma cliente anterior do histórico por engano! Se houver um \`#ID\` na mensagem citada (ex.: \`(#4)\`), passe esse exato \`approvalId: 4\`. Se houver nome ou telefone na mensagem citada, use exatamente essa cliente.
+12. Formate suas respostas finais de forma natural, parceira e limpa para WhatsApp (*negrito*, listas curtas, zero enrolação).`;
 }
 
 function buildAdminHistoryContents(history: SelfChatTurn[], currentCleanText: string): GeminiContentMessage[] {
@@ -4037,7 +4038,10 @@ async function runAdminToolAgentLoop(
     speakerName,
     formatPersonalFinanceContextBlock(personalStore)
   );
-  const contents = buildAdminHistoryContents(history, cleanText);
+  const quotedBlock = event.quotedText
+    ? `[MENSAGEM SELECIONADA/CITADA POR ORION NO WHATSAPP]:\n"""\n${event.quotedText.slice(0, 1200)}\n"""\n\n[RESPOSTA DE ORION PARA ESSA MENSAGEM SELECIONADA]:\n${cleanText}`
+    : cleanText;
+  const contents = buildAdminHistoryContents(history, quotedBlock);
 
   const MAX_TOOL_TURNS = 8;
   for (let step = 0; step < MAX_TOOL_TURNS; step++) {

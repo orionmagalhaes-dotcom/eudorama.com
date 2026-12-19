@@ -1146,6 +1146,8 @@ export type IncomingWhatsAppMessageEvent = {
   documentMimeType?: string;
   documentFileName?: string;
   mediaHandled?: boolean;
+  quotedMessageId?: string;
+  quotedText?: string;
   rawMessage?: proto.IWebMessageInfo;
 };
 
@@ -1933,6 +1935,42 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
             const tsSec = Number(msg?.messageTimestamp || 0);
             const timestampMs = tsSec > 0 ? tsSec * 1000 : Date.now();
 
+            const privateContextInfo =
+              msgContent?.extendedTextMessage?.contextInfo ||
+              msgContent?.imageMessage?.contextInfo ||
+              msgContent?.videoMessage?.contextInfo ||
+              docMsg?.contextInfo ||
+              audioMsg?.contextInfo;
+            const quotedMessageId = privateContextInfo?.stanzaId
+              ? String(privateContextInfo.stanzaId).trim()
+              : undefined;
+            const quotedRaw =
+              privateContextInfo?.quotedMessage?.ephemeralMessage?.message ||
+              privateContextInfo?.quotedMessage?.viewOnceMessage?.message ||
+              privateContextInfo?.quotedMessage?.viewOnceMessageV2?.message ||
+              privateContextInfo?.quotedMessage;
+            const quotedDoc =
+              quotedRaw?.documentMessage ||
+              quotedRaw?.documentWithCaptionMessage?.message?.documentMessage;
+            let quotedText = String(
+              quotedRaw?.conversation ||
+              quotedRaw?.extendedTextMessage?.text ||
+              quotedRaw?.imageMessage?.caption ||
+              quotedRaw?.videoMessage?.caption ||
+              quotedDoc?.caption ||
+              ''
+            ).trim();
+            if (!quotedText && quotedMessageId) {
+              const storedQuoted = getChatTranscript(remoteJidAlt.endsWith('@s.whatsapp.net') ? remoteJidAlt : remoteJid)
+                .find((m) => m.id === quotedMessageId);
+              if (storedQuoted) {
+                quotedText = [storedQuoted.text, storedQuoted.aiSummary ? `[${storedQuoted.aiSummary}]` : '']
+                  .filter(Boolean)
+                  .join(' ')
+                  .trim();
+              }
+            }
+
             const eventPayload: IncomingWhatsAppMessageEvent = {
               jid: remoteJidAlt.endsWith('@s.whatsapp.net') ? remoteJidAlt : remoteJid,
               phoneDigits,
@@ -1947,6 +1985,8 @@ export async function connectWhatsApp(): Promise<WhatsAppStatus> {
               documentBase64,
               documentMimeType,
               documentFileName,
+              quotedMessageId,
+              quotedText: quotedText || undefined,
               rawMessage: msg
             };
 
